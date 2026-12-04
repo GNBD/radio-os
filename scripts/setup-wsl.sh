@@ -68,6 +68,7 @@ fi
 if have xtensa-esp-elf-gcc; then
   say "툴체인 이미 있음: $(command -v xtensa-esp-elf-gcc)"
 else
+  have curl || { echo "curl 이 없습니다. 설치 후 다시 실행하세요 (apt install curl)."; exit 1; }
   say "Espressif 툴체인 다운로드 ($TOOLCHAIN_TAG)"
   mkdir -p "$TOOLCHAIN_DIR"
   curl -fsSL "https://github.com/espressif/crosstool-NG/releases/download/${TOOLCHAIN_TAG}/${TOOLCHAIN_TARBALL}" \
@@ -89,16 +90,8 @@ clone_or_update() { # $1=url $2=dir $3=branch
 clone_or_update https://github.com/apache/nuttx.git      "$NUTTX_WS/nuttx" "$NUTTX_BRANCH"
 clone_or_update https://github.com/apache/nuttx-apps.git "$NUTTX_WS/apps"  "$APPS_BRANCH"
 
-# ---------------------------------------------------------------- 3b) 앱 등록
-# 이 저장소의 apps/ 를 nuttx-apps 에 링크해서 빌드에 포함시킬 수 있게 한다.
-# (실제 빌드 포함은 각 app 의 Kconfig/Makefile 을 nuttx-apps 트리에 등록한 뒤 동작한다 — 2단계 작업)
-if [ -d "$REPO_DIR/apps" ]; then
-  mkdir -p "$NUTTX_WS/apps/radio-os"
-  if [ ! -e "$NUTTX_WS/apps/radio-os/apps" ]; then
-    ln -s "$REPO_DIR/apps" "$NUTTX_WS/apps/radio-os/apps"
-    say "이 저장소 apps/ 를 $NUTTX_WS/apps/radio-os/apps 로 링크"
-  fi
-fi
+# 참고: 이 저장소의 apps/ 는 아직 빌드에 등록되지 않았다 (apps/README.md).
+# 등록 방법이 정해지면 이 스크립트에서 처리한다.
 
 # ---------------------------------------------------------------- 4) env.sh
 ENV_FILE="$NUTTX_WS/env.sh"

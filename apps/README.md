@@ -13,7 +13,7 @@ NuttX **빌트인 앱** 스켈레톤 모음. 각 폴더는 nuttx-apps 의 일반
 
 - **빌드에 등록되어 있지 않다.** `make menuconfig`에 이 앱들이 보이지 않고, 빌드에도 안 들어간다.
 - 소스는 `TODO` 스텁이라 컴파일은 되지만 아무 동작도 하지 않는다.
-- `scripts/setup-wsl.sh`가 이 `apps/` 폴더를 `~/nuttx-workspace/apps/radio-os/apps`로 링크만 해 둔다.
+- `scripts/setup-wsl.sh`는 nuttx/nuttx-apps만 클론하며, 이 폴더를 빌드 트리에 넣지 않는다.
 
 ## 빌드에 넣는 순서 (2단계 작업)
 
