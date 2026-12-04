@@ -1,0 +1,15 @@
+config RADIOOS_BSOD
+	bool "bsod - blue screen on fatal failure"
+	default n
+	---help---
+		Library that renders a blue screen of death for kernel panics and
+		task crashes. Console fallback only in the current scaffold.
+
+if RADIOOS_BSOD
+
+config RADIOOS_BSOD_REBOOT_DELAY
+	int "seconds before automatic reboot"
+	default 3
+	range 0 60
+
+endif # RADIOOS_BSOD

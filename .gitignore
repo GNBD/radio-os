@@ -1,0 +1,41 @@
+# NuttX / 빌드 산출물
+*.o
+*.a
+*.d
+*.su
+*.map
+*.lst
+*.hex
+*.elf
+*.bin
+*.img
+*.axf
+
+# NuttX 설정/생성 파일
+.config
+.config.old
+/Make.defs
+.depend
+version.h
+
+# 이 저장소에 nuttx 소스를 두지 않지만, 실수로 클론했을 때를 대비
+/nuttx/
+/apps/nuttx/
+/out/
+/build/
+
+# 플래시 백업 (기기 원본 덤프 — 크고 개인 데이터)
+/backup/
+
+# OS / 편집기
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.pyc
+.venv/

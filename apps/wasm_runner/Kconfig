@@ -1,0 +1,23 @@
+config RADIOOS_WASM_RUNNER
+	bool "wasm_runner - run .wasm apps from LittleFS"
+	default n
+	---help---
+		Loads .wasm apps from /mnt/lfs/apps and runs them with WAMR.
+
+		Status: scaffold only. WAMR is not integrated yet.
+
+if RADIOOS_WASM_RUNNER
+
+config RADIOOS_WASM_RUNNER_PROGNAME
+	string "wasm_runner program name"
+	default "wasm_runner"
+
+config RADIOOS_WASM_RUNNER_PRIORITY
+	int "wasm_runner task priority"
+	default 100
+
+config RADIOOS_WASM_RUNNER_STACKSIZE
+	int "wasm_runner stack size"
+	default 16384
+
+endif # RADIOOS_WASM_RUNNER

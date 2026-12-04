@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "name": "night-amber",
+  "colors": {
+    "background": "#0B0F14",
+    "surface": "#151B23",
+    "surface_alt": "#1E2630",
+    "accent": "#FFB454",
+    "accent_dim": "#8A5A20",
+    "text": "#E8EDF2",
+    "text_dim": "#8C9AA8",
+    "danger": "#FF5C5C",
+    "bsod_background": "#0A3A8C",
+    "bsod_text": "#FFFFFF"
+  },
+  "fonts": {
+    "body": "montserrat_16",
+    "title": "montserrat_28",
+    "number": "montserrat_48",
+    "line_height": 1.2
+  },
+  "layout": {
+    "home_columns": 2,
+    "home_icon_size": 64,
+    "corner_radius": 12,
+    "status_bar": true,
+    "clock_24h": true
+  },
+  "behavior": {
+    "boot_app": null,
+    "button_long_press_ms": 800
+  }
+}
