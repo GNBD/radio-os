@@ -22,9 +22,14 @@
 
 **결정**: 사용자 앱은 `/mnt/lfs/apps/*.wasm`으로 두고 WAMR로 실행한다. NuttX의 `.elf` 동적
 로딩은 ESP32-S3의 IRAM/PSRAM 제약 때문에 까다로워 기본 경로로 쓰지 않는다.
+(런타임 후보는 WAMR과 toywasm — 위 "확인된 사실" 참고)
 
 **남는 위험**: WAMR의 ESP32-S3/NuttX 조합에서 실제로 어느 정도 크기·속도의 앱이 도는지는
 3단계에서 실측해야 한다. `.wasm`이 무거워지면 해석기(interpreter) 모드로만 돌아간다.
+
+**확인된 사실(2026-12-05)**: NuttX 쪽에는 `nuttx-apps`의 WASM 인터프리터 **toywasm**이 있고,
+`esp32s3-devkit` 보드 설정에도 `toywasm` 구성이 있다. 즉 WASM 실행 경로는 WAMR 외에
+toywasm도 후보이며, 3단계에서 둘 중 무엇을 쓸지(크기·속도·API) 실측으로 고른다.
 
 ## D3. 저장소는 SD가 아니라 LittleFS (확정)
 
@@ -49,6 +54,11 @@ LVGL이 죽은 상황에서는 시리얼 로그가 최종 수단이라는 전제
 - DBFM의 OTA 슬롯은 **ESP-IDF 앱 이미지**(ESP-IDF 2nd-stage 부트로더가 띄우는 것)를 넣는 자리다.
 
 즉 "NuttX 산출물을 DBFM 슬롯에 그대로 넣으면 듀얼부트"는 **문서화된 기본 경로가 아니다.**
+
+**확인된 사실(2026-12-05)**: `esp32s3-devkit` 보드 설정에 `nsh`(simple boot)와
+`mcuboot_nsh`(MCUboot 2nd-stage) 두 구성이 실제로 존재한다. 둘 다 ESP-IDF 앱 이미지를
+만드는 구성은 아니다. 보조 구성으로 `i2c`, `i2schar`, `spi`, `sotest`, `wifi`, `ble`도 있어
+3단계 하드웨어 확인에 참고할 수 있다.
 1단계에서 다음 순서로 확인한다.
 
 1. 먼저 **Simple Boot로 0x0에 플래시**해 `nsh>`가 뜨는지만 확인한다. (이때 ESP-IDF
