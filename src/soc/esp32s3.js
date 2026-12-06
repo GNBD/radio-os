@@ -1745,8 +1745,8 @@ export class ESP32S3 {
    * architectural state is saved and restored around the call; execution stops
    * when control returns to a sentinel address.
    */
-  callGuest(addr, args = [], maxInsns = 400000) {
-    const cpu = this.cpu;
+  callGuest(addr, args = [], maxInsns = 400000, onCpu = null) {
+    const cpu = onCpu || this.cpu;
     const SENTINEL = 0x4005fff0;
     const saved = {
       pc: cpu.pc, wb: cpu.wb, ws: cpu.ws,
@@ -1787,7 +1787,7 @@ export class ESP32S3 {
     // Insertion sort: stable and cheap for the small tables the boot path sorts.
     for (let i = 1; i < nmemb; i++) {
       let j = i;
-      while (j > 0 && this.callGuest(cmp, [addrOf(j - 1), addrOf(j)]) > 0) {
+      while (j > 0 && this.callGuest(cmp, [addrOf(j - 1), addrOf(j)], 400000, cpu) > 0) {
         swap(j - 1, j);
         j--;
       }
