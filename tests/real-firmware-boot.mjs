@@ -95,6 +95,9 @@ const milestones = [
   ['heap regions registered', /heap_init: At [0-9A-F]+ len/],
   ['main_task started', /main_task: Started on CPU/],
   ['app_main', /(Calling app_main|app_main)/],
+  ['LittleFS mount attempted', /esp_littlefs: (mount failed|mounted)|LittleFS mounted/],
+  ['LittleFS mounted/formatted', /LittleFS mounted/],
+  ['LittleFS size read back', /LittleFS total=/],
 ];
 
 const title = slotPaths ? (slotPaths.app || '(slots)') : fwPath;

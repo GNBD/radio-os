@@ -622,12 +622,28 @@ export class ESP32S3 {
     if (addr >= M.ROM_BASE && addr < M.ROM_BASE + M.ROM_SIZE) return 0; // ROM code is HLE'd, data reads return 0
     if (addr >= M.RTC_SLOW && addr < M.RTC_SLOW + M.RTC_SLOW_SIZE) return this.rtcSlow[addr - M.RTC_SLOW];
     if (addr >= M.ROM_DATA && addr < M.ROM_DATA + M.ROM_DATA_SIZE) return this.romData[addr - M.ROM_DATA];
-    if (addr >= 0x60000000 && addr < 0x60100000) return this._mmioRead(addr) & 0xff;
+    // A byte read of a 32-bit peripheral register returns the addressed byte
+    // lane of that register, not the low byte four times.  The flash driver
+    // relies on this: spimem_flash_ll_get_buffer_data() copies the received
+    // data with a plain byte-wise memcpy() from SPI_MEM_W0..W15, so reading
+    // 0x60002058+1..+3 as "low byte again" turned every 4-byte word into one
+    // repeated byte (f0 0f ff f7 -> f0 f0 f0 f0) and every littlefs tag, NVS
+    // entry and CRC computed from a flash read came out corrupt.
+    if (addr >= 0x60000000 && addr < 0x60100000) {
+      const word = this._mmioRead(addr & ~3) >>> 0;
+      return (word >>> (8 * (addr & 3))) & 0xff;
+    }
     this.stats.unmappedReads++;
     return 0;
   }
 
   read16(addr) {
+    if (addr >= 0x60000000 && addr < 0x60100000) {
+      const word = this._mmioRead(addr & ~3) >>> 0;
+      const lane = addr & 3;
+      if (lane === 0) return word & 0xffff;
+      if (lane === 2) return (word >>> 16) & 0xffff;
+    }
     return this.read8(addr) | (this.read8(addr + 1) << 8);
   }
 
@@ -649,16 +665,23 @@ export class ESP32S3 {
     if (addr >= M.DBUS_BASE && addr < M.DBUS_BASE + M.DBUS_SIZE) { this._extWrite(addr, 0, v); return; }
     if (addr >= M.IBUS_BASE && addr < M.IBUS_BASE + M.IBUS_SIZE) { this._extWrite(addr, 1, v); return; }
     if (addr >= M.RTC_SLOW && addr < M.RTC_SLOW + M.RTC_SLOW_SIZE) { this.rtcSlow[addr - M.RTC_SLOW] = v; return; }
-    if (addr >= 0x60000000 && addr < 0x60100000) { this._mmioWrite(addr, v, 0xff); return; }
+    // Byte writes land in the addressed lane of the 32-bit register (mask is
+    // the byte mask, so blocks that ignore it still see a value with only that
+    // lane set).
+    if (addr >= 0x60000000 && addr < 0x60100000) {
+      const lane = addr & 3;
+      this._mmioWrite(addr & ~3, ((v & 0xff) << (8 * lane)) >>> 0, (0xff << (8 * lane)) >>> 0);
+      return;
+    }
     this.stats.unmappedWrites++;
   }
 
   write16(addr, v) {
-    // MMIO registers are 32-bit; merge through a read-modify-write
+    // MMIO registers are 32-bit; a 16-bit store writes two byte lanes.
     if (addr >= 0x60000000 && addr < 0x60100000) {
-      const mask = 0xffff << ((addr & 3) * 8);
+      const mask = (0xffff << ((addr & 3) * 8)) >>> 0;
       const cur = this._mmioRead(addr & ~3);
-      this._mmioWrite(addr & ~3, (cur & ~mask) | ((v & 0xffff) << ((addr & 3) * 8)), 0xffffffff);
+      this._mmioWrite(addr & ~3, (cur & ~mask) | ((v & 0xffff) << ((addr & 3) * 8)), mask);
       return;
     }
     this.write8(addr, v & 0xff);
@@ -961,12 +984,11 @@ export class ESP32S3 {
     if (!blk) {
       const i = (addr - 0x60000000) >>> 2;
       if (i >= 0 && i < this.plainRegs.length) {
-        if (mask === 0xff) {
-          // byte write: merge into the 32-bit register like the bus does
-          const shift = (addr & 3) * 8;
-          this.plainRegs[i] = ((this.plainRegs[i] & ~(0xff << shift)) | ((v & 0xff) << shift)) >>> 0;
-        } else {
+        if (mask === 0xffffffff) {
           this.plainRegs[i] = v >>> 0;
+        } else {
+          // partial (byte/16-bit) write: merge the addressed lanes
+          this.plainRegs[i] = ((this.plainRegs[i] & ~mask) | (v & mask)) >>> 0;
         }
       }
       return;

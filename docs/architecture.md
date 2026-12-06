@@ -189,6 +189,20 @@ ADC는 `SAR_MEASn_CTRL2`에 `START_SAR`(bit17)를 쓰면 곧바로 `DONE_SAR`(bi
   진행하고, 앱 자체 초기화(eibi · NVS · LittleFS)를 실행합니다.
 - 아직 없음: 앱이 기다리는 타이머/큐(`ets_delay_us` 가상 시간 연동), LCD까지의 보드 GPIO 모델.
 
+### 5-3. MMIO의 바이트·16비트 레인 (12단계)
+
+- 주변장치 레지스터는 **32비트 하나**이고, 버스는 그 안의 네 바이트 레인을 주소로 구분합니다.
+  `read8(0x60002058 + n)`은 `(word >>> (8n)) & 0xff`이고, `read16`은 `addr&3`이 0/2일 때
+  하위/상위 16비트를 돌려줍니다. 쓰기도 마찬가지로 **해당 레인만** 갱신합니다(값을 시프트하고
+  바이트 마스크를 블록에 넘깁니다).
+- 왜 중요했나: IDF의 플래시 읽기는 `spimem_flash_ll_get_buffer_data()`가 SPI_MEM `W0..W15`에서
+  **바이트 단위 `memcpy()`** 로 데이터를 꺼냅니다. 바이트 레인을 구분하지 않으면 4바이트 워드가
+  한 바이트의 반복(`f0 0f ff f7` → `f0 f0 f0 f0`)이 되어 littlefs 태그·NVS 헤더·CRC가 모두
+  깨지고, 프로그램(쓰기)은 워드 단위라 멀쩡합니다. “쓰기는 되고 읽기만 깨지는” 증상의 정체입니다.
+- 이 한 곳을 고치자 LittleFS가 빈 플래시에서 **포맷→마운트**하고(`LittleFS mounted`,
+  `total=5853184 used=8192`), 정식 littlefs 이미지도 `Corrupted dir pair` 없이 마운트합니다.
+- 아직 없음: NVS 초기화(파티션에 아무것도 쓰지 않고 실패), 화면 전 `select`/타임아웃 재시도 루프.
+
 ## 6. 어디를 고치면 무엇이 바뀌나
 
 | 증상 | 보는 곳 |
@@ -198,7 +212,7 @@ ADC는 `SAR_MEASn_CTRL2`에 `START_SAR`(bit17)를 쓰면 곧바로 `DONE_SAR`(bi
 | 힙/TLSF가 이상하게 동작 | 먼저 `SSAI`, `SSL/SSR→SAR`, `SLL/SRL`, `SEXT`, `SALT` 디코드 확인 — 산술이 틀리면 힙이 먼저 깨집니다(`tests/unit-cpu-extras.mjs`) |
 | `memspi: no response` / 플래시 인식 실패 | `_spiFlashCommand`의 명령·`W0(0x58)`·`MISO_DLEN`, `_sfdpTable` |
 | `failed to erase … err 263`(TIMEOUT) | `_spiFlashCmdRegister`(CMD 비트), `W*` 바이트 순서, `_flashStatus`(WEL) |
-| littlefs `Corrupted dir pair` | 플래시가 아니라 littlefs 디렉터리 파싱(태그 XOR·CRC) 경로 — 11단계에서 정식 이미지로도 재현 확인 |
+| littlefs `Corrupted dir pair` | 플래시가 아니라 **MMIO 바이트 레인**(`read8`이 `addr&3`을 봐야 함) — 12단계에서 원인 확인·수정 |
 | ADC 폴링에서 멈춤 | `_sensWrite`(`DONE_SAR` bit16)와 SENS 페이지 분배 |
 | 화면이 안 나옴 | `pixelsWritten`, `lcdCam`/`st7789` 모델, 핀맵 `lcd.*` |
 | 엔코더가 안 먹음 | `pinmap.encoder.*`, `setGpioInput` 경로, 펌웨어의 디바운스/인터럽트 설정 |
