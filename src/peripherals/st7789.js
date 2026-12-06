@@ -199,12 +199,24 @@ export class ST7789 {
     return [r | 0, g | 0, b | 0];
   }
 
-  /** RGBA buffer for <canvas> */
+  /**
+   * RGBA buffer for <canvas>.
+   *
+   * INVON (0x21) is *not* applied here.  The ATS-Mini V4 panel is an IPS
+   * ST7789 module whose init sends INVON as a fixed polarity compensation for
+   * the glass — it is part of the calibrated default state of that module, not
+   * a per-frame colour transform.  So the RGB565 words the firmware pushes are
+   * already the colours the user sees on the device (the app clears to the
+   * dark 0x0862 background and draws white/cyan text straight into RAMWR).
+   * Inverting them again in the model turned the dark UI cream and its text
+   * black — the same class of mistake as applying MADCTL's MY a second time.
+   * The flag is still tracked (`state().inverted`) because it says which
+   * command the firmware sent, but it does not change the pixel values.
+   */
   toRGBA() {
     const out = new Uint8ClampedArray(this.width * this.height * 4);
     for (let i = 0; i < this.fb.length; i++) {
-      let p = this.fb[i];
-      if (this.inverted) p = (~p) & 0xffff;
+      const p = this.fb[i];
       const r = ((p >> 11) & 0x1f) * 255 / 31;
       const g = ((p >> 5) & 0x3f) * 255 / 63;
       const b = (p & 0x1f) * 255 / 31;

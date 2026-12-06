@@ -3,12 +3,23 @@
 //
 //   node tests/ui-smoke.mjs
 import fs from 'node:fs';
+import { checkBrowserSafe } from './lib/browser-safe.mjs';
 
 let failures = 0;
 const ok = (cond, msg, extra = '') => {
   if (cond) console.log(`  PASS ${msg}${extra ? ' — ' + extra : ''}`);
   else { console.log(`  FAIL ${msg}${extra ? ' — ' + extra : ''}`); failures++; }
 };
+
+// The page loads src/main.js as a module in a real browser: one node: built-in
+// anywhere in that import graph kills the whole page before a single line runs.
+{
+  const bs = checkBrowserSafe('src', '.');
+  ok(bs.violations.length === 0, 'src/ import graph is browser-safe (no Node built-ins)',
+    bs.violations.length
+      ? bs.violations.map((v) => `${v.file}: ${v.why}`).join('; ')
+      : `${bs.modules.length} modules walked from src/main.js`);
+}
 
 // ------------------------------- DOM shim ------------------------------
 class ClassList {

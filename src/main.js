@@ -30,12 +30,23 @@ function renderLCD() {
 // Both cores are stepped through soc.run(): the real firmware boots CPU1 and
 // runs its Wi-Fi task there, and stepping only CPU0 (the old loop) left CPU1
 // frozen at whatever it had executed by the first animation frame.
+//
+// The frame budget is enforced in *small* slices.  One soc.run(200000) is a
+// single synchronous call: on a desktop it costs a few milliseconds, but on an
+// Android browser the same call blocks the main thread for 150-300 ms, which
+// froze touch/click handling (the page looked dead while the firmware booted).
+// 5000 instructions per call keeps every slice at a couple of milliseconds, and
+// the deadline check between slices means we never start work we cannot finish
+// inside the 6 ms of this frame — the rest simply resumes next frame.
+const STEP_CHUNK = 5000;
+const FRAME_BUDGET_MS = 6;
+
 function tick() {
   if (!running) return;
   const t0 = performance.now();
   try {
-    while (performance.now() - t0 < 8) {
-      const n = soc.run(200000);
+    while (performance.now() - t0 < FRAME_BUDGET_MS) {
+      const n = soc.run(STEP_CHUNK);
       if (!n || soc.cpu.halted) break;
     }
   } catch (e) {

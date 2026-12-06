@@ -7,7 +7,9 @@
 // timers, DMA and the RF PHY are not modelled (see README).
 
 import { XtensaCPU, CpuTrap, SREG, PS_EXCM, PS_WOE } from '../cpu/xtensa.js';
-import { provisionedSettingsImage, STORAGE_STORAGE_PART } from '../../tools/nvs-image.mjs';
+// Browser-safe on purpose: `src/` is loaded directly by index.html, so this
+// module must not reach into tools/ (whose CLI wrapper imports node:fs).
+import { provisionedSettingsImage, STORAGE_STORAGE_PART } from './nvs-image.js';
 import { ST7789 } from '../peripherals/st7789.js';
 import { LcdCam } from '../peripherals/lcd-cam.js';
 import { SI4732 } from '../peripherals/si4732.js';
@@ -473,7 +475,7 @@ export class ESP32S3 {
         let ok = false;
         for (let k = 0; k < seg.len; k++) {
           const a = (seg.addr + k) >>> 0;
-          if (this.sramOffset(a) < 0 && !(a >= ESP32S3_MAP.RTC_SLOW && a < ESP32S3_MAP.RTC_SLOW + ESP32S3_MAP.RTC_SLOW_SIZE)) {
+          if (this.sramOffset(a) < 0 && this.rtcSlowOffset(a) < 0) {
             ok = false;
             break;
           }
@@ -546,9 +548,8 @@ export class ESP32S3 {
     const M = ESP32S3_MAP;
     const sr = this.sramOffset(addr);
     if (sr >= 0 && sr + len <= this.dram.length) return this.dram.subarray(sr);
-    if (addr >= M.RTC_SLOW && addr + len <= M.RTC_SLOW + M.RTC_SLOW_SIZE) {
-      return this.rtcSlow.subarray(addr - M.RTC_SLOW);
-    }
+    const rtc = this.rtcSlowOffset(addr);
+    if (rtc >= 0 && rtc + len <= this.rtcSlow.length) return this.rtcSlow.subarray(rtc);
     return null;
   }
 
@@ -651,6 +652,33 @@ export class ESP32S3 {
     // them, so the table starts as a valid-but-empty table rather than zeros:
     // a zero slot is what turned the PHY init into `callx8 0`.
     for (let i = 0; i < PHY_ROMFUNC_SLOTS; i++) put(PHY_ROMFUNCS + i * 4, PHY_ROMFUNC_STUB(i));
+
+    // ---- ROM "sdk config" blob (BT/PHY controller) ----------------------
+    // The BT controller's ROM-compat layer asks the Mask ROM for its baked-in
+    // SDK configuration and then sizes a per-activity block from it:
+    //
+    //     0x4203abcc  callx8 a10            ; r_sdk_config_get_opts (0x4000504c)
+    //     0x4203abcf  l8ui a8, a10, 13      ; opts->ble_max_act
+    //     0x4203abd2  slli a10, a8, 4
+    //     0x4203abd5  add.n a10, a10, a8    ; a10 = count * 17
+    //     0x4203abd7  slli a10, a10, 2      ; a10 = count * 68 bytes
+    //     0x4203abda  callx8 a5             ; malloc_internal_wrapper(size)
+    //
+    // On silicon that pointer is the ROM's own .data, so the count is whatever
+    // the ROM was built with.  A stub returning 0 made the caller read byte 13
+    // of address 0x0000000D: the controller asked for a 0-byte allocation, the
+    // IDF wrapper logs "Malloc failed" for the NULL it gets back, and the blob
+    // dereferenced the NULL — the `ILLEGAL @0x403829ec` wall of stage 21.
+    //
+    // The blob below is that ROM data: a 64-byte struct whose only field this
+    // boot path reads is byte 13, the number of BLE activities (ESP-IDF's own
+    // BT_CTRL_BLE_MAX_ACT default is 10, and 10 x 68 = 680 bytes).  Everything
+    // else stays 0, which is the conservative "feature off" value for the
+    // ROM's optional knobs.
+    const sdkCfg = 0x3ff2d000;
+    this.romSdkConfigAddr = sdkCfg;
+    put(sdkCfg + 0, 0x00000003);  // struct version 3 (ROM data revision)
+    put(sdkCfg + 12, 10 << 8);    // byte 12 = 0, byte 13 = 10 (ble_max_act)
   }
 
   reset() {
@@ -690,7 +718,7 @@ export class ESP32S3 {
     if (addr >= M.DBUS_BASE && addr < M.DBUS_BASE + M.DBUS_SIZE) return this._extRead(addr, 0);
     if (addr >= M.IBUS_BASE && addr < M.IBUS_BASE + M.IBUS_SIZE) return this._extRead(addr, 1);
     if (addr >= M.ROM_BASE && addr < M.ROM_BASE + M.ROM_SIZE) return 0; // ROM code is HLE'd, data reads return 0
-    if (addr >= M.RTC_SLOW && addr < M.RTC_SLOW + M.RTC_SLOW_SIZE) return this.rtcSlow[addr - M.RTC_SLOW];
+    { const r = this.rtcSlowOffset(addr); if (r >= 0) return this.rtcSlow[r]; }
     if (addr >= M.ROM_DATA && addr < M.ROM_DATA + M.ROM_DATA_SIZE) return this.romData[addr - M.ROM_DATA];
     // A byte read of a 32-bit peripheral register returns the addressed byte
     // lane of that register, not the low byte four times.  The flash driver
@@ -722,6 +750,10 @@ export class ESP32S3 {
     if ((addr & 3) === 0) {
       const sr = this.sramOffset(addr);
       if (sr >= 0 && sr + 4 <= this.dram.length) return readU32(this.dram, sr);
+      // RTC RAM lives inside the peripheral window on this chip (0x600FE000),
+      // so it has to be recognised before the MMIO fallback swallows it.
+      const rtc = this.rtcSlowOffset(addr);
+      if (rtc >= 0 && rtc + 4 <= this.rtcSlow.length) return readU32(this.rtcSlow, rtc);
       if (addr >= 0x60000000 && addr < 0x60100000) return this._mmioRead(addr) >>> 0;
     }
     return (this.read8(addr) | (this.read8(addr + 1) << 8) | (this.read8(addr + 2) << 16) | (this.read8(addr + 3) << 24)) >>> 0;
@@ -734,7 +766,7 @@ export class ESP32S3 {
     if (sr >= 0) { this.dram[sr] = v; return; }
     if (addr >= M.DBUS_BASE && addr < M.DBUS_BASE + M.DBUS_SIZE) { this._extWrite(addr, 0, v); return; }
     if (addr >= M.IBUS_BASE && addr < M.IBUS_BASE + M.IBUS_SIZE) { this._extWrite(addr, 1, v); return; }
-    if (addr >= M.RTC_SLOW && addr < M.RTC_SLOW + M.RTC_SLOW_SIZE) { this.rtcSlow[addr - M.RTC_SLOW] = v; return; }
+    { const r = this.rtcSlowOffset(addr); if (r >= 0) { this.rtcSlow[r] = v; return; } }
     // ROM data area: the Mask ROM keeps its .data/.bss here, and the PHY ROM
     // function table that phy_get_romfuncs() hands out is written by the app.
     if (addr >= M.ROM_DATA && addr < M.ROM_DATA + M.ROM_DATA_SIZE) { this.romData[addr - M.ROM_DATA] = v; return; }
@@ -767,6 +799,8 @@ export class ESP32S3 {
     if ((addr & 3) === 0) {
       const sr = this.sramOffset(addr);
       if (sr >= 0 && sr + 4 <= this.dram.length) { writeU32(this.dram, sr, v); return; }
+      const rtc = this.rtcSlowOffset(addr);
+      if (rtc >= 0 && rtc + 4 <= this.rtcSlow.length) { writeU32(this.rtcSlow, rtc, v); return; }
       if (addr >= 0x60000000 && addr < 0x60100000) { this._mmioWrite(addr, v, 0xffffffff); return; }
     }
     this.write8(addr, v & 0xff);
@@ -782,6 +816,19 @@ export class ESP32S3 {
    * 0x40378000 name the same bytes (SOC_I_D_OFFSET); the 32 KiB below
    * 0x40378000 (0x40370000..0x40377FFF) has no DRAM alias.
    */
+  /**
+   * RTC (LP) RAM offset, or -1.  The ESP32-S3 window is 0x600FE000
+   * (SOC_RTC_SLOW_MEM_BASE) and the ESP32-classic alias 0x50000000 is kept
+   * pointing at the same 8 KiB, so a profile written for either chip family
+   * finds its RTC_DATA_ATTR variables.
+   */
+  rtcSlowOffset(addr) {
+    const M = ESP32S3_MAP;
+    if (addr >= M.RTC_SLOW && addr < M.RTC_SLOW + M.RTC_SLOW_SIZE) return addr - M.RTC_SLOW;
+    if (addr >= M.RTC_SLOW_ALIAS && addr < M.RTC_SLOW_ALIAS + M.RTC_SLOW_SIZE) return addr - M.RTC_SLOW_ALIAS;
+    return -1;
+  }
+
   sramOffset(addr) {
     if (addr >= 0x3fc88000 && addr < 0x3fd00000) return addr - 0x3fc88000;
     if (addr >= 0x40378000 && addr < 0x403e0000) return addr - 0x40378000;
@@ -842,7 +889,7 @@ export class ESP32S3 {
   isBacked(addr) {
     const M = ESP32S3_MAP;
     if (this.sramOffset(addr) >= 0) return true;
-    if (addr >= M.RTC_SLOW && addr < M.RTC_SLOW + M.RTC_SLOW_SIZE) return true;
+    if (this.rtcSlowOffset(addr) >= 0) return true;
     if (addr >= M.ROM_BASE && addr < M.ROM_BASE + M.ROM_SIZE) return true;
     if (addr >= M.DBUS_BASE && addr < M.DBUS_BASE + M.DBUS_SIZE) {
       const e = this.mmuTable[((addr - M.DBUS_BASE) >> 16) & (M.MMU_ENTRY_NUM - 1)] >>> 0;
@@ -2277,6 +2324,31 @@ export class ESP32S3 {
     // why the app can fill it) and the model starts it zeroed: every entry the
     // boot path uses is written by the app before it is called.
     this.romStubs.set(0x40005c58, () => PHY_ROMFUNCS); // phy_get_romfuncs
+    // r_sdk_config_get_opts: the ROM's baked-in BT/PHY SDK configuration.
+    // See _initRomData() for the layout and for the 0-byte allocation this
+    // unblocks.  The ROM also exports set_*()/get_hl_derived_opts() variants;
+    // only the plain getter is reached by this firmware's boot path.
+    this.romStubs.set(0x4000504c, () => this.romSdkConfigAddr); // r_sdk_config_get_opts
+    // ---- Bluetooth controller: not part of this model -------------------
+    // The ESP32-S3 runs its BLE controller out of Mask ROM (r_ble_util_buf_*,
+    // r_bt_bb_*, r_coex_*, btdm_controller_rom_data_init …).  Those entry
+    // points are ROM code this interpreter does not have, so BLE cannot be
+    // brought up here at all.  The one entry that decides the outcome is the
+    // ROM buffer environment: r_ble_util_buf_env_init() has to hand the
+    // controller its RX/ACL/ advertise buffer pools, and with no ROM there
+    // are none to hand out.
+    //
+    // Reporting that as a failure is what keeps the *firmware* in charge:
+    // btdm_controller_init() returns an error, bt.c frees the osi_funcs block
+    // it did allocate and returns ESP_ERR_INVALID_STATE, nimble_port_init()
+    // passes it up, ble.c logs "nimble_port_init failed" and returns, and
+    // app_main() carries on into its while(1) loop (encoder, tuning, RDS, …).
+    // Letting the stub return 0 instead made the controller believe its buffer
+    // environment existed; it then walked on into its error path and freed a
+    // pointer that is not in any heap, which trips
+    // "assert failed: heap_caps_base.c:80 (heap != NULL)" — the panic that
+    // used to end the boot.
+    this.romStubs.set(0x40003204, () => 1); // r_ble_util_buf_env_init -> no ROM buffer pools
     this.phyRomCalls = new Map();
     for (let i = 0; i < PHY_ROMFUNC_SLOTS; i++) {
       this.romStubs.set(PHY_ROMFUNC_STUB(i), () => {

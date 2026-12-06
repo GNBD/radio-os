@@ -625,12 +625,82 @@ A를 채널 0 edge·B를 level, B를 채널 1 edge·A를 level로 배선하면 �
 되어 드라이버의 `÷4` 뒤에 `encoder_get_delta()`가 ±1이 됩니다
 (`tests/stage21.mjs`, 실기 펌웨어의 PCNT 설정 그대로).
 
-### 남은 관문 (21단계 기준)
+## 5-20. BLE는 스스로 물러나고, 메인 루프가 돈다 (22단계)
 
-1. **NimBLE 브링업** — 화면을 그린 뒤 `BLE_INIT: Malloc failed` →
-   `ILLEGAL 0x000000 @0x403829EC`. 내부 DRAM 힙이 부족한 것으로 보입니다. 메인
-   루프가 돌지 않아 엔코더 → 주파수 변화가 아직 관측되지 않습니다.
-2. **`textWidth()` = 0** — LGFX `TC_DATUM` 글자가 지정한 x에서 시작합니다.
+21단계의 마지막 정지(`BLE_INIT: Malloc failed` → `ILLEGAL 0x000000 @0x403829EC`)는
+**힙 부족이 아니었습니다.** 그 시점 내부 DRAM 여유는 102,976바이트였고 최대 연속
+블록도 같은 크기였습니다(`heap_t`의 `total_free_bytes`/`largest_free_block`을 직접
+읽어 확인). 실제 원인은 두 가지입니다.
+
+1. **컨트롤러가 ROM에 묻는 SDK 설정이 0이었습니다.** 실행 추적:
+
+   ```
+   0x4203abcc  callx8 a10          ; r_sdk_config_get_opts (0x4000504C)
+   0x4203abcf  l8ui  a8, a10, 13   ; opts->ble_max_act
+   0x4203abd7  slli  a10, a10, 2   ; a10 = count * 68
+   0x4203abda  callx8 a5           ; malloc_internal_wrapper(size)
+   ```
+
+   ROM 스텁이 0을 돌려주면 `l8ui a8, a10=0, 13`은 주소 `0x0000000D`를 읽어 0이
+   되고, `heap_caps_malloc(0, INTERNAL|DMA)`는 NULL → IDF 래퍼가
+   `Malloc failed`를 찍습니다. `_initRomData()`가 이제 ROM 데이터
+   (`0x3FF2D000`)에 그 구조체를 두고 13번 바이트를 10(액티비티 수)으로 채웁니다
+   (`10 × 68 = 680바이트`).
+
+2. **ESP32-S3의 BLE 컨트롤러는 Mask ROM 코드입니다.** `r_ble_util_buf_env_init`
+   이하 버퍼 풀·BB/COEX 루틴은 인터프리터에 없는 ROM 코드라, 컨트롤러는 자기
+   버퍼 환경을 절대 얻을 수 없습니다. 스텁이 **성공(0)**을 돌려주면 컨트롤러는
+   버퍼가 있다고 믿고 진행하다 오류 경로에서 **힙에 없는 포인터를 free**해
+   `assert failed: heap_caps_base.c:80 (heap != NULL)`로 패닉합니다. 스텁이
+   **실패(1)**를 돌려주면 `btdm_controller_init()`이 오류를 반환하고, `bt.c`가
+   자기가 잡은 `osi_funcs` 블록을 해제한 뒤 `ESP_ERR_INVALID_STATE`를 돌려주며,
+   `nimble_port_init()` → `ble.c: nimble_port_init failed 257`로 펌웨어 자신의
+   오류 경로를 타고 `app_main()`이 `while (1)`로 넘어갑니다. **BLE는 모델에
+   없다는 사실을 ROM 경계에서 정직하게 알리는 쪽**이 맞습니다.
+
+그 결과 실기 펌웨어의 메인 루프가 돌고, 엔코더가 끝-단으로 동작합니다:
+
+```
+PCNT(±4) → encoder_get_delta() → on_encoder() → radio_apply()
+        → FM_TUNE_FREQ(9760) → page_radio() → display_flush()
+```
+
+| 항목 | 부팅 직후 | 디텐트 1칸(CW) |
+|---|---|---|
+| SI4732 | 97.50 MHz | **97.60 MHz** |
+| 마지막 명령 | `FM_RSQ_STATUS` | `FM_TUNE_FREQ (0,38,32)` |
+| 패널 | 246,500 px | **300,900 px** |
+| 프레임버퍼 | — | 43픽셀 변화 |
+
+### 같이 고친 것
+
+- **RTC(LP) RAM 창**: ESP32-S3는 `0x600FE000`(SOC_RTC_SLOW_MEM_BASE)이고
+  ESP32 클래식의 `0x50000000`이 아닙니다. 앱 이미지가 `0x600FE000`에
+  RTC_DATA_ATTR 세그먼트를 싣고 부팅 로그도 `At 600FE060 len 1F88`입니다.
+  두 주소가 같은 8 KiB를 가리키도록 `rtcSlowOffset()`을 두고, `read32/write32`가
+  MMIO보다 먼저 RTC를 보게 했습니다(그 전에는 32비트 접근이 주변장치 창으로
+  새어 나갔습니다).
+- **INVON은 색 변환이 아닙니다**: 이 IPS 모듈의 `INVON (0x21)`은 유리 극성
+  보정이라, `toRGBA()`에서 `~p`를 한 번 더 하면 어두운 UI가 크림색이 됩니다.
+  `inverted`는 패널 상태로만 남깁니다(`MADCTL`의 `MY`를 두 번 적용하지 않는 것과
+  같은 원리).
+- **브라우저 로딩**: `src/soc/esp32s3.js`가 `tools/nvs-image.mjs`(CLI 래퍼,
+  `node:fs` import)를 가져오고 있어 `index.html`의 모듈 그래프가 로드 시점에
+  죽었습니다. NVS 포맷은 `src/soc/nvs-image.js`(Node import·`Buffer` 없음)로
+  옮기고, `tools/nvs-image.mjs`는 `node:fs`만 가진 CLI로 남겼습니다.
+  `tests/lib/browser-safe.mjs`가 `src/main.js`에서 닿는 모든 모듈의 import를
+  훑어 `node:`·bare import·`require()`·`Buffer`를 찾습니다.
+- **모바일 프레임 예산**: `tick()`이 `soc.run(200000)`을 한 번에 돌려 Android
+  브라우저 메인 스레드를 150~300 ms 잡았습니다(터치 먹통). 5,000명령 단위로
+  자르고 프레임당 6 ms 예산으로 제한합니다.
+
+### 남은 관문 (22단계 기준)
+
+1. **BLE 자체** — 위 2번(Mask ROM 코드 부재)이라 이 모델에서는 브링업하지
+   않습니다. 펌웨어는 정상 오류 경로로 넘어갑니다.
+2. **`textWidth()`** — LGFX가 쓰는 `float.s`/`mul.s`/`trunc.s`(65536 스케일)는
+   `tests/stage22.mjs`에서 계측으로 통과합니다. 화면에서 `TC_DATUM` 글자가
+   밀리는지에 대한 최종 판정은 남아 있습니다(글자 내용은 정확).
 3. **NVS `BLOB_IDX` 형식** — 1.2.33이 쓰는 v2 blob(인덱스 + 청크)은 아직
    재현하지 않았습니다(현재는 v1 스팬 형식으로 프로비저닝).
 

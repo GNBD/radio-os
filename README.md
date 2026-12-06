@@ -1,4 +1,4 @@
-# ATS-Mini Web Emulator — stage 21
+# ATS-Mini Web Emulator — stage 22
 
 ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터입니다.
 순수 ES Modules + Canvas + Web Audio로만 되어 있어 **빌드 도구가 필요 없습니다.**
@@ -23,6 +23,7 @@ ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터�
 - 19단계: **실기 펌웨어가 패널에 정상 스플래시를 그립니다** — 8080 버스 규약(2-cycle 명령의 둘째 바이트·`LCD_MISC`의 D/C·픽셀 버스트 앞 4바이트 헤더)과 이 모듈의 창/오프셋 모델(170×320·offset 35·`MV|MY`)을 바로잡아 세로 줄무늬가 사라졌습니다. **`esp_wifi_init()`의 `abort()`도 돌파**(SHA 가속기 모델·PHY ROM 함수 표·아날로그 I²C 상태·온도 센서)해 PHY 초기화까지 진행합니다. **웹 UI 전면 개선** — 키보드 전역 바인딩, OK가 더 이상 음소거를 토글하지 않음, 앱 `.bin` 자동 `0x10000` 배치, 플래시 맵 겹침 수정, 접이식 패널
 - 20단계: **PHY 전체 캘리브레이션이 끝까지 돕니다** — RF 프런트엔드(FE, `0x60006000`)의 캘리브레이션 완료 비트와 Wi-Fi MAC 전원(클럭 도메인) 핸드셰이크를 모델링해 `phy_init`이 **캘리브레이션 표를 저장**하고 지나갑니다. 그 뒤 `esp_wifi_start()`의 AP 브링업이 MAC 핸드셰이크를 통과합니다. **ROM `crc32_le`/`crc32_be` HLE**(NVS 페이지·엔트리 체크섬이 실제 값이 됨) · **`software_reset` 스텁**(`esp_restart()` 관측·코어 정지) · **`tools/nvs-image.mjs`**(실기 NVS 페이지 포맷으로 프로비저닝 이미지 생성, `--provision`)를 추가했습니다. 부팅은 첫 부팅 설정 마법사(`wifi_start_apsta()`)의 Wi-Fi AP 시작에서 멈춥니다(아래 20단계 참고)
 - 21단계: **실기 펌웨어가 라디오 메인 화면(`page_radio()`)을 그립니다** — NVS가 열리지 않던 진짜 원인은 ① 설정이 `nvs`가 아니라 **`settings` 파티션**에 있고 ② NVS 엔트리 키의 16바이트 필드가 **0xFF가 아니라 0x00 패딩**(아이템 해시에 그대로 들어감)이라는 두 가지였습니다. `loadFlashSlots({ provision: true })`가 마법사를 마친 기기의 `settings` 파티션(네임스페이스 `miniradio`: `setup`=1 + 92바이트 설정 blob)을 씁니다. **IDF 5.5 `i2c_master` 드라이버**(명령 1개 단위 전송 + 인터럽트)를 모델링해 가상 SI4732가 실제로 ACK하고 `si4732: init ok` → **`start band=VHF mode=FM freq=97500000 Hz`**까지 갑니다. **PCNT(펄스 카운터)**와 GPIO 매트릭스 입력 라우팅을 모델링해 EC11 엔코더가 디텐트당 4펄스로 셉니다. 부팅은 화면을 그린 뒤 **BLE/NimBLE 브링업**에서 멈춥니다(아래 21단계 참고)
+- 22단계: **메인 루프가 돌고, 엔코더가 실제로 주파수를 바꿉니다** — `BLE_INIT: Malloc failed`는 힙 부족이 아니라 ① **BT 컨트롤러가 ROM에 묻는 SDK 설정**(`r_sdk_config_get_opts`, 13번 바이트 × 68바이트)을 스텁이 0으로 돌려줘 **0바이트 할당**이 된 것, ② ESP32-S3의 BLE 컨트롤러가 **Mask ROM 코드**라 이 모델에 존재할 수 없다는 것이었습니다. ROM 설정을 데이터로 채우고 버퍼 풀 ROM 항목이 실패를 알리게 하자 `esp_bt_controller_init -9` → `nimble_port_init failed 257` → `app_main()`의 `while(1)`로 **펌웨어 자신의 오류 경로**를 타고 넘어갑니다. 그 상태에서 EC11 디텐트 한 칸이 **97.50 → 97.60 MHz**, `FM_TUNE_FREQ` 전송, 패널 246,500 → 300,900픽셀 재그리기까지 끝-단으로 확인됩니다. 함께: **INVON 색 반전 제거**(IPS 극성 보정은 색 변환이 아님), **`src/soc/nvs-image.js` 분리**(브라우저가 `node:fs`를 끌어와 로딩이 죽던 문제) + **import 그래프 브라우저 안전성 테스트**, **모바일 먹통 수정**(`tick()` 5,000명령/6 ms 예산), RTC RAM을 S3 창 `0x600FE000`으로
 
 ![부팅 화면](docs/screenshot.png)
 
@@ -1163,6 +1164,79 @@ NACK·`TRANS_COMPLETE`/`INT_CLR`·`GET_REV`·`FM_TUNE_FREQ`), 그리고 이미�
 
 ![라디오 메인 화면](docs/screenshot-stage21.png)
 
+### 22단계: BLE는 스스로 물러나고, 메인 루프·엔코더가 실제로 돕니다
+
+21단계가 화면을 그린 직후 `BLE_INIT: Malloc failed` → `ILLEGAL 0x000000 @0x403829EC`로
+멈춘 원인은 **힙 부족이 아니었습니다**. 세 가지가 겹쳐 있었습니다.
+
+1. **BT 컨트롤러의 ROM SDK 설정이 없었습니다.** BLE 블롭은 실리콘 ROM에 물어
+   (`r_sdk_config_get_opts`, `0x4000504C`) 그 구조체의 **13번 바이트 × 68바이트**로
+   액티비티 블록을 잡습니다. ROM 스텁이 0을 돌려주는 바람에 13번 바이트를
+   주소 `0x0000000D`에서 읽어 0이 됐고, `malloc_internal_wrapper(0)` →
+   `heap_caps_malloc(0, INTERNAL|DMA)` → NULL → **"Malloc failed"**가 됐습니다.
+   이제 ROM 데이터에 그 SDK 설정을 둡니다(`romSdkConfigAddr`, 13번 바이트 = 10개
+   액티비티 → 680바이트). 힙은 사실 넉넉했습니다 — 그 시점 내부 DRAM 여유는
+   **102,976바이트(최대 연속 블록도 102,976)**였습니다.
+2. **BLE 컨트롤러 자체는 이 모델에 존재할 수 없습니다.** 버퍼 풀(`r_ble_util_buf_*`),
+   BB/COEX 루틴은 모두 ESP32-S3의 **Mask ROM 코드**인데 인터프리터에는 그 코드가
+   없습니다. ROM 항목이 "버퍼 풀 없음"을 알리면 `btdm_controller_init()`이 오류를
+   돌려주고, `bt.c`가 자기가 잡았던 `osi_funcs` 블록을 해제한 뒤
+   `nimble_port_init()` → `ble.c: nimble_port_init failed 257`로 **펌웨어 자신의
+   오류 경로**를 타고 `app_main()`이 `while (1)` 루프로 넘어갑니다. (스텁이 0을
+   돌려주면 컨트롤러가 오류 경로에서 **힙에 없는 포인터를 free**해
+   `assert failed: heap_caps_base.c:80 (heap != NULL)`로 패닉했습니다.)
+3. **패널 색이 반전돼 있었습니다.** 이 IPS 모듈의 `INVON (0x21)`은 유리 극성
+   보정이고 프레임 색 변환이 아닙니다. `toRGBA()`가 `~p`로 한 번 더 뒤집어
+   어두운 배경(`0x0862`)이 크림색으로 나왔습니다 — 이제 `inverted`는 패널 상태로만
+   기록하고 픽셀은 그대로 씁니다. (`MADCTL`의 `MY`를 두 번 적용하지 않는 것과 같은 원리)
+
+그 결과 실기 `.bin`이 **메인 루프**에 들어갑니다:
+
+```
+I (2772) BLE_INIT: Feature Config, ADV:1, BLE_50:1, DTM:1, SCAN:1, CCA:0, SMP:1, CONNECT:1
+E (2773) BLE_INIT: esp_bt_controller_init -9
+E (2774) ble: nimble_port_init failed 257
+I (2779) eibi: EIBI 97500 kHz @ UTC 0 min -> (none)
+...
+I (4796) eibi: EIBI 97600 kHz @ UTC 0 min -> (none)      ← 엔코더 한 칸
+```
+
+**엔코더 끝-단 검증**: `PCNT` 디텐트(±4) → `encoder_get_delta()` → `on_encoder()` →
+`FM_TUNE_FREQ`(I2C, 9760) → `page_radio()` 재그리기. 실제 값:
+
+| 항목 | 이전 | 한 칸 시계방향 뒤 |
+|---|---|---|
+| SI4732 주파수 | 97.50 MHz | **97.60 MHz** |
+| 마지막 I2C 명령 | `FM_RSQ_STATUS` | `FM_TUNE_FREQ (0,38,32)` |
+| 패널 픽셀 | 246,500 | **300,900** |
+| 프레임버퍼 | — | 43픽셀 변화(주파수 글자) |
+
+![22단계 라디오 화면](docs/screenshot-stage22.png)
+
+#### 웹 쪽 수정 (모바일 먹통 · 로딩 실패)
+
+- **`src/soc/esp32s3.js`가 `tools/nvs-image.mjs`를 import**하고 있었고 그 CLI 래퍼가
+  `node:fs`를 import해서, 브라우저에서 모듈 그래프 전체가 로드 시점에 죽었습니다
+  (화면은 뜨는데 명령이 하나도 안 도는 상태). NVS 이미지 빌더의 순수 로직을
+  **`src/soc/nvs-image.js`**(Node import·`Buffer` 없음)로 옮기고, `tools/nvs-image.mjs`는
+  `node:fs`만 가진 얇은 CLI로 남겼습니다. `tests/lib/browser-safe.mjs`가
+  `src/main.js`에서 닿는 모든 모듈을 훑어 `node:`·bare import·`require()`·`Buffer`를
+  찾아내고, `stage22`·`ui-smoke`가 이 검사를 항상 돌립니다.
+- **모바일에서 터치가 먹통**이 되던 문제: `tick()`이 `soc.run(200000)`을 한 번에
+  동기 실행해 Android 브라우저 메인 스레드를 150~300 ms씩 잡았습니다. 5,000명령
+  단위 + **프레임당 6 ms 예산**으로 잘라 매 프레임이 짧게 끝나고, 남은 일은 다음
+  프레임(`requestAnimationFrame`)으로 넘깁니다.
+
+검증: `tests/stage22.mjs` (34검사) — 브라우저 안전성, ROM SDK 설정(0x3FF2D000·13번
+바이트 10), RTC RAM 두 창(`0x600FE000`/`0x50000000`), INVON 무반전(배경 rgb(8,12,16)·
+흰색 유지), `float.s`/`mul.s`/`trunc.s`(LGFX `textWidth()` 스케일 65536), 그리고 실기
+회귀(BLE 정상 실패 · 트랩 없음 · EIBI · 엔코더 97.50→97.60 · 패널 재그리기 · I2C NACK 0).
+`npm test` **0 FAIL**.
+
+참고: RTC(LP) RAM의 ESP32-S3 창은 `0x600FE000`입니다(ESP32 클래식의 `0x50000000`이
+아님). 앱 이미지 자체가 `0x600FE000`에 RTC_DATA_ATTR 세그먼트를 싣고, 부팅 로그의
+RTC 힙 영역도 `At 600FE060 len 1F88`입니다. 이제 두 주소가 같은 8 KiB를 가리킵니다.
+
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
 
 `bm/ats-mini-bootloader-v4.bin`(20,000 B, entry `0x403C88B8`)을 `0x0`, 파티션 테이블을 `0x8000`, 앱을 `0x10000`에 굽고 **2차 부트로더부터** 부팅하면 실제 부트로더 코드가 실행됩니다.
@@ -1356,7 +1430,7 @@ ROM 주소는 ESP-IDF `esp32s3.rom.ld`·`esp32s3.rom.libc.ld`의 실제 주소�
 - **인터럽트는 1단계(레벨1)만** — `INTENABLE`/`INTERRUPT`/`INTCLEAR`, `PS.INTLEVEL`, 벡터(`VECBASE+0x300`)·`RFE`/`RFI`를 구현했고 SYSTIMER·TIMG0 알람을 CPU 인터럽트로 올립니다. 6단계에서 `_xtos_ints_on/off`·`xthal_get/set_ccompare`·`xthal_get_ccount`·`xthal_set_intclear` ROM 스텁, CCOMPARE 코어 타이머 인터럽트, 레벨 소스 추적(`_setLevelSource`)을 연결했고, 7단계에서 **코어 간 IPI**(`SYSTEM_CPU_INTR_FROM_CPU_0..3` → 매트릭스 소스 79..82)를 넣었습니다. 다만 앱의 레벨1 벡터 슬롯이 `break 1,0`으로 끝나 실제 핸들러 설치 경로는 아직 모델링하지 못했습니다(README 7단계 참고). 다중 레벨·NMI·디버그 예외는 없습니다.
 - **외부 메모리 창은 실제와 같은 32MB** — d-bus `0x3C000000`·I-bus `0x42000000` 각 512 × 64KB, 엔트리 단위로 플래시/PSRAM 페이지가 번역됩니다. 플래시는 16MB(W25Q128) 한 벌, PSRAM은 8MB 배열입니다.
 - **윈도우는 실리콘과 같은 16×4 링** — `WINDOWBASE`/`WINDOWSTART`가 실제 레지스터이고 `WindowOverflow/Underflow` 벡터(스필/리필)가 실행됩니다(8단계).
-- **ESP-IDF 완전 부팅은 아직** — 21단계 기준 실기 `GNBD_miniradio_1.2.33_app.bin`은 `app_main` → LittleFS 마운트/포맷 → `lua selftest ok` → `encoder init` → `display_init()` → 패널 스플래시 → `esp_wifi_init()` 반환 → **`phy_init` 전체 캘리브레이션 완료(캘리브레이션 표 저장)** → **`esp_wifi_start()`의 AP 브링업(`wifi:mode : sta … + softAP`, `enable tsf`)**까지 갑니다(그리고 `settings` 파티션이 프로비저닝된 기기에서는) **`start band=…` + `page_radio()`(패널 246,500픽셀, FM 메인 화면)**까지 갑니다. 남은 관문: ① **NimBLE 브링업** — 화면을 그린 뒤 `BLE_INIT: Malloc failed` → `ILLEGAL 0x000000 @0x403829EC`로 멈춥니다(내부 DRAM 힙 부족으로 보입니다). 그래서 메인 루프가 돌지 않아 엔코더 회전이 화면 주파수를 바꾸는 것까지는 아직 관측하지 못합니다. ② **`textWidth()`가 0** — LGFX의 `TC_DATUM` 글자가 가운데가 아니라 지정한 x에서 시작합니다(내용은 정확). ③ 1.2.33이 쓰는 NVS `BLOB_IDX`+청크 형식(현재 프로비저닝은 v5.5가 여전히 읽는 v1 스팬 형식). ④ Wi-Fi AP 시작은 `setup=`1이 없는 **공장 초기 기기**에서만 도는 경로이고, 그 AP 브링업은 비컨 버퍼 할당(`wifi:alloc eb len=752`)에서 멈춥니다.
+- **ESP-IDF 완전 부팅은 아직** — 22단계 기준 실기 `GNBD_miniradio_1.2.33_app.bin`은 `app_main` → LittleFS 마운트/포맷 → `lua selftest ok` → `encoder init` → `display_init()` → 패널 스플래시 → `esp_wifi_init()` 반환 → **`phy_init` 전체 캘리브레이션 완료** → `page_radio()`(패널 246,500픽셀, FM 97.50 MHz) → **`BLE_INIT` 실패를 펌웨어가 스스로 처리**(`nimble_port_init failed 257`) → **`while(1)` 메인 루프**(EIBI 갱신, `FM_RSQ_STATUS` 폴링)까지 갑니다. 그 루프에서 **엔코더 한 칸이 97.60 MHz로 튜닝하고 패널을 다시 그립니다**. 남은 관문: ① **BLE 자체는 모델에 없음** — ESP32-S3의 BLE 컨트롤러는 Mask ROM 코드(`r_ble_util_buf_*`·BB/COEX)라서 이 인터프리터로는 브링업할 수 없습니다(그래서 ROM 버퍼 환경이 실패를 알리고 펌웨어가 정상 오류 경로로 넘어갑니다). ② **`textWidth()`** — LGFX가 쓰는 `float.s`/`mul.s`/`trunc.s`(65536 스케일)는 이제 계측으로 검증했지만, 화면에서 `TC_DATUM` 글자가 한 칸 밀리는지에 대한 판정은 남아 있습니다(내용은 정확). ③ 1.2.33이 쓰는 NVS `BLOB_IDX`+청크 형식. ④ Wi-Fi AP 브링업은 `setup=1`이 없는 공장 초기 기기에서만 도는 경로입니다.
 - **병렬 LCD 검증 범위** — `LCD_CAM`(8080 i80) + GDMA 경로는 샘플 펌웨어와 **실기 `.bin`(19단계: 정상 스플래시)** 둘 다에서 확인했습니다. 실기 경로는 `Bus_Parallel8`의 바이트 규약(2-cycle 명령·`LCD_MISC` D/C·버스트 4바이트 헤더)과 170×320·offset 35·`MV|MY` 창 모델을 그대로 따릅니다. RGB/YUV 변환·카메라·AFIFO 백프레셔는 모델링하지 않습니다. LGFX의 `textWidth()`가 0을 돌려주는 바람에 `TC_DATUM` 글자가 가운데가 아니라 지정한 x에서 시작합니다(화면 내용은 읽을 수 있습니다).
 - **Xtensa 확장 미구현** — 단정밀도 FPU는 17단계에서 서브셋(`ADD/SUB/MUL/MADD/MSUB/…S`, `FLOAT/TRUNC`, `LSI/SSI`, 비교·조건 이동)을 구현했습니다. 그 밖의 FP(`RECIP0/SQRT0` 등)·MAC16·ESP32-S3 벡터(`ee.*`) 명령은 만나면 `Illegal instruction`으로 정지하고 PC/명령/이유를 표시합니다.
 - **Wi-Fi/BLE는 드라이버가 아님** — UI가 조작하는 가상 상태 머신이며, 펌웨어는 `0x600A0000` 가상 제어 블록으로 켜고 끌 수만 있습니다.

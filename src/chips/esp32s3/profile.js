@@ -33,8 +33,15 @@ export const ESP32S3_MAP = {
   ROM_SIZE: 0x60000,
   ROM_DATA: 0x3ff00000, // ROM data area (ets_rom_layout_p and friends)
   ROM_DATA_SIZE: 0x40000,
-  RTC_SLOW: 0x50000000,
+  // RTC (LP) RAM.  On the ESP32-S3 the 8 KiB "slow" RTC memory sits in the
+  // peripheral window at 0x600FE000 (SOC_RTC_SLOW_MEM_BASE), not at the
+  // ESP32-classic 0x50000000: the real firmware's own image carries an
+  // RTC_DATA_ATTR segment at 0x600FE000, and heap_caps_init() registers the
+  // leftover of that window as an RTC heap region ("At 600FE060 len 1F88" in the
+  // boot log).  0x50000000 stays as the alias ESP32 code expects.
+  RTC_SLOW: 0x600fe000,
   RTC_SLOW_SIZE: 0x2000,
+  RTC_SLOW_ALIAS: 0x50000000,
   // One MMU table, shared by both buses.  The S3 has no per-bus table: entry
   // (vaddr & 0x1FFFFFF) >> 16 translates the 64 KiB page at the same linear
   // offset of the D-bus (0x3C000000) and I-bus (0x42000000) windows alike

@@ -110,6 +110,13 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       try { soc.run(4000); } catch (e) { break; }
     }
   }
+  // Let the firmware's main loop poll the encoder and redraw before the
+  // snapshot: the knob only reaches the screen after the next loop pass
+  // (on_encoder() -> radio_apply() -> page_radio()).
+  if (detents) {
+    for (const [a, b] of [[1, 1], [1, 1]]) { soc.setGpioInput(A, a); soc.setGpioInput(B, b); }
+    try { soc.run(2_000_000); } catch (e) { /* budget/trap: render what we have */ }
+  }
   const r = panelToPng(soc, out);
   console.log(`wrote ${out} (${r.width}x${r.height}, ${r.pixels} pixels drawn), stop: ${stop}`);
   console.log(`  si4732: ${JSON.stringify(soc.si4732.state())}`);

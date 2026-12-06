@@ -145,7 +145,9 @@ const milestones = [
   ['settings read from NVS (storage_load_settings)', /storage: .*freq=[0-9]+ Hz/],
   ['SI4732 init (i2c_master)', /si4732: init ok \(addr=0x/],
   ['radio tuned + page_radio (start band=…)', /main: start band=/],
-  ['BLE/NimBLE bring-up (next wall)', /BLE_INIT: Malloc failed/],
+  ['BLE controller ROM missing: init fails cleanly', /BLE_INIT: esp_bt_controller_init -9/],
+  ['nimble_port_init() reports the failure', /ble: nimble_port_init failed/],
+  ['main loop runs (EIBI refresh)', /eibi: EIBI [0-9]+ kHz/],
   ['firmware panic (abort)', /abort\(\) was called at PC/],
 ];
 
@@ -210,10 +212,13 @@ const pcntBefore = soc.pcnt ? soc.pcnt.count[0] : 0;
 const siBefore = soc.si4732.lastCommand;
 const freqBefore = soc.si4732.state().freqMHz;
 if (encA >= 0 && encB >= 0) {
-  for (const [a, b] of [[0, 1], [1, 1], [1, 0], [0, 0]]) {
+  // One full detent in the order the EC11 actually produces (11 → 01 → 00 →
+  // 10 → 11).  Each edge gets a few thousand instructions so the firmware's
+  // loop can see the counter change.
+  for (const [a, b] of [[0, 1], [0, 0], [1, 0], [1, 1]]) {
     soc.setGpioInput(encA, a);
     soc.setGpioInput(encB, b);
-    try { soc.run(2000); } catch (e) { break; }
+    try { soc.run(3000); } catch (e) { break; }
   }
   if (encSW >= 0) {
     soc.setGpioInput(encSW, 0);
@@ -227,7 +232,7 @@ const freqAfter = soc.si4732.state().freqMHz;
 const reacted = siAfter !== siBefore || freqAfter !== freqBefore;
 console.log(`  encoder after boot: PCNT ${pcntBefore} -> ${soc.pcnt ? soc.pcnt.count[0] : '?'} pulses ` +
   `(4 = one detent); tune ${freqBefore.toFixed(2)} -> ${freqAfter.toFixed(2)} MHz, last cmd ${siAfter}; ` +
-  `the app ${reacted ? 'reacted' : 'was not in its main loop (stopped at BLE init)'}`);
+  `the app ${reacted ? 'reacted (main loop)' : 'did not react'}`);
 
 // What the run proves: the core really executes the image (entry -> flash-mapped
 // code -> ROM calls), the MMU/flash/PSRAM path is used, and the run is

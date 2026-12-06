@@ -291,9 +291,12 @@ console.log('== real firmware: settings read, radio screen, encoder (when the im
     detent(false);
     ok(a.soc.pcnt.count[0] === 0, 'and one back returns to 0');
 
-    // Where it stops: the next wall is BLE/NimBLE bring-up, after page_radio().
-    ok(/BLE_INIT: Malloc failed/.test(uart) || /illegal instruction/.test(stop),
-      'the run stops after the radio screen (BLE/NimBLE bring-up is stage 22)', stop);
+    // Where the radio screen ends and stage 22 begins.  The BLE controller's
+    // bring-up (and how far the firmware gets past it) is asserted in
+    // tests/stage22.mjs; here only the ordering matters: the screen is up
+    // before the controller is asked to start.
+    ok(/BLE_INIT: Feature Config/.test(uart),
+      'the firmware reaches the BLE phase after page_radio()', stop);
   }
 }
 
