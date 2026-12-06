@@ -1062,7 +1062,21 @@ export class XtensaCPU {
       }
 
       if (r === 1 && op1 === 0 && op2 === 0) { // MOVSP t, s
-        this.setAr(t, this.ar(s));
+        // MOVSP moves the stack pointer of the current window and, because the
+        // 16 bytes just below the stack pointer are the *spill area* that the
+        // window vectors use for this frame's a0..a3, it carries that spill
+        // area down with it when the pointer moves lower (alloca() / a
+        // realigned frame).  Moving only the register left the caller's saved
+        // a0..a3 behind: after an interrupt spilled the caller's window, the
+        // refill read the vacated 16 bytes and a RETW there returned through
+        // a0 = 1 (stage 18).
+        const oldSp = this.ar(t) >>> 0;
+        const newSp = this.ar(s) >>> 0;
+        if (newSp < oldSp) {
+          const spill = [0, 1, 2, 3].map((i) => this.read32((oldSp - 16 + i * 4) >>> 0));
+          for (let i = 0; i < 4; i++) this.write32((newSp - 16 + i * 4) >>> 0, spill[i]);
+        }
+        this.setAr(t, newSp);
         this.lastInsn = `movsp a${t}, a${s}`;
         return 1;
       }

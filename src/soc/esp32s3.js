@@ -556,10 +556,18 @@ export class ESP32S3 {
     // Bit 13 of the pointer value tells usual ROM code the table is present.
     put(0x3ff1fffc, layoutAddr); // ets_rom_layout_p
     // ets_rom_layout_t: { dram0_stack_shared_mem_start, dram0_rtos_reserved_start, ... }
-    // The ROM's own data/stack does not live in the app's DRAM window here, so
-    // the reserved DRAM range is empty at the top of DIRAM.
-    put(layoutAddr + 0, 0x3fcf0000);
-    put(layoutAddr + 4, 0x3fcf0000);
+    // The Mask ROM keeps its own .data/.bss at the top of DIRAM and IDF's heap
+    // setup punches that range out of the heap (see memory_layout_utils.c:
+    // `reserved[0] = [dram0_rtos_reserved_start, SOC_DIRAM_DRAM_HIGH)`).  The
+    // range is real and small: 0x3FCEEE34..0x3FCF0000 on a chip reads back as
+    // USB/UART/BT/coex/net80211/pp/PHY ROM data plus the Wi-Fi interface
+    // tables at 0x3FCEF820..0x3FCEF958.  Publishing an *empty* reserved range
+    // (both fields 0x3FCF0000) told the heap those tables were free memory, so
+    // the first allocation that reached 0x3FCEF820 overwrote the COEX adapter
+    // pointer that `libcoexist` stores at 0x3FCEF824 and Wi-Fi init jumped to 0
+    // (stage 18).
+    put(layoutAddr + 0, 0x3fce9710); // dram0_stack_shared_mem_start (ROM boot stacks)
+    put(layoutAddr + 4, 0x3fceee34); // dram0_rtos_reserved_start (ROM data/bss)
 
     // ---- ROM SPI-flash legacy data -------------------------------------
     // `rom_spiflash_legacy_data` (0x3FCEFFE4) points at a struct whose first

@@ -1,11 +1,11 @@
 {
   "name": "ats-mini-web-emulator",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": true,
   "type": "module",
   "description": "ATS-Mini (ESP32-S3 + SI4732) web emulator - real firmware interpreter (Xtensa LX7, dual core, PSRAM, ST7789, virtual SI4732)",
   "scripts": {
-    "test": "node tests/unit-encoding.mjs && node tests/unit-cpu-extras.mjs && node tests/profiles.mjs && node tests/boot-test.mjs && node tests/lcd-i80-test.mjs && node tests/multi-slot.mjs && node tests/stage7.mjs && node tests/stage8.mjs && node tests/stage9.mjs && node tests/stage10.mjs && node tests/stage11.mjs && node tests/stage12.mjs && node tests/stage13.mjs && node tests/stage14.mjs && node tests/stage15.mjs && node tests/stage16.mjs && node tests/stage17.mjs && node tests/ui-smoke.mjs",
+    "test": "node tests/unit-encoding.mjs && node tests/unit-cpu-extras.mjs && node tests/profiles.mjs && node tests/boot-test.mjs && node tests/lcd-i80-test.mjs && node tests/multi-slot.mjs && node tests/stage7.mjs && node tests/stage8.mjs && node tests/stage9.mjs && node tests/stage10.mjs && node tests/stage11.mjs && node tests/stage12.mjs && node tests/stage13.mjs && node tests/stage14.mjs && node tests/stage15.mjs && node tests/stage16.mjs && node tests/stage17.mjs && node tests/stage18.mjs && node tests/ui-smoke.mjs",
     "test:encoding": "node tests/unit-encoding.mjs",
     "test:boot": "node tests/boot-test.mjs",
     "test:i80": "node tests/lcd-i80-test.mjs",

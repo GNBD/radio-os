@@ -396,7 +396,7 @@ LGFX가 패널 클럭을 계산할 때 `ufloat.s`/`trunc.s`/`mul.s`를 실제로
 이동, `FLOAT/UFLOAT.S`는 `a / 2^imm`, `TRUNC/ROUND/FLOOR/CEIL/UTRUNC.S`는 `f * 2^imm`의 정수화,
 `LSI/SSI`는 FP 레지스터 한 개의 적재/저장입니다. 반올림 모드는 `FCR.RM`을 따릅니다.
 
-### 남은 관문 (17단계 기준)
+### 남은 관문 (17단계, 18단계에서 아래 5-18로 갱신)
 
 1. **프레임 내용이 앱의 스플래시가 아님** — 패널에 167,991픽셀, 창 `x 1..319, y 0..169`까지
    들어가지만 화면은 세로 줄무늬입니다. 첫 CASET이 `x 0..0`(1픽셀 폭)으로 잡히는 등
@@ -404,6 +404,69 @@ LGFX가 패널 클럭을 계산할 때 `ufloat.s`/`trunc.s`/`mul.s`를 실제로
 2. **NVS 초기화 실패** — LittleFS와 무관하게 `settings init`이 UNKNOWN ERROR로 끝납니다.
 3. **Wi-Fi 드라이버** — `wifi:Init dynamic rx buffer` 다음 `callx8 0`. 이 저장소는 Wi-Fi를 가상 제어
    블록으로만 모델링하므로 실제 드라이버 경로는 멈춥니다.
+
+## 5-18. ROM 레이아웃 표와 `MOVSP` 스필 영역 (18단계)
+
+17단계가 화면까지 도달한 뒤 실제로 밟은 두 관문입니다. 둘 다 "실기 트레이스가 증거"입니다.
+
+### (a) `ets_rom_layout_t`: ROM이 쓰는 DRAM을 힙에서 빼야 한다
+
+실기 ESP32-S3의 ROM 레이아웃 표는 다음을 알려줍니다(칩에서 직접 읽은 값).
+
+| 필드 | 값 | 의미 |
+|---|---|---|
+| `dram0_stack_shared_mem_start` | `0x3FCE9710` | ROM 부트 스택 아래끝(`SOC_ROM_STACK_START - SOC_ROM_STACK_SIZE` = `0x3fceb710 - 0x2000`) |
+| `dram0_rtos_reserved_start` | `0x3FCEEE34` | ROM 자신의 `.data/.bss` 시작. `0x3FCF0000`까지 4,556 B |
+
+IDF의 `heap/port/memory_layout_utils.c`는 `reserved[0] = [dram0_rtos_reserved_start, SOC_DIRAM_DRAM_HIGH)`를
+빼고 남은 구간을 힙으로 등록합니다. 그 4,556 B 안에는 USB/UART/BT/**coex/net80211/pp/PHY ROM 데이터**와
+**Wi-Fi 인터페이스 테이블 `0x3FCEF820..0x3FCEF958`**가 들어 있습니다.
+
+16단계까지 에뮬레이터는 이 두 필드를 모두 `0x3FCF0000`(= 예약 범위 없음)으로 발행했습니다. 그래서
+`heap_init`이 `At 3FCE9710 len 68F0`(26,864 B) 한 덩어리를 힙으로 등록했고, 23M 명령 부근에서 그 블록이
+할당되면서 `0x3FCEF824`(libcoexist가 `g_coex_adapter_funcs` 포인터를 두는 자리)가 덮였습니다. 그 뒤
+`esp_wifi_init()`이 어댑터 vtable의 `*(ptr+32)`을 호출해 `callx8 0` → `ILLEGAL @0x0`.
+
+고친 뒤 힙 로그는 실기와 같습니다.
+
+```
+I (26) heap_init: At 3FCC2EE8 len 26828   ← .bss 끝부터
+I (26) heap_init: At 3FCE9710 len 5724    ← ROM 부트 스택 재활용
+I (26) heap_init: At 3FCF0000 len 8000    ← 데이터 캐시 별칭 DRAM
+I (26) heap_init: At 600FE060 len 1F88    ← RTC fast
+```
+
+### (b) `MOVSP`는 스택 포인터 아래 16바이트도 함께 옮긴다
+
+Xtensa의 창 스필 벡터는 프레임의 `a0..a3`를 **스택 포인터 바로 아래 16바이트**에 저장합니다
+(`s32e a0, a9, -16` … `s32e a3, a9, -4`, 여기서 `a9`는 피호출자의 sp). 그래서 프레임을 다시 정렬하거나
+`alloca()`를 쓰는 `MOVSP`는 포인터가 **내려갈 때 그 16바이트를 새 위치로 복사**해야 합니다. 복사하지
+않으면 스필된 `a0`(반환 주소, 창 증가분 포함)이 빈 자리에 남고, 언더플로 벡터가 새 위치의 이웃 로컬
+변수를 "반환 주소"로 복원합니다 — 실측 증상은 `RETW`의 `a0 = 1`(`CALLINC=0`) → `ILLEGAL @0x420496fe`.
+
+```js
+// cpu/xtensa.js, MOVSP
+if (newSp < oldSp) {
+  const spill = [0, 1, 2, 3].map((i) => this.read32((oldSp - 16 + i * 4) >>> 0));
+  for (let i = 0; i < 4; i++) this.write32((newSp - 16 + i * 4) >>> 0, spill[i]);
+}
+```
+
+### 남은 관문 (18단계 기준)
+
+1. **프레임 내용이 앱의 스플래시가 아님(세로 줄무늬)** — 원인 후보를 좁혔습니다.
+   - 앱은 `display_fill_screen(UI_BG)`(=`0x0862`)로 칠하는데 스프라이트 메모리에는 `08 62`로 저장됩니다.
+     LGFX는 16비트 스프라이트를 `uint16_t`로 다루므로 이 바이트 순서는 에뮬레이터의 PSRAM 16비트
+     저장 경로(또는 LGFX의 색 변환)에서 한 번 더 확인해야 합니다.
+   - 드라이버는 행마다 **320픽셀**을 보내지만 창은 `x 1..319`(319칸)입니다 → 행마다 1픽셀씩 밀리고
+     홀수 바이트가 다음 행으로 넘어가 **바이트 짝이 행마다 뒤집힙니다**(관측: 행당 638/637 B 교대).
+     `CASET` 인자 4바이트 중 하나가 어디서 소비되는지(명령 인자 카운트) 확인이 다음 단계입니다.
+   - `LCD_MISC.CD`(bit30)를 DC 레벨로 쓰는 구현은 이 펌웨어에서 CASET 인자까지 데이터로 만들어
+     창 설정을 깨뜨렸습니다(되돌림). 드라이버가 명령/인자를 구분하는 실제 경로를 다시 봐야 합니다.
+2. **Wi-Fi 초기화 내부 abort** — `wifi_init: WiFi RX IRAM OP enabled` 뒤 Wi-Fi 블롭이
+   `abort() was called at PC 0x420bcf3e`로 패닉합니다. `callx8 0`은 해결됐고, 그 다음 함수
+   (`0x420bcf14`, `a2=0` 크기 클래스)가 5워드 범위를 복사한 뒤 자체 검사에 걸립니다.
+3. **NVS 초기화 실패** — LittleFS와 무관하게 `settings init`이 UNKNOWN ERROR로 끝납니다.
 
 ## 6. 어디를 고치면 무엇이 바뀌나
 
@@ -424,4 +487,6 @@ LGFX가 패널 클럭을 계산할 때 `ufloat.s`/`trunc.s`/`mul.s`를 실제로
 | 태스크 첫 실행에서 인자가 0으로 보임 | `WSR.PS`의 INTLEVEL 규칙과 `RFE` — 16단계(`tests/stage16.mjs`), 다음: CPU1 첫 컨텍스트 복원 |
 | 같은 이미지가 호출 방식에 따라 다르게 부팅 | `run()` 인터리브가 예산에 의존하지 않는지 — 16단계 |
 | 화면이 안 나옴 | `pixelsWritten`, `lcdCam`/`st7789` 모델, 핀맵 `lcd.*` |
+| Wi-Fi `callx8 0` / ROM 데이터가 덮임 | `_initRomData`의 `ets_rom_layout_t` 두 값(0x3FCE9710 / 0x3FCEEE34) — 18단계 |
+| `RETW`가 `a0=1`로 `ILLEGAL` | `MOVSP`가 스필 영역 16바이트를 옮기는지 — 18단계(`tests/stage18.mjs`) |
 | 엔코더가 안 먹음 | `pinmap.encoder.*`, `setGpioInput` 경로, 펌웨어의 디바운스/인터럽트 설정 |

@@ -103,6 +103,10 @@ const milestones = [
   ['display_init passed (LovyanGFX init ok)', /display: LovyanGFX init ok/],
   ['sprite created (PSRAM)', /display: sprite .*PSRAM/],
   ['display_init failed', /display init failed/],
+  ['Wi-Fi init (esp_wifi_init)', /wifi_init: rx ba win/],
+  ['Wi-Fi buffers initialised', /wifi:Init dynamic rx buffer num/],
+  ['Wi-Fi RX IRAM OP enabled (esp_wifi_init returns)', /WiFi RX IRAM OP enabled/],
+  ['firmware panic (abort)', /abort\(\) was called at PC/],
 ];
 
 const title = slotPaths ? (slotPaths.app || '(slots)') : fwPath;
@@ -123,7 +127,14 @@ for (const r of romCalls) uniq.set(r.name, (uniq.get(r.name) || 0) + 1);
 console.log('  ROM call histogram: ' + [...uniq.entries()].sort((a, b) => b[1] - a[1]).map(([n, c]) => `${n}×${c}`).join(' '));
 
 console.log(`  UART0: ${uart.length} bytes`);
-if (uart.length) console.log(uart.split('\n').slice(0, 24).map((l) => '    | ' + l).join('\n'));
+if (uart.length) {
+  const lines = uart.split('\n');
+  console.log(lines.slice(0, 24).map((l) => '    | ' + l).join('\n'));
+  if (lines.length > 34) {
+    console.log('    | ...');
+    console.log(lines.slice(-10).map((l) => '    | ' + l).join('\n'));
+  }
+}
 console.log('  boot milestones:');
 for (const [name, re] of milestones) {
   const hit = re.test(uart) || re.test(events);

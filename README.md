@@ -1,4 +1,4 @@
-# ATS-Mini Web Emulator — stage 16
+# ATS-Mini Web Emulator — stage 18
 
 ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터입니다.
 순수 ES Modules + Canvas + Web Audio로만 되어 있어 **빌드 도구가 필요 없습니다.**
@@ -18,6 +18,8 @@ ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터�
 - 10단계: **캐시 MMU 512엔트리 테이블 하나를 d-bus/I-bus 두 창이 공유**(실리콘과 동일) — 그 결과 `esp_mmu_vaddr_to_paddr` abort가 사라지고 LittleFS가 파티션을 찾아 마운트/포맷까지 진행
 - 11단계: **SPI0/1 플래시 명령 엔진을 IDF 드라이버가 쓰는 하드웨어 비트까지 모델링**(`cmd.flash_wren/se/be/ce/pp/rdsr/rdid`, `SPI_MEM_W*` 리틀엔디언, `ADDR[31:24]`=PP 길이, `WRSR` SR1/SR2) — `failed to erase ... err 263`(ESP_ERR_TIMEOUT)이 사라지고 **소거·페이지 쓰기·상태 폴백이 실제로 동작**합니다. LittleFS 포맷이 **CRC까지 유효한 슈퍼블록**을 기록·검증합니다. 저장소 루트에 `netlify.toml` 추가(빌드 없이 `.` 정적 배포)
 - 14단계: **Xtensa 윈도우드 ABI의 `setjmp`/`longjmp`** — `WINDOWSTART`/`WINDOWBASE`를 실제 레지스터로 만들고(read-back 포함), ROM `setjmp`(0x4000144C) HLE가 **newlib `jmp_buf` 68바이트 레이아웃**을 그대로 쓰게 했습니다. `longjmp`가 창을 모두 무효화(`wsr WINDOWSTART`)한 뒤 `RETW`→**윈도우 언더플로 벡터**로 a0..a3를 되살리는 경로가 이제 실제로 돕니다. 그 결과 **Lua 셀프테스트의 오류 경로가 끝까지 돌아 앱이 `display_init` 앞까지 진행**합니다(다음 관문: 창 겹침 레지스터 오염)
+- 17단계: **실기 펌웨어가 `display_init()`을 통과해 패널을 실제로 구동**(`LovyanGFX init ok` · `sprite 320x170 (PSRAM)` · 패널 167,991픽셀)
+- 18단계: **ROM 레이아웃 표(`ets_rom_layout_t`) 정정 → Wi-Fi `callx8 0` 돌파** · **`MOVSP`의 스필 영역 이동 구현** — 그 결과 `esp_wifi_init()`이 COEX 어댑터를 지나 `wifi_init: WiFi RX IRAM OP enabled`까지 반환하고, 스프라이트 그리기 루프의 `RETW a0=1` 트랩이 사라졌습니다. 프레임 내용(줄무늬)은 아직 남은 작업입니다
 
 ![부팅 화면](docs/screenshot.png)
 
@@ -801,6 +803,37 @@ address." 실기 드라이버가 쓴 값은 `0x002EB638`이었고, 실제 디스
 검증: `tests/stage17.mjs` (34검사) — CALL0/CALLX0의 CALLINC 보존, SUBX 피연산자, LSI/SSI 5비트
 변위, FPU 서브셋, LCD_CAM 레지스터 맵·TRANS_DONE·START 자기소거, GDMA INLink 20비트 복원,
 64비트 시프트 스텁, RNG. `npm test` **0 FAIL**.
+
+#### 9) 18단계 실기 `.bin` 결과 (정직한 범위)
+
+앱 + 실제 파티션 테이블, **코어당 30,000,000 명령** 예산, 앱 직부팅:
+
+- **CPU0 25,439,761 + CPU1 25,425,258 명령**(총 50.9M, 22.8 s), UART **4,634 B**, ROM 호출 857,645회.
+- 18단계가 고친 것 두 가지가 실기 트레이스로 확인됩니다.
+
+| # | 증상(실측) | 원인 | 고친 곳 |
+|---|---|---|---|
+| 1 | `wifi:Init dynamic rx buffer num: 32` 다음 `callx8 0` → `ILLEGAL @0x0` | `ets_rom_layout_t`가 ROM 예약 범위를 **비어 있다고**(`0x3FCF0000` 두 번) 알려, IDF 힙이 DIRAM 상단의 **ROM 자신의 .data/.bss**(`0x3FCEEE34..0x3FCF0000`, Wi-Fi 인터페이스 테이블 `0x3FCEF820..0x3FCEF958` 포함)를 사용 가능 메모리로 등록. 그 블록이 할당되면서 libcoexist가 `0x3FCEF824`에 둔 COEX 어댑터 포인터가 덮였고, `*(ptr+32)`이 0이 되어 호출 | `soc/esp32s3.js` `_initRomData` |
+| 2 | 스프라이트 그리기 루프에서 `RETW`가 `a0=1`(CALLINC=0)로 `ILLEGAL @0x420496fe` | `MOVSP`를 레지스터 이동만 구현. ISA는 스택 포인터가 **내려갈 때 그 아래 16바이트 스필 영역을 함께 옮기는데**, 그걸 빼먹어 인터럽트가 스필한 호출자의 `a0..a3`가 빈 자리에 남았고 언더플로 벡터가 이웃 로컬 변수(1, 1, 0xC, 1)를 복원 | `cpu/xtensa.js` `MOVSP` |
+
+- 통과: PSRAM 8MB · 메모리 테스트 · 듀얼코어 · `main_task` → `app_main()` · NVS · `LittleFS mounted` ·
+  `lua selftest ok` · `encoder: EC11 init` · `LovyanGFX init ok (320x170)` · `sprite 320x170 (106 KB, PSRAM)` →
+  **`wifi_init: rx ba win` · `wifi_init: tcp mss: 1440` · `wifi_init: WiFi IRAM OP enabled` ·
+  `wifi_init: WiFi RX IRAM OP enabled`**.
+- 정지: 그 다음 Wi-Fi 블롭 내부에서 `abort() was called at PC 0x420bcf3e on core 0` → 패닉 스텁
+  `0x403829DC`(… `ill`). `callx8 0`은 사라졌지만 **`esp_wifi_init()` 전체 반환은 아직**입니다.
+- 힙 영역 로그가 실제 칩과 같아졌습니다: `heap_init: At 3FCC2EE8 len 26828` ·
+  **`At 3FCE9710 len 5724`**(ROM 부트 스택 재활용) · `At 3FCF0000 len 8000` · `At 600FE060 len 1F88`.
+  ROM 데이터 `0x3FCEEE34..0x3FCF0000`는 힙에서 빠집니다.
+- **프레임은 여전히 세로 줄무늬**입니다(패널 167,991픽셀, 비0 픽셀 28,900). 원인 조사 결과:
+  ① 앱이 `display_fill_screen(UI_BG)`로 칠하는 값 `0x0862`가 **스프라이트 메모리에 `08 62`(빅엔디언)** 로
+  저장되고, ② 드라이버는 행마다 픽셀을 320개 보내는데 창은 `x 1..319`(319칸)이라 **행마다 1픽셀씩
+  밀리고 바이트 짝이 홀수만큼 어긋납니다**(`bytes per row` 638/637 교대). ③ `LCD_MISC.CD`(bit30)를
+  DC 레벨로 쓰는 시도는 CASET 인자까지 데이터로 만들어 오히려 창 설정을 깨뜨려 되돌렸습니다.
+  `downloads/ats-mini-emulator-phase18.png`는 이 상태의 패널 캡처입니다.
+- 검증: `tests/stage18.mjs` (14검사) — ROM 레이아웃 표 값·힙 트리밍 재현(옛 값이면 `0x3FCEF824`가
+  힙에 들어가고, 새 값이면 안 들어감), `MOVSP`의 스필 영역 이동/상향 이동 무복사, 그리고 이미지가
+  있을 때만 도는 실기 회귀(`Wi-Fi RX IRAM OP` 도달 · `a0=1` 트랩 없음). `npm test` **0 FAIL**.
 
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
 
