@@ -81,11 +81,28 @@ src/soc/image.js                    ← ESP 이미지 / 파티션 테이블 파�
    `SPI_MEM_CMD(0x00)`에 USR 비트를 쓰면 `_spiFlashCommand()`가 실행됩니다.
 
 ```
-USER2[7:0]  = 명령 (0x9F JEDEC, 0x5A SFDP, 0x03/0x0B/0xEB… 읽기)
+CMD    (0x00) bit18 = USR  → 이 순간 한 트랜잭션이 실행됩니다
+USER2[7:0]  = 명령 (0x9F JEDEC, 0x5A SFDP, 0x05/0x35/0x15 상태, 0x06 WREN,
+                     0x03/0x0B/0x3B/0x6B/0xEB/0xBB/0xE7/0x4B 읽기)
 ADDR   (0x04) = 플래시 바이트 주소
 MISO_DLEN(0x28) = 받을 비트 수 - 1
-→ W0..W15 (0x98…) 에 4바이트씩 빅엔디언으로 채움
+→ W0..W15 (0x58..0x94) 에 4바이트씩 빅엔디언으로 채움
 ```
+
+주의: `W0`의 오프셋은 **0x58**입니다(ESP32-S3 `spi_mem_reg.h`). 5단계까지 0x98에
+써 두었는데, ROM 경로는 `esp_rom_opiflash_exec_cmd` HLE를 써서 드러나지 않다가
+`esp_flash_init`(memspi)이 드라이버 레지스터로 ID를 읽으면서 `memspi: no response`로
+막혔습니다. SFDP는 `_sfdpTable()`이 256바이트 최소 테이블로 응답합니다.
+
+## 4-1. RTC/SENS 페이지 공유
+
+`SENS`(SAR ADC)는 `0x60008800`으로 **RTC_CNTL(`0x60008000`)·RTC_IO(`0x60008400`)와
+같은 4KB 페이지**에 있습니다. MMIO 맵이 페이지 단위라 `mmio.set()`을 한 번 더 하면
+RTC_CNTL 핸들러가 통째로 덮여 RTC 시계/파워 레지스터가 망가집니다. 그래서 페이지
+핸들러 하나가 오프셋으로 분배합니다(`o >= 0x800 ? SENS : RTC_CNTL`).
+
+ADC는 `SAR_MEASn_CTRL2`에 `START_SAR`(bit17)를 쓰면 곧바로 `DONE_SAR`(bit16)와
+12비트 샘플(중간값 `0x800`)을 돌려줍니다. 실기 보드의 분압비는 모델링하지 않습니다.
 
 ## 5. 시간과 인터럽트
 
@@ -93,7 +110,16 @@ MISO_DLEN(0x28) = 받을 비트 수 - 1
 - `SYSTIMER`는 16 MHz(80 MHz / 5)로 카운트하고, `UNITn_OP.UPDATE`(bit30)를 쓰면
   `VALUE_VALID`(bit29)를 세웁니다. 64비트 값은 `0x40=LO`, `0x44=HI`(unit0).
 - 인터럽트는 매트릭스(`intrRegs`) → `pending[core]` → CPU `checkInterrupts()` 순서.
+- 소스 등록은 두 갈래입니다: ① `raisePeripheral()`(SYSTIMER 비교기) ②
+  `_setLevelSource(src, level)` — TIMG0 T0/T1(소스 49/50)처럼 레벨 인터럽트는
+  주변장치 raw 비트가 서고 지는 것을 따라 pending을 올리고 내립니다.
+- 코어 자체 타이머(`CCOMPARE0/1/2`)도 인터럽트 소스입니다. `bit30`이 enable,
+  `CCOUNT >= compare`면 내부 인터럽트 6(레벨1)을 올립니다(`_refreshCoreTimer`).
+- FreeRTOS/IDF는 인터럽트를 `_xtos_ints_on/off`·`xthal_set_ccompare` 같은 ROM
+  엔트리로 켜므로, 그 HLE 스텁이 `INTENABLE`/`CCOMPARE`를 실제로 갱신해야 합니다
+  (5단계까지는 `_xtos_ints_on`이 0을 리턴만 해서 `INTENABLE`이 늘 0이었습니다).
 - 두 코어는 64명령 단위로 교차 실행되며, 코어별 pending/PRID를 따로 가집니다.
+- 아직 없음: **코어 간 IPI**(`esp_ipc` 크로스코어 콜), 다중 레벨/NMI.
 
 ## 6. 어디를 고치면 무엇이 바뀌나
 
@@ -101,6 +127,8 @@ MISO_DLEN(0x28) = 받을 비트 수 - 1
 |---|---|
 | 부팅이 특정 폴링에서 멈춤 | `_systimerWrite`, `_rtcCntlWrite`, SPI USR, `plainRegs` 읽기 값 |
 | `ILLEGAL 0x…` | `src/cpu/xtensa.js`의 해당 op0/op1/op2 분기, `tests/unit-encoding.mjs`에 케이스 추가 |
-| 힙/TLSF가 이상하게 동작 | 먼저 `SSAI`, `SRL/SLL`(SAR), `SALT` 디코드 확인 — 산술이 틀리면 힙이 먼저 깨집니다 |
+| 힙/TLSF가 이상하게 동작 | 먼저 `SSAI`, `SSL/SSR→SAR`, `SLL/SRL`, `SEXT`, `SALT` 디코드 확인 — 산술이 틀리면 힙이 먼저 깨집니다(`tests/unit-cpu-extras.mjs`) |
+| `memspi: no response` / 플래시 인식 실패 | `_spiFlashCommand`의 명령·`W0(0x58)`·`MISO_DLEN`, `_sfdpTable` |
+| ADC 폴링에서 멈춤 | `_sensWrite`(`DONE_SAR` bit16)와 SENS 페이지 분배 |
 | 화면이 안 나옴 | `pixelsWritten`, `lcdCam`/`st7789` 모델, 핀맵 `lcd.*` |
 | 엔코더가 안 먹음 | `pinmap.encoder.*`, `setGpioInput` 경로, 펌웨어의 디바운스/인터럽트 설정 |

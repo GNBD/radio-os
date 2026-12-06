@@ -74,6 +74,7 @@ export class ESP32S3 {
     this.spiFlashRegs = new Uint32Array(0x1000 / 4); // SPI0/1 flash controller
     this.anaRegs = new Uint32Array(0x1000 / 4);
     this.stray = new Uint32Array(0x1000 / 4);
+    this.sensRegs = new Uint32Array(0x1000 / 4); // SENS (SAR ADC) block
 
     this.mmio = new Map();
     this.romStubs = new Map();
@@ -93,6 +94,7 @@ export class ESP32S3 {
     this.sysregs = new Uint32Array(0x1000 / 4);
     this.intrRegs = new Uint32Array(0x1000 / 4);
     this.pending = [0, 0]; // asserted CPU interrupt numbers, per core (bit mask)
+    this.levelSrc = new Uint8Array(128); // last level of each matrix source
     this.systimer = {
       target: [0n, 0n, 0n], conf: [0, 0, 0], intEna: 0, intRaw: 0,
       unit0Load: 0n, unit1Load: 0n, baseCycles: 0,
@@ -819,6 +821,42 @@ export class ESP32S3 {
       read: (o) => this._timgRead(o),
       write: (o, v) => this._timgWrite(o, v),
     });
+    // SENS: the RTC SAR ADC block.  The firmware starts a software conversion
+    // through SAR_MEASn_CTRL2 and then polls the DONE bit for the result; a
+    // register bank that never reports DONE wedges the boot in that loop.
+    //
+    // SENS lives at 0x60008800, in the same 4 KiB page as RTC_CNTL (0x60008000)
+    // and RTC_IO (0x60008400), so the page handler has to dispatch by offset:
+    // the MMIO map is keyed by page and a second set() would replace RTC_CNTL.
+    this.mmio.set(P.SENS >>> 12, {
+      read: (o) => (o >= 0x800 ? this._sensRead(o - 0x800) : this._rtcCntlRead(o)),
+      write: (o, v) => (o >= 0x800 ? this._sensWrite(o - 0x800, v) : this._rtcCntlWrite(o, v)),
+    });
+  }
+
+  /**
+   * SAR ADC (SENS) registers 0x0C (ADC1) and 0x30 (ADC2).
+   *
+   * Writing START_SAR (bit 17) with START_FORCE (bit 18) starts a one-shot
+   * conversion in the RTC controller.  Silicon finishes it in a few ADC clock
+   * cycles and raises DONE_SAR (bit 16) with the sample in bits 15:0; the model
+   * completes it in the same write so a polling driver always sees the result.
+   * The sample itself has no physical meaning here (the board's divider is not
+   * modelled), so it returns mid-scale, which keeps battery-style scaling code
+   * in a sane range.
+   */
+  _sensRead(o) {
+    return this.sensRegs[o >>> 2] >>> 0;
+  }
+
+  _sensWrite(o, v) {
+    v >>>= 0;
+    const i = o >>> 2;
+    this.sensRegs[i] = v;
+    if ((o === 0x0c || o === 0x30) && (v & (1 << 17))) {
+      const sample = 0x800; // mid-scale 12-bit sample
+      this.sensRegs[i] = (((v | (1 << 16)) & 0xffff0000) | sample) >>> 0;
+    }
   }
 
   _mmioRead(addr) {
@@ -990,12 +1028,13 @@ export class ESP32S3 {
    *   0x04 ADDR       flash byte address
    *   0x20 USER2      bits 7:0 = command value (the part that matters here)
    *   0x28 MISO_DLEN  receive length in bits minus one (bits 9:0)
-   *   0x98 W0..W15    receive data, four bytes per register, first byte in
+   *   0x58 W0..W15    receive data, four bytes per register, first byte in
    *                   bits 31:24 (the driver reads them straight into a buffer)
    *
-   * Only the commands a loader uses are recognised: JEDEC ID (0x9F), SFDP
-   * (0x5A), RDID (0x4B for unique ID) and the plain read commands.  Anything
-   * else is acknowledged and leaves the receive registers untouched.
+   * Only the commands a loader or esp_flash uses are recognised: JEDEC ID
+   * (0x9F), SFDP (0x5A), RDID (0x4B unique id), the plain read commands and
+   * the status register reads/writes.  Anything else is acknowledged and
+   * leaves the receive registers untouched (the flash ignores it).
    */
   _spiFlashCommand() {
     const regs = this.spiFlashRegs;
@@ -1003,12 +1042,27 @@ export class ESP32S3 {
     const addr = regs[0x04 >>> 2] >>> 0;
     const misoBits = (regs[0x28 >>> 2] & 0x3ff) + 1;
     const bytes = Math.min(64, Math.floor(misoBits / 8));
-    if (!bytes) return;
+    // WREN/WRDI/RSTEN/EQIO-style commands have no MISO phase at all: accept
+    // them (and remember the write-enable latch) instead of returning early.
+    if (cmd === 0x06 || cmd === 0x04 || cmd === 0x66 || cmd === 0x99) {
+      this.flashWriteEnable = cmd === 0x06 || cmd === 0x04;
+      this.lastSpiFlash = { cmd, addr, bytes: 0, data: [] };
+      return;
+    }
+    if (!bytes) { this.lastSpiFlash = { cmd, addr, bytes: 0, data: [] }; return; }
     const data = new Uint8Array(bytes);
     if (cmd === 0x9f) {
       // Winbond W25Q128: manufacturer 0xEF, type 0x40, capacity 0x18 (16 MB).
       data.set([0xef, 0x40, 0x18].slice(0, bytes));
-    } else if (cmd === 0x5a || cmd === 0x03 || cmd === 0x0b || cmd === 0x3b || cmd === 0x6b
+    } else if (cmd === 0x05 || cmd === 0x35 || cmd === 0x15) {
+      // RDSR1/RDSR2/RDSR3: ready, no write in progress, no protection.
+      data.fill(0x00);
+    } else if (cmd === 0x5a) {
+      // SFDP: answer with a small but well-formed table so esp_flash's size
+      // probe (JEDEC 1S-1S-1S basic flash parameter header) terminates.
+      const sfdp = this._sfdpTable();
+      for (let i = 0; i < bytes; i++) data[i] = sfdp[(addr + i) % sfdp.length];
+    } else if (cmd === 0x03 || cmd === 0x0b || cmd === 0x3b || cmd === 0x6b
       || cmd === 0xeb || cmd === 0xbb || cmd === 0xe7 || cmd === 0x4b) {
       for (let i = 0; i < bytes; i++) data[i] = this.flash[(addr + i) & (this.flash.length - 1)];
     } else {
@@ -1018,11 +1072,39 @@ export class ESP32S3 {
     for (let w = 0; w < Math.ceil(bytes / 4) && w < 16; w++) {
       let v = 0;
       for (let k = 0; k < 4; k++) {
+        // Bytes beyond the phased-in length are not shifted out of the flash;
+        // the driver masks them, and 0xFF matches an erased line.
         const b = data[w * 4 + k] ?? 0xff;
         v = ((v << 8) | b) >>> 0;
       }
-      regs[(0x98 >>> 2) + w] = v >>> 0;
+      regs[(0x58 >>> 2) + w] = v >>> 0;
     }
+  }
+
+  /**
+   * Minimal SFDP (JESD216) table for the modelled W25Q128.
+   *
+   * esp_flash reads the 8-byte header first ("SFDP", minor, major, nph) and
+   * then the first parameter header (id 0xFF00, 16 bytes of basic flash
+   * parameters).  The density field is what `spi_flash_chip_generic` derives
+   * the chip size from when it cannot use the JEDEC ID table.
+   */
+  _sfdpTable() {
+    if (this._sfdp) return this._sfdp;
+    const t = new Uint8Array(256);
+    t.set([0x53, 0x46, 0x44, 0x50, 0x06, 0x01, 0x01, 0xff], 0); // "SFDP" v1.6, 1 header
+    t.set([0x00, 0xff, 0x08, 0x01, 0x00, 0x01, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 8);
+    // BFPT[0] (offset 0x80): 0xE5 = erase sizes, 16 MB density (0x1000000).
+    t[0x80] = 0xff;
+    t[0x81] = 0xff;
+    t[0x82] = 0xff;
+    t[0x83] = 0xff;
+    t[0x84] = 0x01; // density bits 0..3 lower
+    t[0x85] = 0x00;
+    t[0x86] = 0x00;
+    t[0x87] = 0x00;
+    this._sfdp = t;
+    return t;
   }
 
   _spiTransaction() {
@@ -1304,6 +1386,33 @@ export class ESP32S3 {
       }
     }
     st.intRaw &= st.intEna | 7; // keep asserted while enabled
+
+    // TIMG0 alarms are level interrupts and drive the FreeRTOS tick, so their
+    // level has to follow the peripheral: assert while the raw status bit and
+    // the block's INT_ENA bit are both set, deassert when the ISR clears it.
+    const raw = this._timgRaw();
+    const en = this.timg.intEna >>> 0;
+    this._setLevelSource(49, (raw & 1) !== 0 && (en & 1) !== 0); // TG0_T0
+    this._setLevelSource(50, (raw & 2) !== 0 && (en & 2) !== 0); // TG0_T1
+  }
+
+  /**
+   * Drive one interrupt-matrix source as a level: assert or release its mapped
+   * CPU interrupt on both cores.  `src` is the ESP32-S3 peripheral interrupt
+   * source number (interrupts.h), which is also the interrupt-matrix row.
+   */
+  _setLevelSource(src, level) {
+    const now = level ? 1 : 0;
+    const prev = this.levelSrc[src] || 0;
+    if (now === prev) return;
+    this.levelSrc[src] = now;
+    for (let core = 0; core < 2; core++) {
+      const reg = this.intrRegs[((src * 4) + core * 0x800) >>> 2] >>> 0;
+      const n = reg & 0x1f;
+      if (reg === 0 || n >= 32) continue;
+      if (now) this.pending[core] = (this.pending[core] | ((1 << n) >>> 0)) >>> 0;
+      else this.pending[core] = (this.pending[core] & ~((1 << n) >>> 0)) >>> 0;
+    }
   }
 
   interruptPending(cpu) {
@@ -1338,6 +1447,7 @@ export class ESP32S3 {
     if (this.opts.noIrq) return null;
     if (cpu === this.cpu1 && (this.cpu1.halted || !this.cpu1Started)) return null;
     this._refreshInterrupts();
+    this._refreshCoreTimer(cpu);
     const mask = (this.pending[this.coreOf(cpu)] & (cpu.sregs[SREG.INTENABLE] >>> 0)) >>> 0;
     if (!mask) return null;
     const ps = cpu.sregs[SREG.PS] >>> 0;
@@ -1345,6 +1455,33 @@ export class ESP32S3 {
     const n = 31 - Math.clz32(mask & -mask);
     cpu.takeInterrupt(1, n);
     return { pc: cpu.pc, text: `interrupt ${n}`, len: 0 };
+  }
+
+  /**
+   * The Xtensa core's own CCOMPARE0/1/2 timers.  FreeRTOS takes its tick from
+   * CCOMPARE0, so a compare match has to assert the core timer interrupt
+   * (internal interrupt 6, level 1) the way the silicon does.  Bit 30 of a
+   * CCOMPARE register is the timer's interrupt enable.
+   */
+  _refreshCoreTimer(cpu) {
+    const core = this.coreOf(cpu);
+    const ccount = cpu.getSreg(SREG.CCOUNT) >>> 0;
+    let armed = false;
+    let assert = false;
+    for (let i = 0; i < 3; i++) {
+      const cmp = cpu.sregs[SREG.CCOMPARE0 + i] >>> 0;
+      if (!(cmp & 0x40000000)) continue; // interrupt enable
+      armed = true;
+      const target = cmp & 0x3fffffff;
+      if (((ccount - target) >>> 0) < 0x80000000) assert = true; // ccount >= target
+    }
+    // Only own interrupt 6 while a core timer is armed, so a matrix source that
+    // happens to use the same CPU interrupt number is left alone.
+    if (!armed) return;
+    const key = core ? 'timerInt1' : 'timerInt0';
+    if (assert) this.pending[core] = (this.pending[core] | (1 << 6)) >>> 0;
+    else if (this[key]) this.pending[core] = (this.pending[core] & ~(1 << 6)) >>> 0;
+    this[key] = assert;
   }
 
   // =====================  RTC_CNTL  ====================================
@@ -1515,8 +1652,10 @@ export class ESP32S3 {
     });
     this.romStubs.set(0x40000720, (cpu) => { // ets_set_appcpu_boot_addr
       this.appcpuBootAddr = cpu.ar(2) >>> 0;
-      // The firmware may install the boot address before or after it releases
-      // the core from reset; whichever comes second starts CPU1.
+      // The firmware installs the boot address and then releases the core; on
+      // this part the release is observed as "boot address known + clock on +
+      // RESETING clear", so whichever of the two writes comes second starts
+      // CPU1 at that address (see _sysregWrite for the RESETING edge).
       if (this.appcpuBootAddr && !this.cpu1Started && (this.core1Ctrl & 0x2) && !(this.core1Ctrl & 0x4)) {
         this.startCpu1(this.appcpuBootAddr);
       }
@@ -1647,6 +1786,34 @@ export class ESP32S3 {
       const old = cpu.sregs[SREG.PS] >>> 0;
       cpu.sregs[SREG.PS] = (old & ~0xf) | (cpu.ar(2) & 0xf);
       return old;
+    });
+    // ---- XTOS / XTHAL interrupt helpers ----------------------------------
+    // The FreeRTOS Xtensa port (and the IDF startup code) enable and disable
+    // CPU interrupts through the ROM's XTOS entry points.  Without these, an
+    // INTENABLE write never happens, no interrupt is ever delivered and the
+    // scheduler runs tasks with interrupts permanently off.
+    this.romStubs.set(0x40001bfc, (cpu) => { // _xtos_ints_on(mask)
+      cpu.sregs[SREG.INTENABLE] = ((cpu.sregs[SREG.INTENABLE] >>> 0) | (cpu.ar(2) >>> 0)) >>> 0;
+      return 0;
+    });
+    this.romStubs.set(0x40001bf0, (cpu) => { // _xtos_ints_off(mask)
+      cpu.sregs[SREG.INTENABLE] = ((cpu.sregs[SREG.INTENABLE] >>> 0) & ~(cpu.ar(2) >>> 0)) >>> 0;
+      return 0;
+    });
+    this.romStubs.set(0x40001bcc, (cpu) => cpu.getSreg(SREG.CCOUNT) >>> 0); // xthal_get_ccount
+    this.romStubs.set(0x40001bb4, (cpu) => { // xthal_get_ccompare(i)
+      const i = (cpu.ar(2) >>> 0) & 3;
+      return i < 3 ? (cpu.sregs[SREG.CCOMPARE0 + i] >>> 0) : 0;
+    });
+    this.romStubs.set(0x40001bc0, (cpu) => { // xthal_set_ccompare(i, value)
+      const i = (cpu.ar(2) >>> 0) & 3;
+      if (i < 3) cpu.sregs[SREG.CCOMPARE0 + i] = cpu.ar(3) >>> 0;
+      return 0;
+    });
+    this.romStubs.set(0x40001bd8, (cpu) => this.interruptPending(cpu) >>> 0); // xthal_get_interrupt
+    this.romStubs.set(0x40001be4, (cpu) => { // xthal_set_intclear(v)
+      this.clearInterrupts(cpu.ar(2) >>> 0, cpu);
+      return 0;
     });
     for (const a of [0x400018b4, 0x400018c0, 0x40001914, 0x40001a1c, 0x40001a28, 0x40000894, 0x4000069c]) {
       this.romStubs.set(a, () => 0);

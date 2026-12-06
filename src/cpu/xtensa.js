@@ -100,6 +100,7 @@ export class XtensaCPU {
     this.wb = 0; // WINDOWBASE, in units of 4 physical registers
     this.ws = 0; // WINDOWSTART (16 bits)
     this.sregs = new Uint32Array(256);
+    this.userRegs = new Uint32Array(256); // RUR/WUR user registers (THREADPTR, FCR…)
     this.sregs[SREG.PS] = 0;
     this.sregs[SREG.SAR] = 0;
     this.sregs[SREG.LBEG] = 0;
@@ -786,8 +787,14 @@ export class XtensaCPU {
         case 0xe: this.setAr(r, (tv - (sv << 2)) >>> 0); this.lastInsn = `subx4 a${r}, a${s}, a${t}`; return 1;
         case 0xf: this.setAr(r, (tv - (sv << 3)) >>> 0); this.lastInsn = `subx8 a${r}, a${s}, a${t}`; return 1;
         case 4: { // SSL / SSR / SSA8L / SSAI
-          if (r === 1) { this.sregs[SREG.SAR] = sv & 31; this.lastInsn = `ssl a${s}`; return 1; }
-          if (r === 0) { this.sregs[SREG.SAR] = (32 - (sv & 31)) & 31; this.lastInsn = `ssr a${s}`; return 1; }
+          // SAR is a 6-bit register whose value is *not* the shift amount the
+          // programmer wrote: SSL stores 32 - s (so SLL can shift left by
+          // 32 - SAR) and SSR stores s itself (SRL shifts right by SAR).  The
+          // firmware's TLSF size mapping relies on this: `ssl n; sll` and
+          // `ssr n; srl` must give exactly v << n / v >> n, and SRC reads SAR
+          // as a 0..63 funnel amount.
+          if (r === 1) { this.sregs[SREG.SAR] = (32 - (sv & 31)) & 63; this.lastInsn = `ssl a${s}`; return 1; }
+          if (r === 0) { this.sregs[SREG.SAR] = sv & 63; this.lastInsn = `ssr a${s}`; return 1; }
           if (r === 2) { this.sregs[SREG.SAR] = (sv & 3) << 3; this.lastInsn = `ssa8l a${s}`; return 1; }
           if (r === 4) {
             // SSAI imm8: the immediate is encoded in the instruction (low
@@ -850,7 +857,7 @@ export class XtensaCPU {
     }
 
     if (op1 === 1) {
-      const sar = this.sregs[SREG.SAR] & 31;
+      const sar = this.sregs[SREG.SAR] & 63; // 6-bit hardware shift register
       const sa4 = ((op2 & 1) << 4);
       switch (op2) {
         case 0x0:
@@ -882,8 +889,10 @@ export class XtensaCPU {
           return 1;
         }
         case 0x9: this.setAr(r, sar >= 32 ? 0 : tv >>> sar); this.lastInsn = `srl a${r}, a${t}`; return 1;
-        case 0xa: this.setAr(r, sar >= 32 ? 0 : (sv << sar) >>> 0); this.lastInsn = `sll a${r}, a${s}`; return 1;
-        case 0xb: this.setAr(r, (tv | 0) >> Math.min(sar, 31)); this.lastInsn = `sra a${r}, a${t}`; return 1;
+        // SLL shifts left by 32 - SAR (SAR holds 32 - s after SSL); SAR >= 32
+        // means "no shift" (SSL 0 stores 32).
+        case 0xa: this.setAr(r, sar >= 32 ? sv : (sv << (32 - sar)) >>> 0); this.lastInsn = `sll a${r}, a${s}`; return 1;
+        case 0xb: this.setAr(r, sar >= 32 ? (tv | 0) >> 31 : (tv | 0) >> sar); this.lastInsn = `sra a${r}, a${t}`; return 1;
         case 0xc: { // MUL16U: 16x16 -> 32 unsigned
           const x = sv & 0xffff, y = tv & 0xffff;
           this.setAr(r, Math.imul(x, y) >>> 0);
@@ -929,8 +938,18 @@ export class XtensaCPU {
       }
     }
 
-    if (op1 === 3) { // conditional moves and MIN/MAX
+    if (op1 === 3) { // conditional moves, MIN/MAX, SEXT
       switch (op2) {
+        // SEXT aR, aS, i7 — sign-extend the low bits of aS.  The assembler
+        // accepts only the two widths the compiler emits: 7 (byte) encodes as
+        // t=0 and 15 (halfword) as t=8; both appear in the firmware's ctype /
+        // string code right after an L8UI/L16UI.
+        case 2: {
+          const width = t === 8 ? 16 : 8;
+          this.setAr(r, (((sv << (32 - width)) >> (32 - width))) >>> 0);
+          this.lastInsn = `sext a${r}, a${s}, ${width - 1}`;
+          return 1;
+        }
         case 4: this.setAr(r, ((sv | 0) < (tv | 0) ? sv : tv) >>> 0); this.lastInsn = `min a${r}, a${s}, a${t}`; return 1;
         case 5: this.setAr(r, ((sv | 0) > (tv | 0) ? sv : tv) >>> 0); this.lastInsn = `max a${r}, a${s}, a${t}`; return 1;
         case 6: this.setAr(r, sv < tv ? sv : tv); this.lastInsn = `minu a${r}, a${s}, a${t}`; return 1;
@@ -939,6 +958,21 @@ export class XtensaCPU {
         case 9: if (tv !== 0) this.setAr(r, sv); this.lastInsn = `movnez a${r}, a${s}, a${t}`; return 1;
         case 0xa: if ((tv | 0) < 0) this.setAr(r, sv); this.lastInsn = `movltz a${r}, a${s}, a${t}`; return 1;
         case 0xb: if ((tv | 0) >= 0) this.setAr(r, sv); this.lastInsn = `movgez a${r}, a${s}, a${t}`; return 1;
+        // User registers.  RUR/WUR carry the 8-bit user-register number in the
+        // instruction fields (WUR: {r,s}, RUR: {s,t}) and move one GR.  FreeRTOS
+        // and newlib keep THREADPTR (231) live here, so it has to be storage.
+        case 0xe: { // RUR aR, UR
+          const ur = ((s << 4) | t) & 0xff;
+          this.setAr(r, this.userRegs[ur] >>> 0);
+          this.lastInsn = `rur${ur === 0xe7 ? '.threadptr' : ''} a${r}`;
+          return 1;
+        }
+        case 0xf: { // WUR UR, aT
+          const ur = ((r << 4) | s) & 0xff;
+          this.userRegs[ur] = (tv >>> 0);
+          this.lastInsn = `wur${ur === 0xe7 ? '.threadptr' : ''} a${t}`;
+          return 1;
+        }
         default: return this.illegal(W, pc);
       }
     }
