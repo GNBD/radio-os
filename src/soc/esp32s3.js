@@ -1428,7 +1428,7 @@ export class ESP32S3 {
     };
 
     this.romStub('esp_rom_opiflash_exec_cmd', (cpu) => {
-      const sp = cpu.ar(1);
+      const sp = this.romCallerSp;
       const spiNum = cpu.ar(2);
       const mode = cpu.ar(3);
       const cmd = cpu.ar(4) >>> 0;
@@ -1584,6 +1584,9 @@ export class ESP32S3 {
       // address in the callee's a0 slot and set PS.CALLINC; ROM routines have no
       // ENTRY instruction, so rotate the window here and pop it on return.
       const inc = cpu.callinc;
+      // Stack arguments (7th onward) live at the *caller's* a1, which the
+      // window rotation is about to hide from the stub.
+      this.romCallerSp = cpu.ar(1);
       if (inc) cpu.windowEnter(inc);
       const stub = this.romStubs.get(pc);
       let ret;

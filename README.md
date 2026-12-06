@@ -53,35 +53,45 @@ python3 -m http.server 8000
 
 | 이미지 | 2단계 | 3단계 | 멈춘 곳 |
 |---|---|---|---|
-| `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령, 첫 assert(`rtc_time.c:163`) | **2,000,000+ 명령**(지시 예산까지 계속 실행), UART 로그 353 B 출력 | OPI PSRAM 초기화 실패 → `esp_restart_noos()`의 캐시/플래시 락 대기 |
-| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령, 동일 지점 | **4,924 명령**, UART 로그 115 B | PSRAM 초기화 실패 후 `cpu_start`가 중단(이 빌드는 PSRAM 필수) |
+| `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령, 첫 assert(`rtc_time.c:163`) | **13,184 명령**, PSRAM 모드레지스터 읽기/쓰기·타이밍 튜닝 통과 | `s_psram_mapping`의 `assert(ret == ESP_OK)` (PSRAM MMU 매핑) |
+| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령, 동일 지점 | **13,615 명령**, UART 로그 **700 B** | PSRAM 매핑 직후 panic (`ESP_ERR_…` → abort) |
 
-실행 로그(`tests/real-firmware-boot.mjs`)에 실제로 나오는 UART:
+miniradio 실행 로그(`tests/real-firmware-boot.mjs`)에 실제로 찍히는 UART:
 
 ```
-E (0) octal_psram: PSRAM chip is not connected, or wrong PSRAM line mode
-E (0) esp_psram: PSRAM enabled but initialization failed. Bailing out.
-E cpu_start: Failed to init external RAM; continuing without it.
+I (0) octal_psram: vendor id    : 0xd (AP)
+I (0) octal_psram: dev id       : 0x0 (generation 1)
+I (0) octal_psram: density      : 0x3 (64 Mbit)
+I (0) octal_psram: good-die     : 0x1 (Pass)
+I (0) octal_psram: Latency      : 0x1 (Fixed)
+I (0) octal_psram: VCC          : 0x1 (3V)
+I (0) octal_psram: SRF          : 0x0 (Slow Refresh)
+I (0) octal_psram: BurstType    : 0x0 ( Wrap)
+I (0) octal_psram: BurstLen     : 0x0 (16 Byte)
+I (0) octal_psram: Readlatency  : 0x2 (10 cycles@)
+I (0) octal_psram: DriveStrength: 0x0 (1/1)
+I (0) MSPI Timing: Enter psram timing tuning
+W MSPI Timing: tuning fail, best point is fallen back to index 5
+I (0) esp_psram: Found 8MB PSRAM device
+I (0) esp_psram: Speed: 80MHz
 ```
 
-3단계에서 뚫은 것(순서대로):
+3단계에서 뚫은 것(막힌 순서대로):
 
-1. **윈도우 레지스터 오염** — 16개 윈도우가 한 바퀴 돌면 호스트 스필이 살아있는 호출자의 `a2`를 덮어써서 `spinlock_release()`가 카운트 0에서 언더플로 → `assert(lock->count < 0x100)`. 물리 레지스터 파일을 **슬라이딩 윈도우**(필요할 때 커지는 배열, 되감기 없음)로 바꿔 원천 차단.
-2. **`MOVI.N` 부호 확장** — 7비트 필드는 -32..95 범위인데 -64..63으로 해석해 `80`이 `-48`이 됐습니다(플래시 클럭 계산이 -48 MHz가 되어 `assert(freqdiv > 0)`). `SLLI`(즉치가 `32-sa`로 저장), `SRLI`(5번째 비트가 op2에 있음)도 함께 정정.
-3. **ROM libgcc** — `rtc_clk_cal()`이 64비트 나눗셈을 ROM `__udivdi3`(0x40002544)로 호출하는데 스텁이 0을 돌려줘 `period = 0` → `assert(period)`. `__udivdi3`/`__umoddi3`/`__ashldi3`/`__muldi3`/`__cmpdi2` 등 20여 개 구현.
-4. **RTC 슬로우 클럭** — `RTC_CNTL` TIME_UPDATE(0x0C)/TIME_LOW0(0x10)/TIME_HIGH0(0x14)를 실제로 래치하도록 구현(사이클→150 kHz 환산), `RTC_XTAL_FREQ_REG`(STORE4=0xC0)에 부트로더가 남기는 40 MHz 두 벌 값(`0x00280028`)을 시드.
-5. **TIMG0 실레지스터 맵** — S3 TRM대로 T1을 0x24로 옮기고 RTCCALICFG(0x68)/RTCCALICFG1(0x6C)/RTCCALICFG2(0x80)/INT(0x70..0x7C)를 채움. `rtc_clk_cal(RTC_SLOW, 100)`이 40 MHz/150 kHz 기준 측정값(≈26,667)을 돌려줍니다.
-6. **regi2c** — ROM의 아날로그 I²C(`rom_i2c_readReg_Mask` 등)를 블록/레지스터 바이트 배열로 모델. 미기록 레지스터는 0xFF(= 모든 상태 비트 ready)라 BBPLL 캘리브레이션 대기가 즉시 끝납니다.
-7. **SALTU** — ESP-IDF `esp_ptr_in_dram()`이 쓰는 주소 변환 프로브. MMU 테이블을 보고 mapped/not-mapped를 1/0으로 반환.
-8. 그 결과 **캐시→클럭→PSRAM까지 ESP-IDF 초기화가 실제로 돌아가고 `ets_printf` 로그가 나옵니다.**
+1. **윈도우 레지스터 오염** — 16개 윈도우가 한 바퀴 돌면 호스트 스필이 살아있는 호출자의 `a2`를 덮어써 `spinlock_release()`가 카운트 0에서 언더플로 → `assert(lock->count < 0x100)`. 물리 레지스터 파일을 **슬라이딩 윈도우**(필요할 때 커지는 배열, 되감기 없음)로 바꿔 원천 차단.
+2. **`MOVI.N` 부호 확장** — 7비트 필드는 -32..95 범위인데 -64..63으로 읽어 `80`이 `-48`이 됐습니다(플래시 클럭이 -48 MHz가 되어 `assert(freqdiv > 0)`). `SLLI`(즉치가 `32-sa`로 저장됨)·`SRLI`(5번째 비트가 op2)도 함께 정정.
+3. **ROM libgcc** — `rtc_clk_cal()`이 64비트 나눗셈을 ROM `__udivdi3`(0x40002544)로 부르는데 스텁이 0을 돌려줘 `period = 0` → `assert(period)`. `__udivdi3`/`__umoddi3`/`__ashldi3`/`__muldi3`/`__cmpdi2` 등 구현.
+4. **RTC 슬로우 클럭/XTAL 인계** — `RTC_CNTL` TIME_UPDATE(0x0C)→TIME_LOW0/HIGH0(0x10/0x14) 래치를 실제로 구현(사이클 → 150 kHz), `RTC_XTAL_FREQ_REG`(STORE4=0xC0)에 부트로더가 남기는 `0x00280028`(40 MHz 두 벌)을 시드.
+5. **TIMG0 실레지스터 맵** — S3 TRM대로 T1을 0x24로 옮기고 RTCCALICFG(0x68)/RTCCALICFG1(0x6C)/RTCCALICFG2(0x80)/INT(0x70..0x7C)를 채움 → `rtc_clk_cal(RTC_SLOW, 100)`이 40 MHz/150 kHz 측정값(≈26,667)을 반환.
+6. **regi2c** — ROM의 아날로그 I²C(`rom_i2c_readReg_Mask` 등)를 블록/레지스터 바이트 배열로 모델. 미기록 레지스터는 0xFF(모든 상태 비트 준비됨)라 BBPLL 캘리브레이션 대기가 즉시 끝납니다.
+7. **SALTU** — `esp_ptr_in_dram()`이 쓰는 주소 변환 프로브. MMU 테이블을 보고 mapped/not-mapped를 1/0으로 반환.
+8. **OPI PSRAM** — ROM `esp_rom_opiflash_exec_cmd`의 **7번째 이후 인자는 호출자 스택에 있다**는 점(윈도우 회전 뒤에는 보이지 않음)을 고치고, xccela OPI 명령(`0x40` 모드레지스터 읽기 / `0xC0` 쓰기 / `0x80` 메모리 쓰기 / `0x00` 읽기)을 8 MB PSRAM 배열 + MR0~MR8에 연결. 그 결과 **APS6408L 8 MB가 실제로 인식**됩니다.
 
 아직 막는 것(다음 단계):
 
-- **OPI PSRAM 칩 모델**: `esp_rom_opiflash_exec_cmd`로 MR0~MR8을 읽고 쓰는 것까지는 흉내냈지만(`0x40`/`0xC0` = 모드레지스터, `0x80`/`0x00` = 메모리), 드라이버가 기대하는 *타이밍 튜닝*(패턴 write→read 왕복)과 SPI1 레벨 전송이 아직 실제 컨트롤러 모델이 아니라서 "PSRAM chip is not connected"로 떨어집니다.
-- **듀얼 코어**: ESP32-S3는 2코어이고 ESP-IDF는 CPU1이 캐시/플래시 락에 응답하기를 기다립니다(`s_flash_op_can_start` 핸드셰이크). 지금은 1코어라 `esp_restart_noos()`가 그 대기에서 멈춥니다.
-- 그 뒤에 남은 것: SPI0/1 플래시 컨트롤러(플래시 쓰기/MMU 리맵), NVS, FreeRTOS 태스크 전환, Wi-Fi/BLE 드라이버, 그리고 앱의 LCD/버튼.
-
-`tests/real-firmware-boot.mjs`가 위 수치를 그대로 출력합니다(해석 없이 실행 결과만).
+- **PSRAM MMU 매핑** — `esp_mmu_map()` 계열이 `EXTMEM_DCACHE_CTRL_REG`(0x600C4000)를 읽고 실패를 돌려줍니다(`s_psram_mapping: assert(ret == ESP_OK)`). 캐시 크기/모드 필드와 `mmu_hal`의 페이지 사이즈 규칙을 채워야 합니다.
+- **듀얼 코어** — ESP32-S3는 2코어이고 ESP-IDF는 CPU1이 캐시/플래시 락에 응답하기를 기다립니다(`s_flash_op_can_start` 핸드셰이크). 지금은 1코어라 `esp_restart_noos()` 계열이 그 대기에서 멈춥니다.
+- 그 뒤: SPI0/1 플래시 컨트롤러(플래시 쓰기/MMU 리맵), NVS, FreeRTOS 태스크 전환, Wi-Fi/BLE, 그리고 앱의 LCD/버튼.
 
 ## 3. 검증
 
