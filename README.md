@@ -1,4 +1,4 @@
-# ATS-Mini Web Emulator — stage 2
+# ATS-Mini Web Emulator — stage 3
 
 ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터입니다.
 순수 ES Modules + Canvas + Web Audio로만 되어 있어 **빌드 도구가 필요 없습니다.**
@@ -7,7 +7,8 @@ ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터�
 - 대상 보드: **ATS-Mini V4 실기 회로**(ESP32-S3 N16R8, ST7789 320×170 8-bit 8080 병렬, SI4732)
 - 실행되는 것: 실제 `.bin` 안의 **Xtensa LX7 명령어**를 인터프리터가 한 개씩 실행
 - 1단계: 부팅(이미지 로드) · CPU · 메모리/플래시 MMU · UART0 · ST7789 · 가상 SI4732 · 가상 Wi-Fi/BLE · 커스텀 핀맵
-- 2단계(이번 작업): **MAP/디코더 정합성(L32R · J · SLLI · L32E/S32E · S32C1I · QUOU · MIN/MAX · NSA · RSIL · RFE/RFI) · 실제 MMU 테이블/캐시 컨트롤러(EXTMEM) · RTC/TIMG0/SYSTIMER · 인터럽트 디스패치(INTENABLE/PS.INTLEVEL/벡터) · V4 실기 핀맵 · 실기 `.bin` 부팅 트레이스**
+- 2단계: MAP/디코더 정합성 · 실제 MMU 테이블/캐시 컨트롤러(EXTMEM) · RTC/TIMG0/SYSTIMER · 인터럽트 디스패치 · V4 실기 핀맵 · 실기 `.bin` 부팅 트레이스
+- 3단계(이번 작업): **윈도우 레지스터 모델 교체 · 디코더 정정(MOVI.N/SLLI/SRLI/SALTU) · ROM libgcc(64비트 연산)·regi2c·OPI 플래시 실행기 스텁 · RTC 슬로우시계/타임 레지스터 · TIMG 실레지스터 맵 · `LCD_CAM`(0x60041000) 8비트 8080 병렬 LCD + `GDMA`(0x6003F000) 디스크립터 체인**
 
 ![부팅 화면](docs/screenshot.png)
 
@@ -38,31 +39,56 @@ python3 -m http.server 8000
 | 영역 | 상태 | 근거 |
 |---|---|---|
 | ESP32-S3 이미지 로더 | ✅ `0xE9` 헤더, 세그먼트, 체크섬, 확장 헤더, appended SHA-256, merged 파티션 테이블 | `tests/boot-test.mjs` |
-| Xtensa LX7 CPU | ✅ 정수 명령어 서브셋(24-bit + 16-bit 코드 밀도), 64개 물리 레지스터 윈도우, `LOOP`, MAP16(NSA/MIN/MAX), MUL32/DIV32, `S32C1I`, `L32E/S32E`, `RSIL`, `RFE/RFI/RFWO/RFWU` | 190개 인코딩/디코딩 검사 |
+| Xtensa LX7 CPU | ✅ 정수 명령어 서브셋(24-bit + 16-bit 코드 밀도), 슬라이딩 레지스터 윈도우, `LOOP`, MAP16(NSA/MIN/MAX), MUL32/DIV32, `S32C1I`, `L32E/S32E`, `SALTU`, `RSIL`, `RFE/RFI/RFWO/RFWU` | 202개 인코딩/디코딩 검사 |
 | 메모리 | ✅ IRAM/DRAM(512 KiB alias), RTC slow, DROM `0x3C000000`·IROM `0x42000000` 64 KiB 페이지 MMU, 주변장치 MMIO | — |
 | UART0 | ✅ FIFO TX/RX, STATUS, INT 레지스터 | 샘플 부팅 로그 |
-| ST7789 | ✅ SPI2 → D/C·CS(GPIO) 기반 명령 파서, CASET/RASET/RAMWR/MADCTL/INVON 등, 320×170 RGB565 프레임버퍼 → Canvas | 54,400픽셀 렌더 |
+| ST7789 | ✅ SPI2 **와** 병렬(i80) 두 경로의 명령 파서, CASET/RASET/RAMWR/MADCTL/INVON 등, 320×170 RGB565 프레임버퍼 → Canvas | 54,528픽셀 렌더 |
 | SI4732 | ✅ I2C0(주소 0x11/0x63) `POWER_UP`/`GET_REV`/`SET_PROPERTY`/`FM/AM_TUNE_FREQ`/`*_STATUS`/`GET_FREQ` 응답 | 보드에서 리비전·RSSI 읽음 |
-| Mask ROM | ⚠️ 주요 함수만 HLE 스텁(`ets_printf`, `uart_tx_one_char`, `Cache_*`, `memcpy`, `atoi` …) | `src/soc/esp32s3.js`의 `ROM_SYMBOLS` |
+| Mask ROM | ⚠️ 2,223개 심볼 테이블(ESP-IDF v5.2.3 `esp32s3.rom*.ld`) + 주요 함수 HLE 스텁(`ets_printf`, `uart_tx_one_char`, `Cache_*`, libc, **libgcc 64비트 연산**, **regi2c**, `esp_rom_opiflash_exec_cmd` …) | `src/chips/esp32s3/rom-table.js`, `src/soc/esp32s3.js` |
+| 병렬 LCD | ✅ `LCD_CAM` 8비트 8080(명령/데이터 위상) + `GDMA` IN 디스크립터 체인 → ST7789 프레임버퍼. GPIO 토글(bit-bang) 경로도 같은 패널로 연결 | `tests/lcd-i80-test.mjs` (16×8 스트립 0픽셀 오차) |
 | Wi-Fi / BLE | ⚠️ 가상 상태 머신(스캔·연결·광고·IP). 실제 드라이버/PHY 없음 | UI 패널 |
 | 오디오 | ⚠️ 브라우저 합성음(방송/CW/RTTY/SSTV/MP3). 펌웨어가 만든 PCM이 아님 | `src/peripherals/audio.js` |
 
 ### 실제 펌웨어로 확인한 결과 (정직한 범위)
 
-- **내장 샘플 `.bin`**: 유효한 ESP32-S3 앱 이미지(2세그먼트, 체크섬 통과)이며, CPU가 끝까지 실행해 UART 로그 → ST7789 전체 프레임(54,400픽셀) → SI4732 리비전/RSSI까지 통과합니다.
-- **실기 펌웨어** `ats-mini-recovery-4.3.6.bin`(1,358,352 B, 세그먼트 6개, entry `0x40375DB0`):
-  - 1단계에서는 **명령 60여 개** 실행 후 정지(첫 미구현 명령 `0xA80020`)였습니다.
-  - 2단계에서는 **819개 명령**을 실행합니다: 엔트리 → Cache_Disable/Enable(ICache/DCache) → MMU 테이블·EXTMEM 캐시 컨트롤러 → RTC 클럭 설정(TIMG RTC 캘리브레이션 포함) → ROM `ets_printf`까지 도달한 뒤, ESP-IDF의 `rtc_time.c:163 assert(period)`에서 멈춥니다(부트로더가 RTC scratch에 남기는 슬로우 클럭 캘리브레이션이 없는 상태로 앱을 직접 부팅했기 때문).
-  - `GNBD/miniradio` 1.2.33 앱 이미지도 **825개 명령**까지 동일 지점 계열에서 멈춥니다.
-  - 2차 부트로더 단독(`ats-mini-bootloader-v4.bin`)은 300만 명령까지 실행되지만 클럭/PSRAM 대기 루프에서 정지 — PSRAM 칩 모델이 아직 없습니다.
-  - **2단계도 ESP-IDF를 끝까지 부팅하지 않습니다.** 어디까지 갔고 무엇이 막는지는 `tests/real-firmware-boot.mjs`가 수치로 출력합니다.
-  - 이 이미지는 DBFM이 서명 후 헤더를 패치해 appended SHA-256이 원본과 다릅니다(체크섬 바이트는 ESP-IDF 규칙대로 미사용).
+| 이미지 | 2단계 | 3단계 | 멈춘 곳 |
+|---|---|---|---|
+| `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령, 첫 assert(`rtc_time.c:163`) | **2,000,000+ 명령**(지시 예산까지 계속 실행), UART 로그 353 B 출력 | OPI PSRAM 초기화 실패 → `esp_restart_noos()`의 캐시/플래시 락 대기 |
+| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령, 동일 지점 | **4,924 명령**, UART 로그 115 B | PSRAM 초기화 실패 후 `cpu_start`가 중단(이 빌드는 PSRAM 필수) |
+
+실행 로그(`tests/real-firmware-boot.mjs`)에 실제로 나오는 UART:
+
+```
+E (0) octal_psram: PSRAM chip is not connected, or wrong PSRAM line mode
+E (0) esp_psram: PSRAM enabled but initialization failed. Bailing out.
+E cpu_start: Failed to init external RAM; continuing without it.
+```
+
+3단계에서 뚫은 것(순서대로):
+
+1. **윈도우 레지스터 오염** — 16개 윈도우가 한 바퀴 돌면 호스트 스필이 살아있는 호출자의 `a2`를 덮어써서 `spinlock_release()`가 카운트 0에서 언더플로 → `assert(lock->count < 0x100)`. 물리 레지스터 파일을 **슬라이딩 윈도우**(필요할 때 커지는 배열, 되감기 없음)로 바꿔 원천 차단.
+2. **`MOVI.N` 부호 확장** — 7비트 필드는 -32..95 범위인데 -64..63으로 해석해 `80`이 `-48`이 됐습니다(플래시 클럭 계산이 -48 MHz가 되어 `assert(freqdiv > 0)`). `SLLI`(즉치가 `32-sa`로 저장), `SRLI`(5번째 비트가 op2에 있음)도 함께 정정.
+3. **ROM libgcc** — `rtc_clk_cal()`이 64비트 나눗셈을 ROM `__udivdi3`(0x40002544)로 호출하는데 스텁이 0을 돌려줘 `period = 0` → `assert(period)`. `__udivdi3`/`__umoddi3`/`__ashldi3`/`__muldi3`/`__cmpdi2` 등 20여 개 구현.
+4. **RTC 슬로우 클럭** — `RTC_CNTL` TIME_UPDATE(0x0C)/TIME_LOW0(0x10)/TIME_HIGH0(0x14)를 실제로 래치하도록 구현(사이클→150 kHz 환산), `RTC_XTAL_FREQ_REG`(STORE4=0xC0)에 부트로더가 남기는 40 MHz 두 벌 값(`0x00280028`)을 시드.
+5. **TIMG0 실레지스터 맵** — S3 TRM대로 T1을 0x24로 옮기고 RTCCALICFG(0x68)/RTCCALICFG1(0x6C)/RTCCALICFG2(0x80)/INT(0x70..0x7C)를 채움. `rtc_clk_cal(RTC_SLOW, 100)`이 40 MHz/150 kHz 기준 측정값(≈26,667)을 돌려줍니다.
+6. **regi2c** — ROM의 아날로그 I²C(`rom_i2c_readReg_Mask` 등)를 블록/레지스터 바이트 배열로 모델. 미기록 레지스터는 0xFF(= 모든 상태 비트 ready)라 BBPLL 캘리브레이션 대기가 즉시 끝납니다.
+7. **SALTU** — ESP-IDF `esp_ptr_in_dram()`이 쓰는 주소 변환 프로브. MMU 테이블을 보고 mapped/not-mapped를 1/0으로 반환.
+8. 그 결과 **캐시→클럭→PSRAM까지 ESP-IDF 초기화가 실제로 돌아가고 `ets_printf` 로그가 나옵니다.**
+
+아직 막는 것(다음 단계):
+
+- **OPI PSRAM 칩 모델**: `esp_rom_opiflash_exec_cmd`로 MR0~MR8을 읽고 쓰는 것까지는 흉내냈지만(`0x40`/`0xC0` = 모드레지스터, `0x80`/`0x00` = 메모리), 드라이버가 기대하는 *타이밍 튜닝*(패턴 write→read 왕복)과 SPI1 레벨 전송이 아직 실제 컨트롤러 모델이 아니라서 "PSRAM chip is not connected"로 떨어집니다.
+- **듀얼 코어**: ESP32-S3는 2코어이고 ESP-IDF는 CPU1이 캐시/플래시 락에 응답하기를 기다립니다(`s_flash_op_can_start` 핸드셰이크). 지금은 1코어라 `esp_restart_noos()`가 그 대기에서 멈춥니다.
+- 그 뒤에 남은 것: SPI0/1 플래시 컨트롤러(플래시 쓰기/MMU 리맵), NVS, FreeRTOS 태스크 전환, Wi-Fi/BLE 드라이버, 그리고 앱의 LCD/버튼.
+
+`tests/real-firmware-boot.mjs`가 위 수치를 그대로 출력합니다(해석 없이 실행 결과만).
 
 ## 3. 검증
 
 ```bash
-node tests/unit-encoding.mjs          # 명령어 인코딩/디코딩 190건
+node tests/unit-encoding.mjs          # 명령어 인코딩/디코딩 202건
 node tests/boot-test.mjs              # 내장 샘플 부팅 (이미지→UART→LCD→SI4732)
+node tests/lcd-i80-test.mjs           # LCD_CAM + GDMA 8비트 병렬 LCD (샘플 스트립)
 node tests/ui-smoke.mjs               # DOM 셰임으로 index.html UI 배선 검사
 node tests/real-firmware-boot.mjs path/to/app.bin [maxInsns]
                                       # 실기 .bin 실행 트레이스(도달 범위·정지 지점·UART·ROM 호출)
@@ -72,7 +98,7 @@ node tests/real-firmware-boot.mjs path/to/app.bin [maxInsns]
 
 - 이미지 magic/세그먼트/체크섬, entry 적용
 - UART0 문자열(`ESP-ROM:esp32s3…`, `[lcd] …`, `SI4732 revision: 800D09…`, `BOOT OK`)
-- ST7789: `displayOn`, 54,400픽셀 기록, 색상 다양성/타이틀바/상태 텍스트 픽셀
+- ST7789: `displayOn`, 54,528픽셀 기록(SPI 스플래시 54,400 + 병렬 스트립 128), 색상 다양성/타이틀바/상태 텍스트 픽셀
 - SI4732: `powered`, `98.90 MHz`, `GET_REV`·`FM_TUNE_FREQ` I2C 트랜잭션, RSSI > 0
 - 미매핑 MMIO 읽기 0회, 프레임 digest 출력(회귀 비교용)
 
@@ -89,6 +115,8 @@ index.html, styles.css       기기 프레임 + 패널 UI
 src/main.js                  UI ↔ 에뮬레이터 연결, 부팅/렌더 루프
 src/cpu/xtensa.js            Xtensa LX7 인터프리터 (디코더 + 실행기 + 역어셈블)
 src/soc/esp32s3.js           메모리 맵, 플래시/MMU, MMIO, UART/GPIO/SPI/I2C, ROM HLE
+src/chips/esp32s3/rom-table.js  ESP32-S3 ROM 심볼 2,223개(주소→이름, IDF v5.2.3 .ld)
+src/peripherals/lcd-cam.js   LCD_CAM 8비트 8080 + GDMA 디스크립터 체인 → 패널
 src/soc/image.js             ESP32-S3 이미지/파티션 파서
 src/peripherals/st7789.js    ST7789 명령 파서 + 프레임버퍼
 src/peripherals/si4732.js    SI4732 I2C 슬레이브 모델
@@ -117,6 +145,8 @@ tools/frame-dump.mjs         프레임버퍼 → PPM
 | `0x600C_2000` | 인터럽트 매트릭스 | 31개 주변장치 → CPU 인터럽트 번호 매핑 (`0xC8` TG0_T0, `0xE4` SYSTIMER0 …) |
 | `0x600C_4000` | EXTMEM(캐시) | CACHE_STATE(항상 idle), MMU fault 레지스터 |
 | `0x600C_5000` | MMU 테이블 | 1024×4B: D-bus 0–511, I-bus 512–1023 (bit14=invalid, bit15=PSRAM) |
+| `0x6004_1000` | LCD_CAM | LCD_CLOCK(0x00)/LCD_CMD(0x04)/LCD_CTRL(0x08)/LCD_USER(0x18: START=bit24)/MISC(0x1C)/AFIFO(0x20)/LCD_MEM(0x60)/DMA INT(0x64–0x70) |
+| `0x6003_F000` | GDMA | IN 채널 n(0x60 간격): CONF0(0x00), INT_RAW/ENA/CLR(0x08/0x10/0x14), **IN_LINK(0x20)**. DMADESC=size[11:0]·length[23:12]·err_eof[28], buf addr, next |
 
 ROM 주소는 ESP-IDF `esp32s3.rom.ld`·`esp32s3.rom.libc.ld`의 실제 주소를 사용합니다.
 `ets_printf 0x400005d0`, `uart_tx_one_char 0x40000648`, `memset 0x400011e8`, `memcpy 0x400011f4`,
@@ -126,16 +156,16 @@ ROM 주소는 ESP-IDF `esp32s3.rom.ld`·`esp32s3.rom.libc.ld`의 실제 주소�
 
 명령 길이는 `op0`(비트 3:0)이 `0x8..0xD`이면 16비트, 그 외는 24비트로 판정합니다(Xtensa ISA 규칙).
 
-## 5. 한계 (1단계에서 하지 않은 것)
+## 5. 한계
 
 - **인터럽트는 1단계(레벨1)만** — `INTENABLE`/`INTERRUPT`/`INTCLEAR`, `PS.INTLEVEL`, 벡터(`VECBASE+0x300`)·`RFE`/`RFI`를 구현했고 SYSTIMER·TIMG0 알람을 CPU 인터럽트로 올립니다. 다중 레벨·NMI·디버그 예외는 아직 없습니다.
-- **윈도우 오버플로는 호스트 스필** — 16개 윈도우가 모두 살아있을 때 실제 `WindowOverflow` 벡터 대신 창 내용을 호스트에 백업/복원합니다(`L32E/S32E`는 구현되어 있어 이후 실벡터로 교체 가능).
-- **ESP-IDF 전체 부팅 불가** — 부트로더가 RTC scratch에 남기는 슬로우 클럭 캘리브레이션, PSRAM 칩(SPI ID/라인 모드), 플래시 타이밍 튜닝을 모델링하지 않아 `rtc_time.c:163` assert에서 멈춥니다.
-- **LCD는 V4 병렬 버스 미구현** — V4 실기 회로(핀맵)는 그대로 넣었지만, 패널 모델은 아직 SPI2 스트림으로 구동됩니다. `LCD_CAM`(8비트 8080) + `GDMA` 데이터 경로는 다음 단계입니다.
+- **윈도우는 슬라이딩** — 실리콘의 16윈도우 링 + `WindowOverflow/Underflow` 벡터 대신 윈도우 베이스를 단조 증가시키고 레지스터 파일을 늘립니다(호출자가 덮어써지지 않음). `ROTW`/`RSR.WINDOWBASE`를 쓰는 스필 벡터는 실행되지 않습니다.
+- **ESP-IDF 완전 부팅은 아직** — OPI PSRAM 칩(타이밍 튜닝 포함)과 듀얼 코어 핸드셰이크가 없어 `PSRAM enabled but initialization failed` 다음에서 멈춥니다(위 표 참고).
+- **병렬 LCD 검증 범위** — `LCD_CAM`+`GDMA` 경로는 이 저장소가 생성한 샘플 펌웨어로 검증했습니다(실기 `.bin`은 아직 그 지점에 도달하지 못함). RGB/YUV 변환, 카메라, AFIFO 백프레셔는 모델링하지 않습니다.
 - **Xtensa 확장 미구현** — 부동소수점, MAC16, ESP32-S3 벡터(`ee.*`) 명령은 만나면 `Illegal instruction`으로 정지하고 PC/명령/이유를 표시합니다.
 - **Wi-Fi/BLE는 드라이버가 아님** — UI가 조작하는 가상 상태 머신이며, 펌웨어는 `0x600A0000` 가상 제어 블록으로 켜고 끌 수만 있습니다.
 - **오디오는 합성음** — SI4732/DAC에서 나온 실제 PCM이 아닙니다.
-- **PSRAM 메모리만 있음** — MMU로 매핑 가능한 8 MB PSRAM 배열은 있지만, PSRAM *칩*의 SPI 초기화(ID 읽기·라인 모드)는 없습니다.
+- **PSRAM 메모리만 있음** — MMU로 매핑 가능한 8 MB 배열과 모드레지스터(MR0~MR8) 응답은 있지만, 실기 타이밍 튜닝/SPI1 전송까지는 아닙니다.
 
 ## 6. 참고 자료
 

@@ -28,6 +28,12 @@ export const CORPUS = [
   ['srl a6, a7', [0x70, 0x60, 0x91]],
   ['sra a12, a3', [0x30, 0xc0, 0xb1]],
   ['srli a3, a4, 8', [0x40, 0x38, 0x41]],
+  // Shift immediates: SLLI stores (32 - sa) in {op2[0], t}; SRLI's bit 4 lives
+  // in op2[0].  Bytes taken from ESP32-S3 firmware code (objdump ground truth).
+  ['slli a10, a7, 13', [0x30, 0xa7, 0x11]],
+  ['slli a10, a2, 16', [0x00, 0xa2, 0x11]],
+  ['slli a11, a11, 31', [0x10, 0xbb, 0x01]],
+  ['srli a4, a4, 5', [0x40, 0x45, 0x41]],
   ['srai a8, a5, 0', [0x50, 0x80, 0x21]],
   ['ssl a0', [0x00, 0x10, 0x40]],
   ['ssr a2', [0x00, 0x02, 0x40]],
@@ -114,6 +120,9 @@ export const CORPUS = [
   ['s32i.n a2, a3, 12', [0x29, 0x33]],
   ['mov.n a2, a3', [0x2d, 0x03]],
   ['movi.n a2, -32', [0x6c, 0x02]],
+  // MOVI.N covers -32..95: 0x50 is 80 (not -48), 0x5f is 95.
+  ['movi.n a8, 80', [0x5c, 0x08]],
+  ['movi.n a8, 95', [0x5c, 0xf8]],
   ['nop.n', [0x3d, 0xf0]],
   ['ret.n', [0x0d, 0xf0]],
   ['ill.n', [0x6d, 0xf0]],

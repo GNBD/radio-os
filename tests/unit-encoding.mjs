@@ -94,6 +94,8 @@ const BUILD = {
   's32i.n': (a, o) => a.s32i_n(o[0], o[1], Number(o[2])),
   'mov.n': (a, o) => a.mov_n(o[0], o[1]),
   'movi.n': (a, o) => a.movi_n(o[0], Number(o[1])),
+  'slli': (a, o) => a.slli(o[0], o[1], Number(o[2])),
+  'srli': (a, o) => a.srli(o[0], o[1], Number(o[2])),
   'beqz.n': (a, o) => a.beqz_n(o[0], NEXT),
   'bnez.n': (a, o) => a.bnez_n(o[0], NEXT),
 };

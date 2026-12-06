@@ -113,7 +113,8 @@ ok(/SI4732 revision: 800D09/i.test(uart), 'UART console shows the SI4732 revisio
 for (const fn of intervals) fn();
 ok(/^0x[0-9a-f]{8}$/.test(els.get('cpu-pc').textContent), 'CPU panel shows PC', els.get('cpu-pc').textContent);
 ok(els.get('cpu-cycles').textContent.includes('/'), 'CPU panel shows cycles/instructions', els.get('cpu-cycles').textContent);
-ok(els.get('lcd-pixels').textContent.replace(/,/g, '') === '54400', 'LCD panel shows 54400 pixels', els.get('lcd-pixels').textContent);
+// splash (320x170 over SPI2) + the 16x8 strip pushed through LCD_CAM/GDMA
+ok(els.get('lcd-pixels').textContent.replace(/,/g, '') === '54528', 'LCD panel shows 54528 pixels', els.get('lcd-pixels').textContent);
 ok(els.get('si-signal').textContent.includes('/'), 'SI4732 panel shows RSSI/SNR', els.get('si-signal').textContent);
 
 // encoder rotation updates the tuner

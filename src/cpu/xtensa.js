@@ -89,7 +89,13 @@ export class XtensaCPU {
    */
   constructor(bus, opts = {}) {
     this.bus = bus;
-    this.regs = new Uint32Array(64); // physical AR file
+    // Physical register file.  16-window ring in silicon, but this core keeps
+    // a *sliding* window: WINDOWBASE only ever moves forward on ENTRY and back
+    // on RETW, and the array grows instead of wrapping.  Window overflow /
+    // underflow therefore never needs the ROM spill vectors, and a live
+    // caller's registers can never be clobbered by a deeper frame (the old
+    // 64-register ring + JS spill hack corrupted a2 that way).
+    this.regs = new Uint32Array(1024); // physical AR file
     this.pc = 0;
     this.wb = 0; // WINDOWBASE, in units of 4 physical registers
     this.ws = 0; // WINDOWSTART (16 bits)
@@ -115,9 +121,19 @@ export class XtensaCPU {
     this.maxTrace = opts.maxTrace || 4096;
   }
 
+  /** Grow the physical register file so window @p base has 16 slots. */
+  _ensureRegs(base) {
+    if (base + 16 <= this.regs.length) return;
+    let size = this.regs.length;
+    while (size < base + 16) size *= 2;
+    const next = new Uint32Array(size);
+    next.set(this.regs);
+    this.regs = next;
+  }
+
   reset(entry = 0) {
     this.regs.fill(0);
-    this.pc = entry >>> 0;
+    this.pc = entry >>> 0; this.wbStack = []; this.spillStack = [];
     this.wb = 0;
     this.ws = 0x0001;
     this.sregs.fill(0);
@@ -133,16 +149,39 @@ export class XtensaCPU {
 
   // ---- windowed register access ----------------------------------------
   ar(i) {
-    return this.regs[(this.wb * 4 + i) & 63];
+    return this.regs[this.wb * 4 + i];
   }
 
   setAr(i, v) {
-    this.regs[(this.wb * 4 + i) & 63] = v >>> 0;
+    this.regs[this.wb * 4 + i] = v >>> 0;
   }
 
   /** physical index of windowed register i in the current window */
   phys(i) {
-    return (this.wb * 4 + i) & 63;
+    return this.wb * 4 + i;
+  }
+
+  /** the 16 registers of the current window (UI / snapshots) */
+  windowRegs() {
+    const out = new Array(16);
+    for (let i = 0; i < 16; i++) out[i] = this.regs[this.wb * 4 + i] >>> 0;
+    return out;
+  }
+
+  /** Rotate the window forward by inc 4-register blocks (as ENTRY would). */
+  windowEnter(inc) {
+    if (!inc) return;
+    this.wb += inc;
+    this._ensureRegs(this.wb * 4);
+    this.ws = (this.ws | ((1 << (this.wb & 0xf)) & 0xffff)) & 0xffff;
+  }
+
+  /** Rotate the window back by inc blocks (as RETW would). */
+  windowLeave(inc) {
+    if (!inc) return;
+    this.ws = (this.ws & ~((1 << (this.wb & 0xf)) & 0xffff)) & 0xffff;
+    this.wb = Math.max(0, this.wb - inc);
+    this.ws = (this.ws | ((1 << (this.wb & 0xf)) & 0xffff)) & 0xffff;
   }
 
   getSreg(n) {
@@ -263,11 +302,9 @@ export class XtensaCPU {
     // a4/a8/a12 for the windowed variants) and record the increment in
     // PS.CALLINC.  The window itself rotates in the callee's ENTRY.
     const incN = inc; // 0..3
-    if (incN === 0) {
-      this.setAr(0, retAddr >>> 0);
-    } else {
-      this.regs[(this.wb * 4 + incN * 4) & 63] = retAddr >>> 0;
-    }
+    // The return address goes to a(inc*4) of the caller's window, which is a0
+    // of the callee's window once ENTRY rotates WINDOWBASE by inc.
+    this.setAr(incN * 4, retAddr >>> 0);
     this.sregs[SREG.PS] = (this.sregs[SREG.PS] & ~PS_CALLINC) | (incN << PS_CALLINC_SHIFT);
     this.pc = target >>> 0;
   }
@@ -276,37 +313,23 @@ export class XtensaCPU {
     const a0 = this.ar(0);
     const inc = this.callinc;
     this.pc = a0 >>> 0;
-    const leaving = this.wb;
-    this.ws &= ~(1 << leaving) & 0xffff; // release the callee's frame
-    this.wb = (leaving - inc) & 0xf;
-    // If this window had been recycled, put the caller's registers back.
-    for (let i = this.spillStack.length - 1; i >= 0; i--) {
-      const fr = this.spillStack[i];
-      if (fr.wb === this.wb) {
-        for (let k = 0; k < fr.regs.length; k++) this.regs[(this.wb * 4 + k) & 63] = fr.regs[k];
-        this.spillStack.splice(i, 1);
-        break;
-      }
-    }
+    this.ws &= ~(1 << (this.wb & 0xf)) & 0xffff; // release the callee's frame
+    this.wb = Math.max(0, this.wb - inc);
+    this.ws |= (1 << (this.wb & 0xf)) & 0xffff;
   }
 
   entry(s, frame) {
     const inc = this.callinc;
     const callerSp = this.ar(s & 0xf);
-    const dst = (this.wb * 4 + ((inc << 2) | (s & 3))) & 63;
-    this.regs[dst] = (callerSp - frame) >>> 0;
-    const newWb = (this.wb + inc) & 0xf;
-    if (this.ws & (1 << newWb)) {
-      // All 16 windows are live: a real core traps to WindowOverflow.  Keep a
-      // host-side copy of the window that is about to be reused so the return
-      // path can restore it; this keeps deep call chains (interrupts, printf)
-      // correct without depending on the assembly spill vectors.
-      const saved = [];
-      for (let k = 0; k < inc * 4; k++) saved.push(this.regs[(newWb * 4 + k) & 63]);
-      this.spillStack.push({ wb: newWb, regs: saved });
-    }
+    // The window slides by inc 4-register blocks: after the rotation the callee
+    // sees the caller's a(inc*4..15) as its a0.. and the slots above the old
+    // window keep whatever the older frames left there (never read by callee
+    // code, exactly like the silicon ring).
+    const newWb = this.wb + inc;
+    this._ensureRegs(newWb * 4);
+    this.regs[newWb * 4 + (s & 3)] = (callerSp - frame) >>> 0;
     this.wb = newWb;
-    this.ws |= (1 << this.wb) & 0xffff;
+    this.ws |= (1 << (this.wb & 0xf)) & 0xffff;
   }
 
   /** Called by the SoC with the set of asserted CPU interrupt numbers. */
@@ -336,12 +359,14 @@ export class XtensaCPU {
     // RFWO/RFWU let the spill/refill vector resume the faulting ENTRY/RETW.
     if (overflow) {
       const inc = this.callinc;
-      this.wb = (this.wb + inc) & 0xf;
-      this.ws |= (1 << this.wb) & 0xffff;
+      this.wb = this.wb + inc;
+      this._ensureRegs(this.wb * 4);
+      this.ws |= (1 << (this.wb & 0xf)) & 0xffff;
     } else {
       const inc = this.callinc;
-      this.ws &= ~(1 << this.wb) & 0xffff;
-      this.wb = (this.wb - inc) & 0xf;
+      this.ws &= ~(1 << (this.wb & 0xf)) & 0xffff;
+      this.wb = Math.max(0, this.wb - inc);
+      this.ws |= (1 << (this.wb & 0xf)) & 0xffff;
     }
   }
 
@@ -394,8 +419,10 @@ export class XtensaCPU {
           return 1;
         }
         // RI7: MOVI.N s, imm7
+        // The 7-bit field covers -32..95, not -64..63: values 0x60..0x7F are
+        // the negative ones (0x50 is 80, not -48).
         const imm7 = (((W >> 4) & 7) << 4) | ((W >> 12) & 0xf);
-        const val = (imm7 << 25) >> 25;
+        const val = imm7 >= 0x60 ? imm7 - 0x80 : imm7;
         this.setAr(s, val >>> 0);
         this.lastInsn = `movi.n a${s}, ${val}`;
         return 1;
@@ -770,7 +797,8 @@ export class XtensaCPU {
           }
           if (r === 8) { // ROTW imm4
             const imm = (t << 28) >> 28;
-            this.wb = (this.wb + imm) & 0xf;
+            this.wb = Math.max(0, this.wb + imm);
+            this._ensureRegs(this.wb * 4);
             this.lastInsn = `rotw ${imm}`;
             return 1;
           }
@@ -812,9 +840,9 @@ export class XtensaCPU {
       const sa4 = ((op2 & 1) << 4);
       switch (op2) {
         case 0x0:
-        case 0x1: { // SLLI r, s, sa — the immediate is stored inverted:
-          // t = (16 - sa) & 0xF, and op2 bit0 selects sa >= 16.
-          const sa = (((16 - t) & 0xf) | (op2 & 1 ? 0 : 0x10)) & 31;
+        case 0x1: { // SLLI r, s, sa — the shift amount is stored as (32 - sa) in
+          // the 5-bit field {op2[0], t} (op1=1, op2=0/1).
+          const sa = (32 - (((op2 & 1) << 4) | t)) & 31;
           this.setAr(r, sa >= 32 ? 0 : (sv << sa) >>> 0);
           this.lastInsn = `slli a${r}, a${s}, ${sa}`;
           return 1;
@@ -827,8 +855,8 @@ export class XtensaCPU {
           return 1;
         }
         case 0x4:
-        case 0x5: { // SRLI r, t, sa
-          const sa = s;
+        case 0x5: { // SRLI r, t, sa (sa bit 4 lives in op2[0])
+          const sa = s | ((op2 & 1) << 4);
           this.setAr(r, sa >= 32 ? 0 : tv >>> sa);
           this.lastInsn = `srli a${r}, a${t}, ${sa}`;
           return 1;
@@ -860,6 +888,15 @@ export class XtensaCPU {
     }
 
     if (op1 === 2) { // MUL32 / DIV32 (Xtensa multiply & divide options)
+      if (op2 === 4 || op2 === 6) { // SALT / SALTU: supervise address translation
+        // ESP-IDF uses SALTU to ask "does this virtual address have a mapping?".
+        // The MMU is table driven here, so a page is mapped when its MMU entry
+        // is valid and its target is backed by flash/SRAM/PSRAM.
+        const addr = (sv + tv) >>> 0;
+        this.setAr(r, this.bus.isMapped ? (this.bus.isMapped(addr) ? 1 : 0) : 1);
+        this.lastInsn = `${op2 === 6 ? 'saltu' : 'salt'} a${r}, a${s}, a${t}`;
+        return 1;
+      }
       if (op2 === 8) { this.setAr(r, Math.imul(sv | 0, tv | 0) >>> 0); this.lastInsn = `mull a${r}, a${s}, a${t}`; return 2; }
       if (op2 === 0xa) { this.setAr(r, mulUH(sv, tv)); this.lastInsn = `muluh a${r}, a${s}, a${t}`; return 2; }
       if (op2 === 0xb) { this.setAr(r, mulSH(sv, tv)); this.lastInsn = `mulsh a${r}, a${s}, a${t}`; return 2; }
@@ -1010,10 +1047,11 @@ export class XtensaCPU {
         write8: () => {}, write16: () => {}, write32: () => {},
       };
       this._scratch = new XtensaCPU(noWrite);
-      this._scratch.regs = new Uint32Array(64);
+      this._scratch.regs = new Uint32Array(this.regs.length || 1024);
       this._scratch.sregs = new Uint32Array(256);
     }
     const c = this._scratch;
+    if (c.regs.length < this.regs.length) c.regs = new Uint32Array(this.regs.length);
     c.regs.set(this.regs);
     c.sregs.set(this.sregs);
     c.wb = this.wb;

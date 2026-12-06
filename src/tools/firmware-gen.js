@@ -78,6 +78,23 @@ export function buildSampleFirmware() {
   D.bytes(splash.bytesSwapped); // little-endian 32-bit loads -> MSB-first SPI words
   D.label('d_splash_end');
 
+  // 8-bit 8080 (i80) strip pushed through LCD_CAM + GDMA: 16x8 pixels,
+  // four colour quadrants so the test can recognise it in the framebuffer.
+  const i80buf = [];
+  const quad = [0xf800, 0x07e0, 0x001f, 0xffe0]; // red, green, blue, yellow
+  for (let y = 0; y < 8; y++) {
+    for (let x = 0; x < 16; x++) {
+      const c = quad[((y < 4) ? 0 : 2) + ((x < 8) ? 0 : 1)];
+      i80buf.push((c >> 8) & 0xff, c & 0xff); // RGB565, big endian on the bus
+    }
+  }
+  D.align(4);
+  D.label('d_i80_desc');
+  D.word(0); D.word(0); D.word(0);
+  D.label('d_i80_pixels');
+  D.bytes(i80buf);
+  D.label('d_i80_pixels_end');
+
   const dataImg = D.assemble();
   const dataAddr = (name) => SAMPLE_DATA_ADDR + (dataImg.labels.get(name) - SAMPLE_DATA_ADDR);
   const splashLen = splash.pixels * 2;
@@ -123,6 +140,7 @@ export function buildSampleFirmware() {
   lda('a2', dataAddr('s_lcd'));
   A.call0('puts');
   A.call0('lcd_splash');
+  A.call0('lcd_i80_strip');
 
   // ---- tuner -------------------------------------------------------
   lda('a2', dataAddr('s_i2c'));
@@ -321,6 +339,28 @@ export function buildSampleFirmware() {
   A.movi('a2', 0x13); A.call0('spi_cmd');   // NORON
   A.movi('a2', 0x29); A.call0('spi_cmd');   // DISPON
   epilogue(16);
+
+  // ---- 8-bit parallel (i80) strip through LCD_CAM + GDMA -------------
+  A.align(4);
+  A.label('lcd_i80_strip');
+  prologue(32);
+  A.movi('a2', 280); A.movi('a3', 10); A.movi('a4', 295); A.movi('a5', 17);
+  A.call0('lcd_window');                 // CASET/RASET/RAMWR over SPI
+  lda('a3', dataAddr('d_i80_desc'));
+  lda('a4', dataAddr('d_i80_pixels'));
+  A.s32i('a4', 'a3', 4);                 // descriptor buffer address
+  ldw('a5', (i80buf.length) | ((i80buf.length) << 12) | (1 << 28));
+  A.s32i('a5', 'a3', 0);                 // size | length | err_eof
+  ldw('a5', 0);
+  A.s32i('a5', 'a3', 8);                 // no next descriptor
+  ldw('a6', 0x6003f000);                 // GDMA
+  A.s32i('a3', 'a6', 0x20);              // IN_LINK (channel 0)
+  ldw('a7', 0x60041000);                 // LCD_CAM
+  set32('a5', 0x2c);                     // RAMWR command phase
+  A.s32i('a5', 'a7', 0x04);              // LCD_CMD
+  set32('a5', 1 << 24);                  // LCD_LCD_START
+  A.s32i('a5', 'a7', 0x18);              // LCD_USER -> runs the transfer
+  epilogue(32);
 
   A.align(4);
   A.label('lcd_splash');

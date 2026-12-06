@@ -140,16 +140,17 @@ export class Asm {
   srl(r, t) { return this._rrr(t, 0, r, 1, 9); }
   sra(r, t) { return this._rrr(t, 0, r, 1, 0xb); }
   slli(r, s, sa) {
-    // Xtensa stores the SLLI shift amount inverted: t = (16 - sa) & 0xF and
-    // op2 bit0 is set for sa < 16 (verified against the Xtensa assembler).
+    // The 5-bit shift amount is stored inverted in {op2[0], t}: imm5 = 32 - sa
+    // (so sa=13 -> op2=1,t=3; sa=16 -> op2=1,t=0; sa=31 -> op2=0,t=1).
     if (sa < 0 || sa > 31) throw new Error('slli');
-    const t = (16 - sa) & 0xf;
-    const op2 = sa < 16 ? 1 : 0;
-    return this.emit24((op2 << 20) | (1 << 16) | (REG(r) << 12) | (REG(s) << 8) | (t << 4));
+    const imm5 = (32 - sa) & 31;
+    const op2 = (imm5 >> 4) & 1;
+    return this.emit24((op2 << 20) | (1 << 16) | (REG(r) << 12) | (REG(s) << 8) | ((imm5 & 0xf) << 4));
   }
   srli(r, t, sa) {
-    if (sa < 0 || sa > 15) throw new Error('srli');
-    return this.emit24((4 << 20) | (1 << 16) | (REG(r) << 12) | (sa << 8) | (REG(t) << 4));
+    if (sa < 0 || sa > 31) throw new Error('srli');
+    const op2 = 4 | ((sa >> 4) & 1);
+    return this.emit24((op2 << 20) | (1 << 16) | (REG(r) << 12) | ((sa & 0xf) << 8) | (REG(t) << 4));
   }
   srai(r, t, sa) {
     if (sa < 0 || sa > 31) throw new Error('srai');

@@ -8,10 +8,12 @@
 
 import { XtensaCPU, CpuTrap, SREG, PS_EXCM } from '../cpu/xtensa.js';
 import { ST7789 } from '../peripherals/st7789.js';
+import { LcdCam } from '../peripherals/lcd-cam.js';
 import { SI4732 } from '../peripherals/si4732.js';
 import { VirtualWifi, VirtualBle } from '../peripherals/wireless.js';
 import { PinMap } from '../peripherals/pinmap.js';
 import { parseImage, parsePartitions, findAppPartition, classify } from './image.js';
+import { ESP32S3_ROM, ESP32S3_ROM_BY_NAME } from '../chips/esp32s3/rom-table.js';
 
 export const ESP32S3_MAP = {
   DROM_BASE: 0x3c000000,
@@ -63,40 +65,8 @@ const P = {
   WIFI_CTRL: 0x600a0000, // virtual control block documented in README
 };
 
-/** Mask-ROM addresses (ESP32-S3, from ESP-IDF esp_rom/esp32s3/ld/esp32s3.rom.ld). */
-export const ROM_SYMBOLS = {
-  0x400005d0: 'ets_printf',
-  0x40000600: 'ets_delay_us',
-  0x40000648: 'uart_tx_one_char',
-  0x40000654: 'uart_tx_one_char2',
-  0x40000660: 'uart_rx_one_char',
-  0x4000066c: 'uart_rx_one_char_block',
-  0x4000186c: 'Cache_Disable_ICache',
-  0x40001878: 'Cache_Enable_ICache',
-  0x40001b60: 'ets_intr_lock',
-  0x40001b6c: 'ets_intr_unlock',
-  0x40001ba8: 'xthal_memcpy',
-  0x400014d0: 'atoi',
-  // libc, from ESP-IDF components/esp_rom/esp32s3/ld/esp32s3.rom.libc.ld
-  0x400011e8: 'memset',
-  0x400011f4: 'memcpy',
-  0x40001200: 'memmove',
-  0x4000120c: 'memcmp',
-  0x40001218: 'strcpy',
-  0x40001224: 'strncpy',
-  0x40001230: 'strcmp',
-  0x4000123c: 'strncmp',
-  0x40001248: 'strlen',
-  0x40001260: 'bzero',
-  0x4000138c: 'strchr',
-  0x400013f8: 'strnlen',
-  0x40001458: 'abs',
-  0x40000b70: 'spi_flash_read',
-  0x4000057c: 'rtc_get_reset_reason',
-  0x40001884: 'Cache_Disable_DCache',
-  0x40001890: 'Cache_Enable_DCache',
-  0x40000aec: 'spi_flash_attach',
-};
+/** Mask-ROM addresses (ESP32-S3, from ESP-IDF esp_rom/esp32s3/ld/*.ld). */
+export const ROM_SYMBOLS = ESP32S3_ROM;
 
 export class ESP32S3 {
   constructor(opts = {}) {
@@ -110,7 +80,8 @@ export class ESP32S3 {
     this.si4732 = new SI4732();
     this.wifi = new VirtualWifi();
     this.ble = new VirtualBle();
-    this.pinmap = new PinMap(opts.pinPreset || 'v3');
+    this.pinmap = new PinMap(opts.pinPreset || 'v4');
+    this.lcdCam = this._makeLcdCam();
 
     this.uart = {
       bytes: [],
@@ -134,8 +105,7 @@ export class ESP32S3 {
 
     this.mmio = new Map();
     this.romStubs = new Map();
-    this._installMmio();
-    this._installRomStubs();
+    this._installMmio();    this._installRomStubs();
 
     // Cache MMU: 1024 x 4B entries live in a real table the firmware can
     // program (0x600C5000).  D-bus uses entries 0..511, I-bus 512..1023.
@@ -152,18 +122,22 @@ export class ESP32S3 {
       unit0Load: 0n, unit1Load: 0n, baseCycles: 0,
     };
     this.rtcRegs = new Uint32Array(0x1000 / 4);
-    // Bootloader hand-off: a real ESP-IDF 2nd stage bootloader measures the RTC
-    // slow clock and leaves (xtal MHz, calibration period) in the RTC scratch
-    // registers.  The app refuses to boot from a cold scratch area, so seed the
-    // values a bootloader would have written (40 MHz xtal, 150 kHz RTC slow).
-    this.rtcRegs[0x5c >>> 2] = 40;
-    this.rtcRegs[0xc0 >>> 2] = 0x3549c0;
+    // Bootloader hand-off.  A real ESP-IDF 2nd stage bootloader leaves the XTAL
+    // frequency in RTC_CNTL_STORE4 (two 16-bit copies, 40 MHz -> 0x00280028) so
+    // the app does not have to guess it.  The RTC slow-clock calibration value
+    // lives in STORE5.  Both are plain storage registers.
+    this.rtcRegs[0x5c >>> 2] = 0;
+    this.rtcRegs[0xc0 >>> 2] = 0x00280028;          // RTC_XTAL_FREQ_REG = 40 MHz
+    this.rtcRegs[0xc4 >>> 2] = 3500000;             // RTC_SLOW_CLK_CAL_REG (Q13.19, 150 kHz)
+    this.rtcEpoch = 0;                              // slow-clock ticks at reset
+    this.rtcLatched = 0n;
     this.timg = {
       t0config: 0, t0counter: 0, t0alarmLo: 0, t0alarmHi: 0, t0loadLo: 0, t0loadHi: 0,
-      t0intRaw: 0, t0intEna: 0,
+      t0base: 0, t0baseCycles: 0,
       t1config: 0, t1counter: 0, t1alarmLo: 0, t1alarmHi: 0, t1loadLo: 0, t1loadHi: 0,
-      t1intRaw: 0, t1intEna: 0,
-      rtcCaliCfg: 0, rtcCaliCfg1: undefined,
+      t1base: 0, t1baseCycles: 0,
+      rtcCaliCfg: 0, rtcCaliValue: 0, rtcCaliReady: false, cali2: 0,
+      intEna: 0, intClr: 0,
       misc: new Uint32Array(0x1000 / 4),
     };
     this.cpu = new XtensaCPU(this, opts.cpu || {});
@@ -264,6 +238,24 @@ export class ESP32S3 {
     return out;
   }
 
+  /** LCD_CAM + GDMA, wired to the panel and to the board's 8080 pins. */
+  _makeLcdCam() {
+    const l = this.pinmap.map.lcd || {};
+    const pins = {
+      wr: l.wr, rd: l.rd, dc: l.dc, cs: l.cs, rst: l.rst, bl: l.bl,
+      d0: l.d0, d1: l.d1, d2: l.d2, d3: l.d3, d4: l.d4, d5: l.d5, d6: l.d6, d7: l.d7,
+    };
+    return new LcdCam({
+      panel: this.st7789,
+      pins,
+      bus: {
+        read8: (a) => this.read8(a),
+        read32: (a) => this.read32(a),
+        write32: (a, v) => this.write32(a, v),
+      },
+    });
+  }
+
   addrToLocal(addr, len = 1) {
     const M = ESP32S3_MAP;
     const sr = this.sramOffset(addr);
@@ -277,6 +269,7 @@ export class ESP32S3 {
   reset() {
     this.cpu.reset(0);
     this.st7789 = new ST7789({ width: 320, height: 170 });
+    this.lcdCam = this._makeLcdCam(); // the panel object was just replaced
     this.gpio.out = 0; this.gpio.out1 = 0; this.gpio.enable = 0; this.gpio.enable1 = 0;
     this.i2cData = []; this.i2cRead = [];
     this.spiRegs.fill(0);
@@ -400,6 +393,22 @@ export class ESP32S3 {
     return false;
   }
 
+  /** Does this (virtual) address have a translation?  Used by SALTU probes. */
+  isMapped(addr) {
+    const M = ESP32S3_MAP;
+    if (this.isBacked(addr)) return true;
+    if (addr >= 0x60000000 && addr < 0x60100000) return true; // peripheral window
+    if (addr >= M.PSRAM_BASE && addr < M.PSRAM_BASE + M.PSRAM_SIZE) {
+      const e = this.mmuTable[M.MMU_DBUS_OFFSET + ((addr - M.PSRAM_BASE) >> 16)] >>> 0;
+      return !(e & M.MMU_ENTRY_INVALID) && (e & M.MMU_ENTRY_PSRAM) !== 0;
+    }
+    if (addr >= M.PSRAM_IBASE && addr < M.PSRAM_IBASE + M.PSRAM_SIZE) {
+      const e = this.mmuTable[M.MMU_IBUS_OFFSET + ((addr - M.PSRAM_IBASE) >> 16)] >>> 0;
+      return !(e & M.MMU_ENTRY_INVALID) && (e & M.MMU_ENTRY_PSRAM) !== 0;
+    }
+    return false;
+  }
+
   _psramView() {
     if (!this.psram) this.psram = new Uint8Array(ESP32S3_MAP.PSRAM_SIZE);
     return this.psram;
@@ -469,9 +478,10 @@ export class ESP32S3 {
       write: (o, v) => { this.intrRegs[o >>> 2] = v >>> 0; },
     });
     // tolerated register blocks (timers, RTC, IO_MUX, I2S, SPI3, I2C1, systimer)
+    // RTC_CNTL: RTC time counters, clock/power config, scratch registers.
     this.mmio.set(P.RTC_CNTL >>> 12, {
-      read: (o) => this.rtcRegs[o >>> 2] >>> 0,
-      write: (o, v) => { this.rtcRegs[o >>> 2] = v >>> 0; },
+      read: (o) => this._rtcCntlRead(o),
+      write: (o, v) => this._rtcCntlWrite(o, v),
     });
     this.mmio.set(P.SYSTIMER >>> 12, {
       read: (o) => this._systimerRead(o),
@@ -483,6 +493,15 @@ export class ESP32S3 {
         write: (o, v) => { this.stray[o >>> 2] = v >>> 0; },
       });
     }
+    // LCD_CAM (8-bit 8080 parallel LCD) and its GDMA channel.
+    this.mmio.set(P.LCD_CAM >>> 12, {
+      read: (o) => this.lcdCam.read(o),
+      write: (o, v) => this.lcdCam.write(o, v),
+    });
+    this.mmio.set(P.GDMA >>> 12, {
+      read: (o) => this.lcdCam.readGdma(o),
+      write: (o, v) => this.lcdCam.writeGdma(o, v),
+    });
     // TIMG0: timer group with the RTC calibration block the clock init polls.
     this.mmio.set(P.TIMG0 >>> 12, {
       read: (o) => this._timgRead(o),
@@ -612,6 +631,20 @@ export class ESP32S3 {
     const cs = this.pinmap.get('lcd.cs');
     if (dc !== undefined) this.st7789.setDC(this.gpioLevel(dc));
     if (cs !== undefined) this.st7789.setCS(this.gpioLevel(cs));
+    // parallel (i80) panels: feed the 8080 bus model as the pins move
+    const lcdBus = this.pinmap.map.lcd && this.pinmap.map.lcd.bus;
+    if (lcdBus === 'i80' && this.lcdCam) {
+      const w = this.pinmap.get('lcd.wr');
+      if (w !== undefined) this.lcdCam.setPin(w, this.gpioLevel(w));
+      const r = this.pinmap.get('lcd.rd');
+      if (r !== undefined) this.lcdCam.setPin(r, this.gpioLevel(r));
+      for (const [key, pin] of Object.entries(this.pinmap.map.lcd)) {
+        if (typeof pin !== 'number' || pin < 0) continue;
+        if (['wr', 'rd', 'dc', 'cs'].includes(key)) continue;
+        if (key === 'bl' || key === 'rst' || key === 'sclk' || key === 'mosi') continue;
+        if (/^d[0-7]$/.test(key)) this.lcdCam.setPin(pin, this.gpioLevel(pin));
+      }
+    }
   }
 
   // =====================  SPI (ST7789)  ===============================
@@ -883,9 +916,9 @@ export class ESP32S3 {
     }
     if (this.timg) {
       const n0 = this.mappedIntr(0xc8);
-      if (n0 >= 0 && (mask & (1 << n0))) this.timg.t0intRaw = 0;
+      if (n0 >= 0 && (mask & (1 << n0))) this.timg.intClr |= 1;
       const n1 = this.mappedIntr(0xcc);
-      if (n1 >= 0 && (mask & (1 << n1))) this.timg.t1intRaw = 0;
+      if (n1 >= 0 && (mask & (1 << n1))) this.timg.intClr |= 2;
     }
   }
 
@@ -901,46 +934,74 @@ export class ESP32S3 {
     return { pc: cpu.pc, text: `interrupt ${n}`, len: 0 };
   }
 
+  // =====================  RTC_CNTL  ====================================
+  /** RTC slow clock (150 kHz nominal) count since reset, 48 bits. */
+  rtcSlowCount() {
+    const ticks = Math.floor((this.cpu.cycles * 3) / 1600); // 150 kHz at 80 MHz
+    return this.rtcEpoch + ticks;
+  }
+
+  _rtcCntlRead(o) {
+    switch (o) {
+      case 0x0c: return 0; // TIME_UPDATE is write-only; the update bit reads back 0
+      case 0x10: return this.rtcLatched & 0xffffffff;
+      case 0x14: return Math.floor(this.rtcLatched / 0x100000000) & 0xffff;
+      case 0x18: return 0; // STATE0: reset cause 0 (power-on)
+      default: return this.rtcRegs[o >>> 2] >>> 0;
+    }
+  }
+
+  _rtcCntlWrite(o, v) {
+    v >>>= 0;
+    if (o === 0x0c) {
+      // Latch the RTC timer into TIME_LOW0/TIME_HIGH0 (RTC_CNTL_TIME_UPDATE).
+      if (v & 0x80000000) this.rtcLatched = this.rtcSlowCount();
+      this.rtcRegs[0x0c >>> 2] = v & 0x7fffffff;
+      return;
+    }
+    this.rtcRegs[o >>> 2] = v;
+  }
+
   // =====================  TIMER GROUP 0  ==============================
+  // Register map per ESP32-S3 TRM / timg_reg.h:
+  //   0x00..0x20 T0   (config, lo, hi, update, alarmlo, alarmhi, loadlo, loadhi, load)
+  //   0x24..0x44 T1
+  //   0x48..0x64 WDT
+  //   0x68 RTCCALICFG, 0x6C RTCCALICFG1 (value), 0x80 RTCCALICFG2 (timeout)
+  //   0x70 INT_ENA_TIMERS, 0x74 INT_RAW, 0x78 INT_ST, 0x7C INT_CLR
   _timgRead(o) {
     const t = this.timg;
     switch (o) {
       case 0x00: return t.t0config >>> 0;
       case 0x04: return this._timgCounter(0) & 0xffffffff;
-      case 0x08: return Math.floor(this._timgCounter(0) / 0x100000000) & 0x3fffff;
+      case 0x08: return Math.floor(this._timgCounter(0) / 0x100000000) & 0xfffff;
       case 0x10: return t.t0alarmLo >>> 0;
       case 0x14: return t.t0alarmHi >>> 0;
       case 0x18: return t.t0loadLo >>> 0;
       case 0x1c: return t.t0loadHi >>> 0;
-      case 0x24: return t.t0intRaw >>> 0;
-      case 0x28: return (t.t0intRaw & t.t0intEna) >>> 0;
-      case 0x2c: return t.t0intEna >>> 0;
-      case 0x34: return t.t1config >>> 0;
-      case 0x38: return this._timgCounter(1) & 0xffffffff;
-      case 0x3c: return Math.floor(this._timgCounter(1) / 0x100000000) & 0x3fffff;
-      case 0x48: return t.t1alarmLo >>> 0;
-      case 0x4c: return t.t1alarmHi >>> 0;
-      case 0x50: return t.t1loadLo >>> 0;
-      case 0x54: return t.t1loadHi >>> 0;
-      case 0x58: return t.t1intRaw >>> 0;
-      case 0x5c: return (t.t1intRaw & t.t1intEna) >>> 0;
-      case 0x60: return t.t1intEna >>> 0;
+      case 0x24: return t.t1config >>> 0;
+      case 0x28: return this._timgCounter(1) & 0xffffffff;
+      case 0x2c: return Math.floor(this._timgCounter(1) / 0x100000000) & 0xfffff;
+      case 0x34: return t.t1alarmLo >>> 0;
+      case 0x38: return t.t1alarmHi >>> 0;
+      case 0x3c: return t.t1loadLo >>> 0;
+      case 0x40: return t.t1loadHi >>> 0;
       case 0x68: {
-        // RTC calibration: the measurement completes as soon as it is started.
+        // RTC calibration: the measurement completes as soon as it is started
+        // (the real block counts XTAL cycles over N slow-clock cycles).
         const v = t.rtcCaliCfg >>> 0;
-        return (v & (1 << 31)) ? (v | (1 << 15)) : v;
+        return t.rtcCaliReady ? (v | (1 << 15)) : v;
       }
       case 0x6c: {
         // TIMG_RTC_CALI_VALUE occupies bits 31:7: reference (XTAL) cycles
-        // counted over RTC_CALI_MAX slow-clock cycles.  RTC slow runs at
-        // 150 kHz nominal, the reference here is the 40 MHz crystal.
-        if (t.rtcCaliCfg1 !== undefined) return t.rtcCaliCfg1 >>> 0;
-        const max = (t.rtcCaliCfg >>> 16) & 0x7fff;
-        const m = max || 0x7fff;
-        const meas = Math.floor((m * 40e6) / 150e3) & 0x1ffffff;
-        t.rtcCaliCfg1 = meas << 7;
-        return t.rtcCaliCfg1 >>> 0;
+        // counted over RTC_CALI_MAX slow-clock cycles.
+        if (!t.rtcCaliReady) return 0;
+        return ((t.rtcCaliValue & 0x1ffffff) << 7) | 1; // + CYCLING_DATA_VLD
       }
+      case 0x70: return t.intEna >>> 0;
+      case 0x74: return this._timgRaw() >>> 0;
+      case 0x78: return (this._timgRaw() & t.intEna) >>> 0;
+      case 0x80: return t.cali2 >>> 0; // TIMEOUT bit0 never sets: we measure at once
       default: return t.misc[o >>> 2] >>> 0;
     }
   }
@@ -949,39 +1010,71 @@ export class ESP32S3 {
     const t = this.timg;
     v >>>= 0;
     switch (o) {
-      case 0x00: t.t0config = v; break;
-      case 0x0c: t.t0counter = 0; break;            // T0UPDATE: latch counter
+      case 0x00: t.t0config = v; t.t0base = this._timgCounter(0); t.t0baseCycles = this.cpu.cycles; break;
+      case 0x0c: break;                              // T0UPDATE: latch (we read live)
       case 0x10: t.t0alarmLo = v; break;
       case 0x14: t.t0alarmHi = v; break;
-      case 0x18: t.t0loadLo = v; t.t0counter = v; break;
+      case 0x18: t.t0loadLo = v; t.t0counter = v; t.t0base = 0; t.t0baseCycles = this.cpu.cycles; break;
       case 0x1c: t.t0loadHi = v; break;
-      case 0x20: t.t0counter = t.t0loadLo >>> 0; break;
-      case 0x30: t.t0intRaw &= ~v; break;           // T0INT_CLR
-      case 0x34: t.t1config = v; break;
-      case 0x40: t.t1counter = 0; break;
-      case 0x48: t.t1alarmLo = v; break;
-      case 0x4c: t.t1alarmHi = v; break;
-      case 0x50: t.t1loadLo = v; t.t1counter = v; break;
-      case 0x54: t.t1loadHi = v; break;
-      case 0x68: t.rtcCaliCfg = v; t.rtcCaliCfg1 = undefined; break;
+      case 0x20: t.t0counter = t.t0loadLo >>> 0; t.t0base = 0; t.t0baseCycles = this.cpu.cycles; break;
+      case 0x24: t.t1config = v; t.t1base = this._timgCounter(1); t.t1baseCycles = this.cpu.cycles; break;
+      case 0x30: break;
+      case 0x34: t.t1alarmLo = v; break;
+      case 0x38: t.t1alarmHi = v; break;
+      case 0x3c: t.t1loadLo = v; t.t1counter = v; t.t1base = 0; t.t1baseCycles = this.cpu.cycles; break;
+      case 0x40: t.t1loadHi = v; break;
+      case 0x44: t.t1counter = t.t1loadLo >>> 0; t.t1base = 0; t.t1baseCycles = this.cpu.cycles; break;
+      case 0x68: {
+        t.rtcCaliCfg = v;
+        const start = (v & 0x80000000) !== 0 || (v & (1 << 16)); // START or START_CYCLING
+        if (start) {
+          const max = (v >>> 16) & 0x7fff;
+          const sel = (v >>> 13) & 3;
+          const slow = sel === 1 ? 32768 : sel === 2 ? 32768 : sel === 3 ? 8000000 / 256 : 150000;
+          t.rtcCaliValue = max ? Math.round((max * this.xtalHz()) / slow) : 0;
+          t.rtcCaliReady = true;
+        }
+        break;
+      }
+      case 0x70: t.intEna = v; break;
+      case 0x74: break;                              // raw is derived
+      case 0x7c: t.intClr = (t.intClr || 0) | v; break;
+      case 0x80: t.cali2 = v & ~1; break;
       default: t.misc[o >>> 2] = v;
     }
   }
 
-  /** Free-running counter of TIMG0 timer 0/1, in timer ticks. */
+  /** crystal frequency in Hz, from the bootloader's RTC_XTAL_FREQ_REG copy */
+  xtalHz() {
+    const reg = this.rtcRegs[0xc0 >>> 2] >>> 0;
+    const lo = reg & 0xffff, hi = (reg >>> 16) & 0xffff;
+    const mhz = lo === hi && lo ? lo : 40;
+    return mhz * 1e6;
+  }
+
+  /** TIMG interrupt raw bits: T0 bit0, T1 bit1 (alarm reached). */
+  _timgRaw() {
+    const t = this.timg;
+    let raw = t.intClr ? 0 : 0;
+    const t0 = this._timgCounter(0), t1 = this._timgCounter(1);
+    const alarm0 = (t.t0alarmHi * 0x100000000) + (t.t0alarmLo >>> 0);
+    const alarm1 = (t.t1alarmHi * 0x100000000) + (t.t1alarmLo >>> 0);
+    if ((t.t0config & 0x100) && alarm0 && t0 >= alarm0) raw |= 1;
+    if ((t.t1config & 0x100) && alarm1 && t1 >= alarm1) raw |= 2;
+    return raw;
+  }
+
+  /** Free-running counter of TIMG0 timer 0/1, in timer ticks (APB-scaled). */
   _timgCounter(ch) {
     const t = this.timg;
-    if (ch === 0) {
-      const cfg = t.t0config >>> 0;
-      if (!(cfg & 0x80000000)) return t.t0counter >>> 0;
-      const div = ((cfg >>> 13) & 0xffff) || 1;
-      const ticks = Math.floor(this.cpu.cycles / div);
-      return (t.t0counter + ticks) >>> 0;
-    }
-    const cfg = t.t1config >>> 0;
-    if (!(cfg & 0x80000000)) return t.t1counter >>> 0;
+    const cfg = (ch === 0 ? t.t0config : t.t1config) >>> 0;
+    const base = ch === 0 ? t.t0counter : t.t1counter;
+    if (!(cfg & 0x80000000)) return base >>> 0;
+    // APB clock (80 MHz) divided by DIVIDER (bits 28:13).
     const div = ((cfg >>> 13) & 0xffff) || 1;
-    return (t.t1counter + Math.floor(this.cpu.cycles / div)) >>> 0;
+    const startCycles = (ch === 0 ? (t.t0baseCycles ?? 0) : (t.t1baseCycles ?? 0));
+    const ticks = Math.floor((this.cpu.cycles - startCycles) * 80 / div); // 80 MHz APB
+    return (base + ticks) >>> 0;
   }
 
   // =====================  Mask ROM HLE  ===============================
@@ -1269,6 +1362,191 @@ export class ESP32S3 {
     });
     this.romStubs.set(0x40001488, () => 0); // qsort (rarely used in boot path)
     this.str2 = str2;
+    this._installLibgccStubs();
+    this._installRegi2cStubs();
+  }
+
+  /**
+   * The ROM's internal I2C bus ("regi2c") that reaches the analog blocks
+   * (BBPLL, BIAS, RTC, DIG_REG...) through blocks 0x61/0x66/0x6a/0x6d.  The
+   * ROM owns the bit-banging; here the analog registers are a byte array.
+   * Unwritten analog registers read as 0xFF, i.e. "every status bit is set":
+   * on silicon those blocks power up with their enable/ready bits asserted and
+   * calibration-complete bits that clear only when a calibration is started.
+   */
+  _installRegi2cStubs() {
+    if (!this.regi2c) this.regi2c = new Map();
+    const key = (blk, reg) => ((blk & 0xff) << 8) | (reg & 0xff);
+    const rd = (blk, reg) => {
+      const k = key(blk, reg);
+      if (!this.regi2c.has(k)) this.regi2c.set(k, 0xff);
+      return this.regi2c.get(k) & 0xff;
+    };
+    const wr = (blk, reg, v) => this.regi2c.set(key(blk, reg), v & 0xff);
+    const field = (v, msb, lsb) => {
+      const hi = Math.min(msb, 7), lo = Math.min(lsb, 7);
+      if (hi < lo) return v & 0xff;
+      const mask = (0xff >>> (7 - (hi - lo))) << lo;
+      return (v & mask) >>> lo;
+    };
+    this.romStub('rom_i2c_readReg', (cpu) => rd(cpu.ar(2), cpu.ar(3)));
+    this.romStub('rom_i2c_readReg_Mask', (cpu) => field(rd(cpu.ar(2), cpu.ar(4)), cpu.ar(5), cpu.ar(6)));
+    this.romStub('rom_i2c_writeReg', (cpu) => { wr(cpu.ar(2), cpu.ar(3), cpu.ar(4)); return undefined; });
+    this.romStub('rom_i2c_writeReg_Mask', (cpu) => {
+      const blk = cpu.ar(2), reg = cpu.ar(4), msb = cpu.ar(5), lsb = cpu.ar(6), val = cpu.ar(7);
+      const hi = Math.min(msb, 7), lo = Math.min(lsb, 7);
+      const mask = hi < lo ? 0xff : ((0xff >>> (7 - (hi - lo))) << lo) & 0xff;
+      const cur = rd(blk, reg);
+      wr(blk, reg, (cur & ~mask) | ((val << lo) & mask));
+      return undefined;
+    });
+    this._installOpiFlashStub();
+  }
+
+  /**
+   * Virtual octal (OPI) PSRAM behind the ROM's flash-command executor.
+   *
+   * ATS-Mini V4 / ESP32-S3 boards carry an APS6408L 8 MB octal PSRAM on the
+   * MSPI CS1 line.  ESP-IDF brings it up with esp_rom_opiflash_exec_cmd():
+   * read/write the eight mode registers (MR0..MR8) and later read/write memory
+   * during the timing tuning.  Only the registers the driver inspects are
+   * modelled; the memory itself is the PSRAM array the MMU window points at.
+   */
+  _installOpiFlashStub() {
+    const mr = new Uint8Array(16);
+    mr[0x0] = 0x00; // MR0: latency/drive (overwritten by the driver)
+    mr[0x1] = 0x0d; // MR1: vendor id 0x0D = AP Memory
+    mr[0x2] = 0x83; // MR2: density 3 (64 Mbit / 8 MB), dev id 0, good die
+    mr[0x3] = 0x40; // MR3: 3 V, slow refresh
+    mr[0x4] = 0x00; // MR4
+    mr[0x8] = 0x00; // MR8: burst length/type
+    this.psramMr = mr;
+
+    const fill = (cpu, base, bits, fn) => {
+      const n = Math.ceil(bits / 8);
+      for (let i = 0; i < n; i++) this.write8(base + i, fn(i));
+    };
+
+    this.romStub('esp_rom_opiflash_exec_cmd', (cpu) => {
+      const sp = cpu.ar(1);
+      const spiNum = cpu.ar(2);
+      const mode = cpu.ar(3);
+      const cmd = cpu.ar(4) >>> 0;
+      const cmdBits = cpu.ar(5) | 0;
+      const addr = cpu.ar(6) >>> 0;
+      const addrBits = cpu.ar(7) | 0;
+      const dummy = this.read32(sp) | 0;
+      const mosi = this.read32(sp + 4);
+      const mosiBits = this.read32(sp + 8) | 0;
+      const miso = this.read32(sp + 12);
+      const misoBits = this.read32(sp + 16) | 0;
+      const csMask = this.read32(sp + 20) >>> 0;
+      this.opiCmdCount = (this.opiCmdCount || 0) + 1;
+      this.lastOpiCmd = { spiNum, mode, cmd, cmdBits, addr, addrBits, dummy, mosi, mosiBits, miso, misoBits, csMask };
+
+      const psram = (csMask & 0x2) !== 0 && spiNum === 1;
+      const cmdByte = cmd & 0xff;
+      if (psram) {
+        const p = this._psramView();
+        // 0x40 = mode-register read, 0xC0 = mode-register write on xccela OPI;
+        // 0x80 = memory write, 0x00 = memory read (used by the timing tuning).
+        const regAccess = cmdByte === 0x40 || cmdByte === 0xc0;
+        if (miso && misoBits) {
+          fill(cpu, miso, misoBits, (i) => (regAccess ? mr[(addr + i) & 0xf] : p[(addr + i) % p.length]));
+        }
+        if (mosi && mosiBits) {
+          for (let i = 0; i < Math.ceil(mosiBits / 8); i++) {
+            const v = this.read8(mosi + i);
+            if (regAccess) { const k = (addr + i) & 0xf; if (k !== 1) mr[k] = v; } // MR1 is read-only
+            else p[(addr + i) % p.length] = v;
+          }
+        }
+        return undefined;
+      }
+      // flash side of the same executor: serve from the flash image
+      if (miso && misoBits) fill(cpu, miso, misoBits, (i) => this.flash[(addr + i) % this.flash.length]);
+      return undefined;
+    });
+  }
+
+  /**
+   * libgcc software arithmetic living in the Mask ROM.  ESP-IDF links these at
+   * fixed ROM addresses (esp32s3.rom.libgcc.ld), so a 64-bit divide in the
+   * clock code is a `callx8` into 0x40002544 rather than inline code.
+   * 64-bit arguments/returns use a2:a3 (low:high) per the windowed ABI.
+   */
+  _installLibgccStubs() {
+    const u64 = (lo, hi) => (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
+    const i64 = (lo, hi) => BigInt.asIntN(64, u64(lo, hi));
+    const put = (cpu, v) => {
+      const u = BigInt.asUintN(64, v);
+      cpu.setAr(2, Number(u & 0xffffffffn) >>> 0);
+      cpu.setAr(3, Number((u >> 32n) & 0xffffffffn) >>> 0);
+    };
+    const sh = (cpu, f) => { put(cpu, f(u64(cpu.ar(2), cpu.ar(3)), cpu.ar(4) & 63)); return undefined; };
+
+    this.romStub('__udivdi3', (cpu) => {
+      const b = u64(cpu.ar(4), cpu.ar(5));
+      put(cpu, b === 0n ? 0n : u64(cpu.ar(2), cpu.ar(3)) / b);
+      return undefined;
+    });
+    this.romStub('__umoddi3', (cpu) => {
+      const b = u64(cpu.ar(4), cpu.ar(5));
+      put(cpu, b === 0n ? 0n : u64(cpu.ar(2), cpu.ar(3)) % b);
+      return undefined;
+    });
+    this.romStub('__divdi3', (cpu) => {
+      const b = i64(cpu.ar(4), cpu.ar(5));
+      put(cpu, b === 0n ? 0n : i64(cpu.ar(2), cpu.ar(3)) / b);
+      return undefined;
+    });
+    this.romStub('__moddi3', (cpu) => {
+      const b = i64(cpu.ar(4), cpu.ar(5));
+      put(cpu, b === 0n ? 0n : i64(cpu.ar(2), cpu.ar(3)) % b);
+      return undefined;
+    });
+    this.romStub('__udivmoddi4', (cpu) => {
+      const a = u64(cpu.ar(2), cpu.ar(3));
+      const b = u64(cpu.ar(4), cpu.ar(5));
+      const q = b === 0n ? 0n : a / b;
+      const r = b === 0n ? 0n : a % b;
+      const remp = cpu.ar(6);
+      if (remp) utility_w64(this, remp, r);
+      put(cpu, q);
+      return undefined;
+    });
+    this.romStub('__ashldi3', (cpu) => sh(cpu, (v, n) => v << n));
+    this.romStub('__lshrdi3', (cpu) => sh(cpu, (v, n) => v >> n));
+    this.romStub('__ashrdi3', (cpu) => sh(cpu, (v, n) => BigInt.asIntN(64, v) >> n));
+    this.romStub('__muldi3', (cpu) => { put(cpu, u64(cpu.ar(2), cpu.ar(3)) * u64(cpu.ar(4), cpu.ar(5))); return undefined; });
+    this.romStub('__negdi2', (cpu) => { put(cpu, -u64(cpu.ar(2), cpu.ar(3))); return undefined; });
+    this.romStub('__ucmpdi2', (cpu) => {
+      const a = u64(cpu.ar(2), cpu.ar(3)), b = u64(cpu.ar(4), cpu.ar(5));
+      return a < b ? 0 : a === b ? 1 : 2;
+    });
+    this.romStub('__cmpdi2', (cpu) => {
+      const a = i64(cpu.ar(2), cpu.ar(3)), b = i64(cpu.ar(4), cpu.ar(5));
+      return a < b ? 0 : a === b ? 1 : 2;
+    });
+    // 32-bit integer helpers
+    this.romStub('__mulsi3', (cpu) => Math.imul(cpu.ar(2) | 0, cpu.ar(3) | 0) >>> 0);
+    this.romStub('__udivsi3', (cpu) => { const b = cpu.ar(3) >>> 0; return b === 0 ? 0 : Math.floor((cpu.ar(2) >>> 0) / b); });
+    this.romStub('__umodsi3', (cpu) => { const b = cpu.ar(3) >>> 0; return b === 0 ? 0 : (cpu.ar(2) >>> 0) % b; });
+    this.romStub('__divsi3', (cpu) => { const b = cpu.ar(3) | 0; const a = cpu.ar(2) | 0; return b === 0 ? 0 : ((a / b) | 0) >>> 0; });
+    this.romStub('__modsi3', (cpu) => { const b = cpu.ar(3) | 0; const a = cpu.ar(2) | 0; return b === 0 ? 0 : (a % b) >>> 0; });
+    this.romStub('__clzsi2', (cpu) => Math.clz32(cpu.ar(2)));
+    this.romStub('__ctzsi2', (cpu) => { const v = cpu.ar(2) >>> 0; return v === 0 ? 32 : 31 - Math.clz32(v & -v); });
+    this.romStub('__ffssi2', (cpu) => { const v = cpu.ar(2) >>> 0; return v === 0 ? 0 : 32 - Math.clz32(v & -v); });
+    this.romStub('__popcountsi2', (cpu) => { let v = cpu.ar(2) >>> 0, n = 0; while (v) { v &= v - 1; n++; } return n; });
+    this.romStub('__bswapsi2', (cpu) => { const v = cpu.ar(2) >>> 0; return (((v & 0xff) << 24) | ((v & 0xff00) << 8) | ((v >>> 8) & 0xff00) | (v >>> 24)) >>> 0; });
+  }
+
+  /** Register a Mask-ROM stub by its ESP-IDF symbol name. */
+  romStub(name, fn) {
+    const addr = ESP32S3_ROM_BY_NAME[name];
+    if (addr === undefined) throw new Error(`unknown ROM symbol: ${name}`);
+    this.romStubs.set(addr, fn);
+    return addr;
   }
 
   /** call a ROM stub by address with positional args (a2..a5) */
@@ -1306,10 +1584,7 @@ export class ESP32S3 {
       // address in the callee's a0 slot and set PS.CALLINC; ROM routines have no
       // ENTRY instruction, so rotate the window here and pop it on return.
       const inc = cpu.callinc;
-      if (inc) {
-        cpu.wb = (cpu.wb + inc) & 0xf;
-        cpu.ws |= (1 << cpu.wb) & 0xffff;
-      }
+      if (inc) cpu.windowEnter(inc);
       const stub = this.romStubs.get(pc);
       let ret;
       try {
@@ -1318,8 +1593,8 @@ export class ESP32S3 {
         ret = 0;
       }
       const ra = cpu.ar(0);
-      cpu.setAr(2, (ret === null || ret === undefined ? 0 : ret) >>> 0);
-      if (inc) cpu.wb = (cpu.wb - inc) & 0xf;
+      if (ret !== undefined && ret !== null) cpu.setAr(2, ret >>> 0);
+      if (inc) cpu.windowLeave(inc);
       cpu.pc = ra >>> 0;
       cpu.lastInsn = `rom:${ROM_SYMBOLS[pc] || '0x' + pc.toString(16)}`;
       cpu.insns++;
@@ -1348,7 +1623,7 @@ export class ESP32S3 {
       ws: c.ws,
       ps: c.ps,
       sar: c.getSreg(3),
-      ar: Array.from(c.regs),
+      ar: c.windowRegs(),
       cycles: c.cycles,
       insns: c.insns,
       insn: c.lastInsn,
@@ -1426,4 +1701,11 @@ function formatPrintf(fmt, args, readStr) {
     }
   }
   return out;
+}
+
+/** store a 64-bit value at a DRAM address (used by __udivmoddi4's remainder). */
+function utility_w64(soc, addr, v) {
+  const u = BigInt.asUintN(64, v);
+  soc.write32(addr, Number(u & 0xffffffffn) >>> 0);
+  soc.write32(addr + 4, Number((u >> 32n) & 0xffffffffn) >>> 0);
 }

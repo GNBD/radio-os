@@ -5,9 +5,10 @@
   "type": "module",
   "description": "ATS-Mini (ESP32-S3 + SI4732) web emulator - stage 1: Xtensa LX7, ST7789, virtual SI4732",
   "scripts": {
-    "test": "node tests/unit-encoding.mjs && node tests/boot-test.mjs && node tests/ui-smoke.mjs",
+    "test": "node tests/unit-encoding.mjs && node tests/boot-test.mjs && node tests/lcd-i80-test.mjs && node tests/ui-smoke.mjs",
     "test:encoding": "node tests/unit-encoding.mjs",
     "test:boot": "node tests/boot-test.mjs",
+    "test:i80": "node tests/lcd-i80-test.mjs",
     "test:ui": "node tests/ui-smoke.mjs",
     "serve": "python3 -m http.server 8000",
     "frame": "node tools/frame-dump.mjs frame.ppm"
