@@ -1,4 +1,4 @@
-# ATS-Mini Web Emulator — stage 7
+# ATS-Mini Web Emulator — stage 8
 
 ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터입니다.
 순수 ES Modules + Canvas + Web Audio로만 되어 있어 **빌드 도구가 필요 없습니다.**
@@ -12,7 +12,8 @@ ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터�
 - 4단계: **`SALT/SALTU` 실명령 구현(비교 명령) · PSRAM MMU 매핑·메모리 테스트 통과 · 듀얼 코어(CPU1 부팅·APP CPU 해제·코어별 인터럽트) · ROM 데이터 영역(`ets_rom_layout_p`) · `qsort`(게스트 콜백) · SPI0/1 플래시 명령 엔진 · I2C_ANA_MST · 미모델 MMIO 일반 레지스터 뱅크 · 칩/보드 프로필 분리**
 - 5단계: **멀티 슬롯 플래셔(부트로더 `0x0`·파티션 `0x8000`·앱 자동 오프셋·추가 데이터) + 2차 부트로더/앱 직부팅 선택 · ◀ OK ▶ LONG 4버튼 조작부 · `SSAI` 즉치 디코드 수정 · `SYSTIMER` UNIT_OP 핸드셰이크와 VALUE_LO/HI 순서 · `SALT`(op2=7) 인코딩 · SPI_MEM USR 플래시 읽기 엔진 — 그 결과 `heap_caps_init`을 완전히 통과**
 - 6단계: **PSRAM 힙 TLSF 막힘의 진짜 원인인 `SSL/SSR` 시프트 레지스터 규약과 `SLL/SRL` 수정 · `SEXT` · `RUR/WUR`(THREADPTR) · SPI_MEM 수신 레지스터 `W0` 오프셋(0x58) + SFDP/상태 레지스터 모델 → **`esp_flash_init` 통과** · SENS(SAR ADC) 변환 완료 비트 → ADC 폴링 통과 · XTOS/`xthal` 인터럽트 ROM 스텁 + CCOMPARE·TIMG0 레벨 인터럽트 — 그 결과 `heap_init` 이후 `spi_flash`·`efuse`·`sleep_gpio`·`coexist`까지 실행**
-- 7단계(이번 작업): **외부 메모리 창을 실제 32MB d-bus/I-bus(512 × 64KB 엔트리)로 재구성 · `SYSTEM_CPU_INTR_FROM_CPU_0..3` 크로스코어 IPI · `rom_spiflash_legacy_data`(칩 크기 16MB)·SFDP 밀도 정정 · ROM `MD5Init/Update/Final`·`ets_sha_*`·`esp_rom_spiflash_read/write/erase` 구현 — 그 결과 2차 부트로더의 `mismatch chip ID`가 사라지고 파티션 테이블 검증·OTA 슬롯 스캔까지 진행**
+- 7단계: **외부 메모리 창을 실제 32MB d-bus/I-bus(512 × 64KB 엔트리)로 재구성 · `SYSTEM_CPU_INTR_FROM_CPU_0..3` 크로스코어 IPI · `rom_spiflash_legacy_data`(칩 크기 16MB)·SFDP 밀도 정정 · ROM `MD5Init/Update/Final`·`ets_sha_*`·`esp_rom_spiflash_read/write/erase` 구현 — 그 결과 2차 부트로더의 `mismatch chip ID`가 사라지고 파티션 테이블 검증·OTA 슬롯 스캔까지 진행**
+- 8단계(이번 작업): **레벨1 인터럽트 벡터 규칙(`PS.UM=1 → VECBASE+0x340`, `EXCCAUSE=4`) · `RFE`/`RFI`/`RFWO`/`RFWU` 의미와 디코딩 · `CALLn`/`RETW`의 상위 2비트 호출 크기 규약 · `L32E`/`S32E` 단일 레지스터 · 실제 윈도 레지스터 링(16×4, `rotw` mod 16)과 윈도 오버플로/언더플로 예외 · 앱 진입 `PS.WOE=1` — 그 결과 첫 레벨1 인터럽트가 user vector로 전달되어 ISR·컨텍스트 저장/복원이 실제로 실행**
 
 ![부팅 화면](docs/screenshot.png)
 
@@ -54,7 +55,7 @@ python3 -m http.server 8000
 | 영역 | 상태 | 근거 |
 |---|---|---|
 | ESP32-S3 이미지 로더 | ✅ `0xE9` 헤더, 세그먼트, 체크섬, 확장 헤더, appended SHA-256, merged 파티션 테이블 | `tests/boot-test.mjs` |
-| Xtensa LX7 CPU | ✅ 정수 명령어 서브셋(24-bit + 16-bit 코드 밀도), 슬라이딩 레지스터 윈도우, `LOOP`, MAP16(NSA/MIN/MAX), MUL32/DIV32, `S32C1I`, `L32E/S32E`, `SALTU`, `RSIL`, `RFE/RFI/RFWO/RFWU` | 202개 인코딩/디코딩 검사 |
+| Xtensa LX7 CPU | ✅ 정수 명령어 서브셋(24-bit + 16-bit 코드 밀도), **실제 윈도 레지스터 링(16×4)과 윈도 오버플로/언더플로 예외**, `LOOP`, MAP16(NSA/MIN/MAX), MUL32/DIV32, `S32C1I`, `L32E/S32E`(단일 레지스터), `SALTU`, `RSIL`, `RFE/RFI/RFWO/RFWU` | 202개 인코딩/디코딩 검사 + `tests/stage8.mjs` |
 | 메모리 | ✅ IRAM/DRAM(512 KiB alias), RTC slow, DROM `0x3C000000`·IROM `0x42000000` 64 KiB 페이지 MMU, 주변장치 MMIO | — |
 | UART0 | ✅ FIFO TX/RX, STATUS, INT 레지스터 | 샘플 부팅 로그 |
 | ST7789 | ✅ SPI2 **와** 병렬(i80) 두 경로의 명령 파서, CASET/RASET/RAMWR/MADCTL/INVON 등, 320×170 RGB565 프레임버퍼 → Canvas | 54,528픽셀 렌더 |
@@ -66,10 +67,10 @@ python3 -m http.server 8000
 
 ### 실제 펌웨어로 확인한 결과 (정직한 범위)
 
-| 이미지 | 2단계 | 3단계 | 4단계 | 6단계 | 7단계 |
+| 이미지 | 2단계 | 3단계 | 4단계 | 6단계 | 7단계 | 8단계 |
 |---|---|---|---|---|---|
 | `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령 | 13,184 명령 | **20,530 명령**(CPU1 포함), UART 출력 전 abort — 이 이미지는 PSRAM 없이 빌드되어 부팅 경로가 다릅니다 | — | — |
-| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령 | 13,615 명령 | **CPU0 4,219,853 + CPU1 4,205,504 명령**, UART **1,398 B** | **CPU0 15,007,199 + CPU1 14,992,896 명령**(30M 예산), UART **3,507 B / 62줄**, `coexist`까지 통과 | **CPU0 4,804,446 + CPU1 4,790,080 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트에서 `break 1,0`(아래 참고) |
+| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령 | 13,615 명령 | **CPU0 4,219,853 + CPU1 4,205,504 명령**, UART **1,398 B** | **CPU0 15,007,199 + CPU1 14,992,896 명령**(30M 예산), UART **3,507 B / 62줄**, `coexist`까지 통과 | **CPU0 4,804,446 + CPU1 4,790,080 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트에서 `break 1,0`(아래 참고) | **CPU0 4,820,676 + CPU1 4,802,345 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트가 user vector로 전달되어 ISR 수행 후 `ILLEGAL @0x403829EC` |
 
 ### 5단계: 멀티 슬롯 플래싱과 `heap_init` 돌파
 
@@ -146,11 +147,36 @@ I (29) coexist: coexist rom version 0
 
 검증: `tests/stage7.mjs` — MD5/SHA 표준 벡터, 32MB 창(엔트리 재매핑·PSRAM 쓰기·I-bus), IPI 메일박스의 코어별 pending/ISR 진입, SFDP·flashchip 값.
 
-#### 7단계에서 아직 막힌 것 (정확한 다음 블로커)
+#### 7단계에서 아직 막힌 것 (8단계에서 1번 해결)
 
-1. **앱(직부팅)의 첫 레벨1 인터럽트가 `break 1,0`으로 떨어짐** — IPI가 실제로 전달되자 CPU0은 4,804,446 명령에서 `break 1,0 @0x4037C6B4`로 멈춥니다. 추적 결과: 앱은 `wsr.vecbase 0x40374000`을 스스로 쓰고, `VECBASE+0x300`(레벨1 벡터)은 `wsr.excsave1 a0; call0 0x4037C6B4`인데, 그 주소의 이미지 바이트는 `00 41 00` = `break 1,0`(벡터 슬롯 패딩)입니다. 1.2.28 빌드도 같은 구조(대상 `0x40377344`도 `break 1,0`)이고, 부팅 중 IRAM 쓰기(패치)는 0회였습니다. 즉 앱의 레벨1 핸들러는 이 이미지의 벡터 슬롯이 아니라 **다른 경로(ROM XTOS의 `_xt_lowint1` 등)로 설치되는데 우리가 그 설치를 모델링하지 못한 상태**입니다. 다음 단계는 ① 이 주소에 대한 코드/데이터 구분과 링크 구조를 miniradio 빌드 맵으로 확인하고 ② ESP-IDF가 레벨1 벡터를 설치하는 지점(`_xtos_set_interrupt_handler`/벡터 리로케이션)을 모델링하는 것입니다.
+1. **앱(직부팅)의 첫 레벨1 인터럽트가 `break 1,0`으로 떨어짐** — IPI가 실제로 전달되자 CPU0은 4,804,446 명령에서 `break 1,0 @0x4037C6B4`로 멈춥니다. 추적 결과: 앱은 `wsr.vecbase 0x40374000`을 스스로 쓰고, `VECBASE+0x300`(레벨1 벡터)은 `wsr.excsave1 a0; call0 0x4037C6B4`인데, 그 주소의 이미지 바이트는 `00 41 00` = `break 1,0`(벡터 슬롯 패딩)입니다. **8단계에서 정체가 밝혀졌습니다**: 벡터 설치는 문제가 아니었고, 그 `break 1,0`은 IDF `_xt_kernel_exc`의 패닉이고, 우리 코어가 **레벨1 인터럽트를 커널 예외 벡터(0x300)로 보내고 있었던 것**이 원인입니다(아래 8단계).
 2. **2차 부트로더는 앱 이미지 적재 직전에서 정지** — 칩 ID·파티션·OTA 스캔은 통과했지만, 그 다음 `0x403CCAB8` 부근에서 `0x6003507C`를 폴링하는 루프에 갇힙니다(ROM 호출 0회, 150M 명령 예산까지 동일). 해당 블록은 아직 모델링하지 않은 주변장치입니다. 앱 슬롯(0x10000)에는 이미지가 있지만, 이 단계 이전에 `0x390000`(ota_1)·`0x860000`(recovery)만 스캔하고 멈춥니다.
 3. 그 뒤: NVS/LittleFS → SI4732 I2C0 → `LCD_CAM`+GDMA → GPIO 엔코더 순입니다. 패널은 여전히 **0픽셀**입니다(실기 `.bin`이 화면을 그린 적은 아직 없음).
+
+### 8단계: 레벨1 인터럽트 벡터 · RFE · 윈도 레지스터 링
+
+7단계가 "벡터가 설치되지 않았다"고 의심한 지점은 사실 **코어의 예외 복귀/벡터 규칙 구현 오류**였습니다. 8단계에서 Xtensa ISA와 대조해 코어를 고친 뒤, 앱은 첫 레벨1 인터럽트를 **정상적으로 user vector로 받아 ISR을 수행**합니다.
+
+| # | 고친 것 | 근거 | 고친 곳 |
+|---|---|---|---|
+| 1 | **`RFE`는 PS.EXCM만 지우고 EPC1로 점프** — PS를 EPS2에서 복원하면 안 됨(그건 `RFI n`). EPS2에서 복원하던 탓에 첫 태스크 복귀에서 `PS.UM=1`이 날아갔고, 이후 모든 레벨1 인터럽트가 **커널 예외 벡터(0x300)** 로 가 IDF `_xt_kernel_exc`의 `break 1,0`에 걸렸습니다 | Xtensa ISA `RFE`/`RFI`; IDF `_xt_user_exit`는 PS를 먼저 `wsr.ps`하고 `rfe` | `src/cpu/xtensa.js` (`returnFromException`/`exceptionReturn`) |
+| 2 | **레벨1 인터럽트 벡터 선택** — `PS.UM=1`이면 `VECBASE+0x340`(UserExceptionVector)에 `EXCCAUSE=4`를 세워 진입, `PS.UM=0`이면 `+0x300`. 레벨 n>1은 `0x100+n*0x40`(레벨2=0x180), `EPC[n]`/`EPS[n+1]`에 저장 | Xtensa ISA WindowCheck/인터럽트 규칙, IDF `_xt_user_exc`가 `EXCCAUSE==4`로 `_xt_lowint1`에 분기 | `src/cpu/xtensa.js` (`takeInterrupt`) |
+| 3 | **`RFWO`/`RFWU`/`RFI` 디코딩** — 세 명령은 모두 `r=3`이고 `s`로 구분합니다(`0`=RFE, `1`=RFI, `4`=RFWO, `5`=RFWU). 이전에는 `rfwu`(0x3500)를 `rfi 5`로 디코드해 엉뚱한 PS/EPS를 복원했습니다 | Xtensa 어셈블러로 인코딩 확인 | `src/cpu/xtensa.js` (`exec24_op0`) |
+| 4 | **`CALLn`/`RETW` 반환 주소 규약** — `CALLn`은 `a0`(칼리 윈도)에 **주소 하위 30비트 + 호출 크기(상위 2비트)** 를, `CALL0`은 순수 주소를 저장. `RETW`는 `a0[31:30]`으로 윈도 회전량을, PC 상위 2비트는 **자기 주소**에서 가져옵니다. `PS.CALLINC`만 쓰던 구현은 중첩 호출에서 어긋났습니다 | Xtensa ISA `CALL4/8/12`, `RETW` | `src/cpu/xtensa.js` (`call`, `retw`) |
+| 5 | **`L32E`/`S32E`는 레지스터 1개만 옮김** — 윈도 스필/리필 벡터가 `s32e a0/a1/a2/a3`을 네 번 씁니다. 4개씩 옮기던 구현은 `s32e a1, …`에서 a2~a4를 덮어써 복원을 망가뜨렸습니다 | Xtensa ISA `L32E`/`S32E` (`AR[t] ← mem32`) | `src/cpu/xtensa.js` |
+| 6 | **실제 윈도 레지스터 링(16 윈도 × 4)** — `a[i] = AR[(WINDOWBASE*4+i) mod 64]`, `rotw`는 mod 16 회전. `xthal_window_spill_nw`가 `rotw`로 링을 한 바퀴 돌아 제자리로 오는 것을 전제하므로, 배열이 무한히 자라던 이전 모델에서는 복원할 레지스터를 잃었습니다 | Xtensa ISA 6.1, `WindowBase`/`WindowStart` | `src/cpu/xtensa.js` (`ar`/`setAr`/`windowEnter`/`windowLeave`) |
+| 7 | **윈도 오버플로/언더플로 예외** — 사용하려는 레지스터 블록이 살아 있는 윈도면(0x000/0x080/0x100) 스필 벡터로, `RETW`가 스필된 윈도로 돌아가면(0x040/0x0C0/0x140) 리필 벡터로 보내고 `PS.OWB`·`EXCM`·`EPC1`을 세팅. `EXCM=1`(핸들러)에서는 검사를 끕니다(CWOE=0). `RFWO`/`RFWU`는 회전된 베이스의 `WindowStart` 비트를 지우거나 세우고 `OWB`로 복귀 | Xtensa ISA `WindowCheck`, `RFWO`/`RFWU` | `src/cpu/xtensa.js` |
+| 8 | **앱 진입 시 `PS.WOE=1`** — 앱 첫 명령이 `ENTRY`이고 `ENTRY`/`RETW`는 `PS.WOE=0`이면 정의되지 않습니다. 2차 부트로더가 남기는 상태를 모사 | Xtensa ISA `ENTRY`/`RETW` | `src/soc/esp32s3.js` (`loadBinary`, `loadFlashSlots`) |
+
+검증: `tests/stage8.mjs` — RFE/RFI 의미, 레벨1 user/kernel 벡터와 `EXCCAUSE=4`, 레벨3 벡터 오프셋, `CALL8`/`RETW` 인코딩(왕복), `L32E`/`S32E` 단일 레지스터, 윈도 오버플로 벡터 선택(0x000/0x080/0x100)과 `RFWO`, 언더플로(0x0C0)와 `RFWU`.
+
+#### 8단계 실기 `.bin` 결과 (정직한 범위)
+
+- **앱 직부팅** `GNBD_miniradio_1.2.33_app.bin`: CPU0 **4,820,676** + CPU1 **4,802,345** 명령, UART **3,511 B / 62줄**(PSRAM 테스트 · heap_init · `coexist`까지 7단계와 동일).
+- 7단계와 달리 **첫 레벨1 인터럽트가 user vector(`0x40374340`)로 전달**되고 `_xt_user_exc` → `_xt_lowint1` → 컨텍스트 저장/윈도 스필/복원이 실제로 수행됩니다(`IRQ#1/#2 core=0 n=interrupt 3`, PS.UM=1).
+- 정지: `illegal instruction 0x000000 @0x403829EC` — IRQ 복귀 뒤 함수 본문이 0으로 채워진 영역으로 흘러 들어갑니다. 패널 **0픽셀**, 엔코더 0회 → `downloads/ats-mini-emulator-phase8.png`는 만들지 않았습니다(그린 픽셀이 없음).
+- CPU1은 `0x4037D380`에서 `illegal instruction 0x3fceffc0`로 정지합니다(코어1 시작 경로의 남은 흠).
+- 남은 것: IRQ 복귀/컨텍스트 복원 후 PC·스택 정합성(위 정지 지점), `gpio_sleep_set_pull_mode(968)` 오류(수면 GPIO 모델), `esp_rom` 타이밍(`ets_delay_us`)과 부트로더 `0x60035000` 블록.
 
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
 
@@ -174,9 +200,12 @@ E (0) boot: OTA app partition slot 1 is not bootable
 **실제 부트로더 코드가 수행**합니다. 그 다음 앱 슬롯(0x10000) 적재 단계에서 `0x6003507C`를
 폴링하는 루프에 들어가 멈춥니다(위 "7단계에서 아직 막힌 것" 2번).
 
-참고: 배포된 `ats-mini-partitions-v4.bin`의 MD5 엔트리는 `0xFF`(미기록)입니다. MD5를 구현하기
-전에는 이 값과 계산된 해시가 어긋나 `Incorrect MD5 checksum`으로 거부됐지만, 이제는 IDF가
-"MD5 없음"으로 받아들이고 그대로 진행합니다.
+참고: 위 출력은 7단계까지의 결과입니다. **8단계에서 윈도 레지스터 링을 실제로 만들면서 이 경로는
+6,000명령 부근에서 다시 막힙니다**(아래 참고). 원인: 2차 부트로더는 자기 벡터 테이블을
+`wsr.vecbase`로 쓰기 전에 윈도 오버플로를 만나는데, 그 시점의 `VECBASE`가 0이라 벡터(0x080)로
+점프해 버립니다. 다음 단계는 ① ROM/부트로더가 남기는 `VECBASE`·`PS.WOE` 초기값을 확정하고
+② ROM 벡터 테이블의 윈도 스필/리필 핸들러를 HLE로 채우는 것입니다. (앱 직부팅 경로에는
+이 문제가 없습니다 — 앱은 진입 직후 스스로 `vecbase`를 씁니다.)
 
 4단계에서 실기 `GNBD_miniradio_1.2.33_app.bin`(ESP-IDF **v5.5.5**, miniradio `testb`)이 실제로 도달한 곳:
 

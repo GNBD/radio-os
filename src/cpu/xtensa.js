@@ -16,6 +16,8 @@ export const PS_UM = 0x00000020;
 export const PS_CALLINC = 0x00030000;
 export const PS_CALLINC_SHIFT = 16;
 export const PS_WOE = 0x00040000;
+export const PS_OWB_SHIFT = 8;
+export const PS_OWB = 0x00000f00;
 
 // Special register numbers (Xtensa ISA / ESP32-S3).
 export const SREG = {
@@ -89,16 +91,16 @@ export class XtensaCPU {
    */
   constructor(bus, opts = {}) {
     this.bus = bus;
-    // Physical register file.  16-window ring in silicon, but this core keeps
-    // a *sliding* window: WINDOWBASE only ever moves forward on ENTRY and back
-    // on RETW, and the array grows instead of wrapping.  Window overflow /
-    // underflow therefore never needs the ROM spill vectors, and a live
-    // caller's registers can never be clobbered by a deeper frame (the old
-    // 64-register ring + JS spill hack corrupted a2 that way).
-    this.regs = new Uint32Array(1024); // physical AR file
+    // Physical register file: 16 windows x 4 registers, exactly the silicon
+    // ring.  WINDOWBASE selects the window (0..15, in units of 4 registers) and
+    // a[i] is AR[(WINDOWBASE*4 + i) mod 64].  Rotations (ROTW, the HAL window
+    // spill) depend on the modulo wraparound to see the same physical registers
+    // again; a growing array silently broke every `rotw` sequence.
+    this.regs = new Uint32Array(64);
     this.pc = 0;
-    this.wb = 0; // WINDOWBASE, in units of 4 physical registers
-    this.ws = 0; // WINDOWSTART (16 bits)
+    this.wb = 0; // WINDOWBASE, in units of 4 physical registers (0..15)
+    this.ws = 1; // WINDOWSTART, one bit per 4-register window
+    this.blkMask = 0; // bit k: register block k of this window is another live window
     this.sregs = new Uint32Array(256);
     this.userRegs = new Uint32Array(256); // RUR/WUR user registers (THREADPTR, FCR…)
     this.sregs[SREG.PS] = 0;
@@ -122,21 +124,15 @@ export class XtensaCPU {
     this.maxTrace = opts.maxTrace || 4096;
   }
 
-  /** Grow the physical register file so window @p base has 16 slots. */
-  _ensureRegs(base) {
-    if (base + 16 <= this.regs.length) return;
-    let size = this.regs.length;
-    while (size < base + 16) size *= 2;
-    const next = new Uint32Array(size);
-    next.set(this.regs);
-    this.regs = next;
-  }
+  /** AR registers are a 64-entry ring; a growing array is not equivalent. */
+  _ensureRegs(base) { /* the file is fixed at 64 registers */ }
 
   reset(entry = 0) {
     this.regs.fill(0);
     this.pc = entry >>> 0; this.wbStack = []; this.spillStack = [];
     this.wb = 0;
     this.ws = 0x0001;
+    this.blkMask = 0;
     this.sregs.fill(0);
     this.sregs[SREG.PS] = 0;
     this.sregs[SREG.PRID] = 0;
@@ -148,41 +144,73 @@ export class XtensaCPU {
     this.extraSregs.clear();
   }
 
-  // ---- windowed register access ----------------------------------------
+  /** Recompute which register blocks of the current window belong to live windows. */
+  _updateBlkMask() {
+    const ws = this.ws & 0xffff;
+    const m = ((ws >>> this.wb) | (ws << (16 - this.wb))) & 0xffff;
+    this.blkMask = m & ~1;
+  }
+
+  /**
+   * Windowed register access.  Blocks 1..3 of the current window overlap the
+   * base blocks (a0..a3) of the next windows; if one of those windows is live,
+   * the access has to be preceded by its spill, which is what the hardware does
+   * by raising WindowOverflow on the instruction and re-executing it after
+   * RFWO.  A plain "grows forever" register file hides this and lets one frame
+   * destroy another frame's return address.
+   */
   ar(i) {
-    return this.regs[this.wb * 4 + i];
+    if (this.blkMask && (i >> 2) && ((this.blkMask >> (i >> 2)) & 1) &&
+        (this.sregs[SREG.PS] & (PS_WOE | PS_EXCM)) === PS_WOE) {
+      throw this._winAccess(i >> 2);
+    }
+    return this.regs[(this.wb * 4 + i) & 63];
   }
 
   setAr(i, v) {
-    this.regs[this.wb * 4 + i] = v >>> 0;
+    if (this.blkMask && (i >> 2) && ((this.blkMask >> (i >> 2)) & 1) &&
+        (this.sregs[SREG.PS] & (PS_WOE | PS_EXCM)) === PS_WOE) {
+      throw this._winAccess(i >> 2);
+    }
+    this.regs[(this.wb * 4 + i) & 63] = v >>> 0;
   }
+
+  _winAccess(block) {
+    const e = new Error('window access');
+    e.windowBlock = block;
+    return e;
+  }
+
+  /** register read for the emulator itself (UI, exception setup), no window check */
+  peek(i) { return this.regs[(this.wb * 4 + i) & 63]; }
 
   /** physical index of windowed register i in the current window */
   phys(i) {
-    return this.wb * 4 + i;
+    return (this.wb * 4 + i) & 63;
   }
 
   /** the 16 registers of the current window (UI / snapshots) */
   windowRegs() {
     const out = new Array(16);
-    for (let i = 0; i < 16; i++) out[i] = this.regs[this.wb * 4 + i] >>> 0;
+    for (let i = 0; i < 16; i++) out[i] = this.regs[(this.wb * 4 + i) & 63] >>> 0;
     return out;
   }
 
   /** Rotate the window forward by inc 4-register blocks (as ENTRY would). */
   windowEnter(inc) {
     if (!inc) return;
-    this.wb += inc;
-    this._ensureRegs(this.wb * 4);
-    this.ws = (this.ws | ((1 << (this.wb & 0xf)) & 0xffff)) & 0xffff;
+    this.wb = (this.wb + inc) & 15;
+    this.ws = (this.ws | (1 << this.wb)) & 0xffff;
+    this._updateBlkMask();
   }
 
   /** Rotate the window back by inc blocks (as RETW would). */
   windowLeave(inc) {
     if (!inc) return;
-    this.ws = (this.ws & ~((1 << (this.wb & 0xf)) & 0xffff)) & 0xffff;
-    this.wb = Math.max(0, this.wb - inc);
-    this.ws = (this.ws | ((1 << (this.wb & 0xf)) & 0xffff)) & 0xffff;
+    this.ws = (this.ws & ~(1 << this.wb)) & 0xffff;
+    this.wb = (this.wb - inc) & 15;
+    this.ws = (this.ws | (1 << this.wb)) & 0xffff;
+    this._updateBlkMask();
   }
 
   getSreg(n) {
@@ -274,6 +302,15 @@ export class XtensaCPU {
     try {
       cycles = is16 ? this.exec16(W, pc) : this.exec24(W, pc);
     } catch (e) {
+      if (e && e.windowBlock !== undefined) {
+        // A register access reached a block owned by a live window: spill it
+        // first and re-execute this instruction after RFWO (the hardware raises
+        // WindowOverflow on the instruction itself, not only on ENTRY).
+        this.pc = pc;
+        const n = this._nextLiveDistance();
+        this._windowOverflow(pc, n);
+        return { pc, text: `window overflow (a${e.windowBlock * 4})`, len: 0 };
+      }
       this.halted = true;
       if (e instanceof CpuTrap) {
         e.info = e.info || {};
@@ -299,76 +336,170 @@ export class XtensaCPU {
   branchTarget(pc, off) { return (pc + 4 + off) >>> 0; }
 
   call(inc, target, retAddr) {
-    // CALLn: save the return address into the caller's window (a0 for CALL0,
-    // a4/a8/a12 for the windowed variants) and record the increment in
-    // PS.CALLINC.  The window itself rotates in the callee's ENTRY.
+    // CALLn: the return address goes into a(inc*4) of the caller's window with
+    // the window increment in the two top bits; that is where RETW reads it
+    // from (PS.CALLINC is only valid until the callee's ENTRY), so nested
+    // windowed calls depend on it.  The window itself rotates in ENTRY.
     const incN = inc; // 0..3
-    // The return address goes to a(inc*4) of the caller's window, which is a0
-    // of the callee's window once ENTRY rotates WINDOWBASE by inc.
-    this.setAr(incN * 4, retAddr >>> 0);
+    // CALL0 has no window increment: it stores the plain return address.
+    this.setAr(incN * 4, incN ? (((incN << 30) | (retAddr & 0x3fffffff))) >>> 0 : (retAddr >>> 0));
     this.sregs[SREG.PS] = (this.sregs[SREG.PS] & ~PS_CALLINC) | (incN << PS_CALLINC_SHIFT);
     this.pc = target >>> 0;
   }
 
-  retw() {
-    const a0 = this.ar(0);
-    const inc = this.callinc;
-    this.pc = a0 >>> 0;
-    this.ws &= ~(1 << (this.wb & 0xf)) & 0xffff; // release the callee's frame
-    this.wb = Math.max(0, this.wb - inc);
-    this.ws |= (1 << (this.wb & 0xf)) & 0xffff;
+  /** Next live window ahead of the current one (1..16), used by ENTRY. */
+  _nextLiveDistance() {
+    const ws = this.ws & 0xffff;
+    for (let d = 1; d <= 16; d++) {
+      if (ws & (1 << ((this.wb + d) & 15))) return d;
+    }
+    return 16;
   }
 
-  entry(s, frame) {
+  /** Number of consecutive windows after @p from that are not live (0..3). */
+  _freeRunAfter(from, max) {
+    for (let d = 0; d < max; d++) {
+      if (this.ws & (1 << ((from + d) & 15))) return d;
+    }
+    return max;
+  }
+
+  /**
+   * WindowOverflow at ENTRY: the window that the rotation would land on is
+   * still live.  The core rotates by the distance to it, records the old base
+   * in PS.OWB, sets EXCM and EPC1 (the ENTRY itself), and vectors to the
+   * 4/8/12-register spill handler, which writes the window out and returns via
+   * RFWO.  Sizes follow the ISA: how many free windows sit between the target
+   * and the next live one, i.e. 4, 8 or 12 registers to spill.
+   */
+  _windowOverflow(pc, n) {
+    const oldWb = this.wb;
+    const m = (this.wb + n) & 15;
+    // Vector choice per the ISA: WindowStart[m+1] -> Over4, [m+2] -> Over8, else Over12.
+    const next = this._freeRunAfter((m + 1) & 15, 2);
+    this.wb = m;
+    this.sregs[SREG.PS] = ((this.sregs[SREG.PS] & ~PS_OWB) | (oldWb << PS_OWB_SHIFT) | PS_EXCM) >>> 0;
+    this.setSreg(SREG.EPC1, pc);
+    this.pc = (this.sregs[SREG.VECBASE] + (next === 0 ? 0x000 : next === 1 ? 0x080 : 0x100)) >>> 0;
+    this._updateBlkMask();
+  }
+
+  /** WindowUnderflow at RETW: the caller's window was spilled to memory. */
+  _windowUnderflow(pc, n) {
+    const oldWb = this.wb;
+    this.wb = (this.wb - n) & 15;
+    this.sregs[SREG.PS] = ((this.sregs[SREG.PS] & ~PS_OWB) | (oldWb << PS_OWB_SHIFT) | PS_EXCM) >>> 0;
+    this.setSreg(SREG.EPC1, pc);
+    // 0x040 Under4, 0x0C0 Under8, 0x140 Under12 (0x080/0x100 are the overflow ones)
+    const off = n === 1 ? 0x040 : n === 2 ? 0x0c0 : 0x140;
+    this.pc = (this.sregs[SREG.VECBASE] + off) >>> 0;
+    this._updateBlkMask();
+  }
+
+  /** RETW: undo the call's window increment taken from a0[31:30]. */
+  retw(pc) {
+    const a0 = this.ar(0);
+    const n = (a0 >>> 30) & 3;
+    if (n === 0) {
+      // RETW with a0[31:30]==0 is illegal; keep the old PS.CALLINC behaviour
+      // only as a fallback so a malformed image is reported, not navigated.
+      this.illegal(a0, pc);
+      return;
+    }
+    const target = (this.wb - n) & 15;
+    if (!(this.ws & (1 << target))) {
+      this._windowUnderflow(pc, n);
+      return;
+    }
+    this.ws = (this.ws & ~(1 << this.wb)) & 0xffff;
+    this.wb = target;
+    this.ws = (this.ws | (1 << target)) & 0xffff;
+    // The top two bits of the PC come from the RETW itself, not from a0.
+    this.pc = (((pc & 0xc0000000) | (a0 & 0x3fffffff))) >>> 0;
+    this.sregs[SREG.PS] = (this.sregs[SREG.PS] & ~PS_CALLINC) | (n << PS_CALLINC_SHIFT);
+    this._updateBlkMask();
+  }
+
+  entry(s, frame, pc) {
     const inc = this.callinc;
-    const callerSp = this.ar(s & 0xf);
-    // The window slides by inc 4-register blocks: after the rotation the callee
-    // sees the caller's a(inc*4..15) as its a0.. and the slots above the old
-    // window keep whatever the older frames left there (never read by callee
-    // code, exactly like the silicon ring).
-    const newWb = this.wb + inc;
-    this._ensureRegs(newWb * 4);
+    const need = Math.max(inc, (s >> 2));
+    const dist = this._nextLiveDistance();
+    if (dist <= need) {
+      this._windowOverflow(pc, dist);
+      return;
+    }
+    const callerSp = this.peek(s & 0xf);
+    const newWb = (this.wb + inc) & 15;
     this.regs[newWb * 4 + (s & 3)] = (callerSp - frame) >>> 0;
     this.wb = newWb;
-    this.ws |= (1 << (this.wb & 0xf)) & 0xffff;
+    this.ws = (this.ws | (1 << newWb)) & 0xffff;
+    this._updateBlkMask();
   }
 
-  /** Called by the SoC with the set of asserted CPU interrupt numbers. */
+  /**
+   * Interrupt dispatch, as the Xtensa core does it:
+   *   level 1  -> EPC1 = PC, PS.INTLEVEL = 1, PS.EXCM = 0, EXCCAUSE = 4,
+   *               PC = VECBASE + (PS.UM ? 0x340 UserExceptionVector
+   *                                        : 0x300 KernelExceptionVector)
+   *   level >1 -> EPC[n]/EPS[n+1] = PC/PS, PS.INTLEVEL = n, PS.EXCM = 1,
+   *               PC = VECBASE + 0x140 + n*0x40 (relocated by VECBASE)
+   * PS.UM is left as it was: ESP-IDF's FreeRTOS runs its tasks in user mode
+   * (PS.UM=1) and relies on level-1 interrupts arriving at the user vector,
+   * where _xt_user_exc checks EXCCAUSE==4 and jumps to _xt_lowint1.  A level-1
+   * interrupt taken in kernel mode (PS.UM=0) goes to the kernel vector, which
+   * IDF fills with a `break 1,0` panic — that is real hardware behaviour and
+   * is reported honestly rather than papered over.
+   */
   takeInterrupt(level, number) {
-    const epc = level === 1 ? SREG.EPC1 : SREG.EPC1 + (level - 1);
-    const eps = level === 1 ? SREG.EPS2 : SREG.EPS2 + (level - 1);
-    this.setSreg(epc, this.pc);
-    this.setSreg(eps, this.sregs[SREG.PS]);
-    let ps = this.sregs[SREG.PS] >>> 0;
-    ps = (ps & ~PS_INTLEVEL) | (level & PS_INTLEVEL);
-    if (level > 1) ps |= PS_EXCM; else ps &= ~PS_EXCM;
-    this.sregs[SREG.PS] = ps;
-    const vecOff = level === 1 ? 0x300 : 0x140 + level * 0x40;
-    this.pc = (this.sregs[SREG.VECBASE] + vecOff) >>> 0;
+    if (level === 1) {
+      this.setSreg(SREG.EPC1, this.pc);
+      this.sregs[SREG.EPS2] = this.sregs[SREG.PS] >>> 0;
+      this.setSreg(SREG.EXCCAUSE, 4); // Level1Interrupt
+      let ps = this.sregs[SREG.PS] >>> 0;
+      ps = (ps & ~PS_INTLEVEL & ~PS_EXCM) | 1;
+      this.sregs[SREG.PS] = ps;
+      const user = (ps & PS_UM) !== 0;
+      this.pc = (this.sregs[SREG.VECBASE] + (user ? 0x340 : 0x300)) >>> 0;
+    } else {
+      this.setSreg(SREG.EPC1 + (level - 1), this.pc);
+      if (level >= 2) this.sregs[SREG.EPS2 + (level - 2)] = this.sregs[SREG.PS] >>> 0;
+      let ps = this.sregs[SREG.PS] >>> 0;
+      ps = (ps & ~PS_INTLEVEL & ~PS_EXCM) | (level & PS_INTLEVEL) | PS_EXCM;
+      this.sregs[SREG.PS] = ps;
+      const vecOff = 0x140 + level * 0x40;
+      this.pc = (this.sregs[SREG.VECBASE] + vecOff) >>> 0;
+    }
     this.cycles += 4;
   }
 
-  exceptionReturn(level) {
-    const lv = level === 0 ? Math.max(1, this.sregs[SREG.PS] & PS_INTLEVEL) : level;
-    const epc = lv === 1 ? SREG.EPC1 : SREG.EPC1 + (lv - 1);
-    const eps = lv === 1 ? SREG.EPS2 : SREG.EPS2 + (lv - 1);
-    this.pc = this.getSreg(epc) >>> 0;
-    this.sregs[SREG.PS] = (this.getSreg(eps) & ~PS_EXCM) >>> 0;
+  /**
+   * RFE: return from a level-1 exception/interrupt.  It only clears PS.EXCM and
+   * jumps to EPC1 — PS itself is restored by software (`wsr.ps`) beforehand,
+   * so RFE must not overwrite it from EPS2 or the task's PS.UM=1 would be lost
+   * on the very first context restore (that was the stage-7 "kernel vector"
+   * break, not a vector-table problem).
+   */
+  returnFromException() {
+    this.pc = this.getSreg(SREG.EPC1) >>> 0;
+    this.sregs[SREG.PS] = (this.sregs[SREG.PS] & ~PS_EXCM) >>> 0;
   }
 
+  /** RFI n: return from a higher-level interrupt, restoring PS from EPS[n+1]. */
+  exceptionReturn(level) {
+    const lv = level > 0 ? level : Math.max(1, this.sregs[SREG.PS] & PS_INTLEVEL);
+    if (lv <= 1) { this.returnFromException(); return; }
+    this.pc = this.getSreg(SREG.EPC1 + (lv - 1)) >>> 0;
+    this.sregs[SREG.PS] = this.getSreg(SREG.EPS2 + (lv - 2)) >>> 0;
+  }
+
+  /** RFWO / RFWU: restore the pre-rotation base, resume the faulting ENTRY/RETW. */
   windowReturn(overflow) {
-    // RFWO/RFWU let the spill/refill vector resume the faulting ENTRY/RETW.
-    if (overflow) {
-      const inc = this.callinc;
-      this.wb = this.wb + inc;
-      this._ensureRegs(this.wb * 4);
-      this.ws |= (1 << (this.wb & 0xf)) & 0xffff;
-    } else {
-      const inc = this.callinc;
-      this.ws &= ~(1 << (this.wb & 0xf)) & 0xffff;
-      this.wb = Math.max(0, this.wb - inc);
-      this.ws |= (1 << (this.wb & 0xf)) & 0xffff;
-    }
+    if (overflow) this.ws = (this.ws & ~(1 << (this.wb & 15))) & 0xffff;
+    else this.ws = (this.ws | (1 << (this.wb & 15))) & 0xffff;
+    this.wb = (this.sregs[SREG.PS] >> PS_OWB_SHIFT) & 0xf;
+    this.sregs[SREG.PS] = (this.sregs[SREG.PS] & ~PS_EXCM) >>> 0;
+    this.pc = this.sregs[SREG.EPC1] >>> 0;
+    this._updateBlkMask();
   }
 
   illegal(W, pc) {
@@ -444,7 +575,7 @@ export class XtensaCPU {
           }
           if (sub === 1) { // RETW.N
             this.lastInsn = 'retw.n';
-            this.retw();
+            this.retw(pc);
             return 1;
           }
           if (sub === 3) {
@@ -669,7 +800,7 @@ export class XtensaCPU {
         }
         if (m === 2 && n === 1) { // RETW
           this.lastInsn = 'retw';
-          this.retw();
+          this.retw(pc);
           return 2;
         }
         if (m === 2 && n === 2) { // JX
@@ -685,21 +816,27 @@ export class XtensaCPU {
         }
       }
       // ---- exception returns / window returns / break / simcall ----
-      // (all live in the op1=0, op2=0 special group; RFE/RFI share r=3,
-      //  RFWO/BREAK share r=4, RFWU/SIMCALL share r=5)
+      // All the returns share r=3 and select the operation in s:
+      //   rfe=0x3000, rfi n=0x3100|n<<4, rfwo=0x3400, rfwu=0x3500;
+      //   break n,m=0x4000|n<<8|m<<4, simcall=0x5100  (checked with the
+      //   Xtensa assembler, not guessed from the field names).
       if (r === 3) {
-        if (s === 0 && t === 0) { this.lastInsn = 'rfe'; this.exceptionReturn(0); return 1; }
-        this.lastInsn = `rfi ${s}`; this.exceptionReturn(s); return 1;
+        if (s === 0 && t === 0) { this.lastInsn = 'rfe'; this.returnFromException(); return 1; }
+        if (s === 4 && t === 0) { this.lastInsn = 'rfwo'; this.windowReturn(true); return 1; }
+        if (s === 5 && t === 0) { this.lastInsn = 'rfwu'; this.windowReturn(false); return 1; }
+        if (s === 1) { this.lastInsn = `rfi ${t}`; this.exceptionReturn(t); return 1; }
+        return this.illegal(W, pc);
       }
       if (r === 4) {
-        if (s === 0 && t === 0) { this.lastInsn = 'rfwo'; this.windowReturn(true); return 1; }
         this.lastInsn = `break ${s}, ${t}`;
         throw new CpuTrap('halt', `break ${s},${t} @0x${pc.toString(16)}`, { pc, insn: W });
       }
       if (r === 5) {
-        if (s === 0 && t === 0) { this.lastInsn = 'rfwu'; this.windowReturn(false); return 1; }
-        this.lastInsn = 'simcall';
-        throw new CpuTrap('unsupported', `simcall @0x${pc.toString(16)}`, { pc, insn: W });
+        if (s === 1 && t === 0) {
+          this.lastInsn = 'simcall';
+          throw new CpuTrap('unsupported', `simcall @0x${pc.toString(16)}`, { pc, insn: W });
+        }
+        return this.illegal(W, pc);
       }
 
       if (r === 1 && op1 === 0 && op2 === 0) { // MOVSP t, s
@@ -741,21 +878,24 @@ export class XtensaCPU {
     const sv = this.ar(s);
     const tv = this.ar(t);
 
-    // ---- LSAE unaligned/aligned entry loads-and-stores (op1 = 9) ----
+    // ---- L32E / S32E: single-register load/store for window handlers (op1 = 9) ----
     if (op1 === 9 && (op2 === 0 || op2 === 4)) {
-      // imm4 is stored inverted: the address offset is (r - 16) * 4 bytes,
-      // i.e. -64 .. -4 relative to a[s].
+      // The offset is (r - 16) * 4, i.e. -64..-4 from a[s].  These instructions
+      // move exactly ONE register (AR[t]); the XTOS spill/refill vectors issue
+      // four of them, one per register.  Transferring four registers here made
+      // every `s32e a1, …` clobber a2..a4 and every refill load garbage.
       const off = ((r | 0) - 16) * 4;
       const base = (this.ar(s) + off) >>> 0;
-      const t4 = t & 0xc;
-      if (op2 === 4) { // S32E: store 4 registers
-        for (let k = 0; k < 4; k++) this.write32((base + k * 4) >>> 0, this.ar(t4 + k));
-        this.lastInsn = `s32e a${t4}, a${s}, ${off}`;
-      } else { // L32E: load 4 registers
-        for (let k = 0; k < 4; k++) this.setAr(t4 + k, this.read32((base + k * 4) >>> 0));
-        this.lastInsn = `l32e a${t4}, a${s}, ${off}`;
+      if (op2 === 4) {
+        const v = this.ar(t & 0xf);
+        this.write32(base, v);
+        this.lastInsn = `s32e a${t & 0xf}, a${s}, ${off}`;
+      } else {
+        const v = this.read32(base);
+        this.setAr(t & 0xf, v);
+        this.lastInsn = `l32e a${t & 0xf}, a${s}, ${off}`;
       }
-      return op2 === 4 ? 2 : 2;
+      return 2;
     }
 
     // ---- TLB / protection ops (op2 = 5): the S3 MMU is table driven here,
@@ -806,8 +946,8 @@ export class XtensaCPU {
           }
           if (r === 8) { // ROTW imm4
             const imm = (t << 28) >> 28;
-            this.wb = Math.max(0, this.wb + imm);
-            this._ensureRegs(this.wb * 4);
+            this.wb = (this.wb + imm) & 15;
+            this._updateBlkMask();
             this.lastInsn = `rotw ${imm}`;
             return 1;
           }
@@ -1024,7 +1164,7 @@ export class XtensaCPU {
     if (n === 3 && m === 0) {
       const frame = imm12 << 3;
       this.lastInsn = `entry a${s}, ${frame}`;
-      this.entry(s, frame);
+      this.entry(s, frame, pc);
       return 2;
     }
 
@@ -1104,6 +1244,7 @@ export class XtensaCPU {
     c.sregs.set(this.sregs);
     c.wb = this.wb;
     c.ws = this.ws;
+    c.blkMask = this.blkMask;
     c.pc = 0x1000;
     c.halted = false;
     return c;

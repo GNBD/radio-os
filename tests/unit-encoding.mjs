@@ -149,6 +149,11 @@ for (const [text, bytes] of [...CORPUS, ...DECODE_ONLY]) {
   const cpu = new XtensaCPU(bus);
   cpu.reset(0x100);
   cpu.setAr(1, 0x8000);
+  if (text.startsWith('retw')) {
+    // RETW derives its window increment from a0[31:30] and the return PC's top
+    // two bits from its own address; give it a well-formed return address.
+    cpu.setAr(0, (2 << 30) | 0x200);
+  }
   try {
     cpu.step();
   } catch (e) {

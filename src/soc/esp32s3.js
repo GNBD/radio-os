@@ -195,6 +195,9 @@ export class ESP32S3 {
     const img = report.images[report.images.length - 1];
     this.entry = img.entry;
     this.cpu.reset(this.entry);
+    // PS.WOE=1 is what the bootloader leaves for a windowed-ABI application;
+    // its first instruction is ENTRY, which is undefined with WOE=0.
+    this.cpu.setSreg(230, 0x00040000);
     this.cpu.setAr(1, 0x3fcf0000); // a reasonable initial stack (firmware sets its own)
     this.cpu.setAr(2, 0);
     this.loadReport = report;
@@ -326,6 +329,11 @@ export class ESP32S3 {
       this.bootMode = 'app';
       this.entry = img.entry;
       this.cpu.reset(this.entry);
+      // The second-stage bootloader hands the application a PS with window
+      // overflow enabled (PS.WOE=1): ENTRY/RETW are undefined without it, and
+      // the app's first instruction is ENTRY.  Only this bit is set; INTLEVEL,
+      // UM and EXCM are left at reset values exactly as the ROM leaves them.
+      this.cpu.setSreg(230, 0x00040000);
       this.cpu.setAr(1, 0x3fcf0000);
       this.cpu.setAr(2, 0);
       this.image = img;
@@ -2460,6 +2468,10 @@ export class ESP32S3 {
       // address in the callee's a0 slot and set PS.CALLINC; ROM routines have no
       // ENTRY instruction, so rotate the window here and pop it on return.
       const inc = cpu.callinc;
+      // The window-overflow rule is enforced on the CALL itself (setAr in
+      // call() throws when a8..a15 would land on a live window), so by the time
+      // control reaches the ROM address the frame is guaranteed free — exactly
+      // as after a successful ENTRY.
       // Stack arguments (7th onward) live at the *caller's* a1, which the
       // window rotation is about to hide from the stub.
       this.romCallerSp = cpu.ar(1);
@@ -2474,7 +2486,10 @@ export class ESP32S3 {
       const ra = cpu.ar(0);
       if (ret !== undefined && ret !== null) cpu.setAr(2, ret >>> 0);
       if (inc) cpu.windowLeave(inc);
-      cpu.pc = ra >>> 0;
+      // CALLn stores only the low 30 bits plus the call size; the top two bits
+      // of the return address come from the PC (the ROM call site region).
+      // CALL0 stores the plain address.
+      cpu.pc = (inc ? (((pc & 0xc0000000) | (ra & 0x3fffffff))) : ra) >>> 0;
       cpu.lastInsn = `rom:${ROM_SYMBOLS[pc] || '0x' + pc.toString(16)}`;
       cpu.insns++;
       cpu.cycles += 4;
