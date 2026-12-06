@@ -58,6 +58,25 @@ export const ROM_SYMBOLS = {
   0x40001b6c: 'ets_intr_unlock',
   0x40001ba8: 'xthal_memcpy',
   0x400014d0: 'atoi',
+  // libc, from ESP-IDF components/esp_rom/esp32s3/ld/esp32s3.rom.libc.ld
+  0x400011e8: 'memset',
+  0x400011f4: 'memcpy',
+  0x40001200: 'memmove',
+  0x4000120c: 'memcmp',
+  0x40001218: 'strcpy',
+  0x40001224: 'strncpy',
+  0x40001230: 'strcmp',
+  0x4000123c: 'strncmp',
+  0x40001248: 'strlen',
+  0x40001260: 'bzero',
+  0x4000138c: 'strchr',
+  0x400013f8: 'strnlen',
+  0x40001458: 'abs',
+  0x40000b70: 'spi_flash_read',
+  0x4000057c: 'rtc_get_reset_reason',
+  0x40001884: 'Cache_Disable_DCache',
+  0x40001890: 'Cache_Enable_DCache',
+  0x40000aec: 'spi_flash_attach',
 };
 
 export class ESP32S3 {
@@ -601,6 +620,10 @@ export class ESP32S3 {
     this.romStubs.set(0x40000600, () => 0); // ets_delay_us
     this.romStubs.set(0x4000186c, () => 0); // Cache_Disable_ICache
     this.romStubs.set(0x40001878, () => 0); // Cache_Enable_ICache
+    this.romStubs.set(0x40001884, () => 0); // Cache_Disable_DCache
+    this.romStubs.set(0x40001890, () => 0); // Cache_Enable_DCache
+    this.romStubs.set(0x4000057c, () => 1); // rtc_get_reset_reason -> POWERON
+    this.romStubs.set(0x40000aec, () => 0); // spi_flash_attach
     this.romStubs.set(0x40001b60, () => 0); // ets_intr_lock
     this.romStubs.set(0x40001b6c, () => 0); // ets_intr_unlock
     this.romStubs.set(0x40001ba8, (cpu) => { // xthal_memcpy(dst, src, n)
@@ -608,6 +631,97 @@ export class ESP32S3 {
       for (let i = 0; i < n; i++) this.write8(dst + i, this.read8(src + i));
       return dst;
     });
+    // ---- libc ROM routines (arguments in a2,a3,a4) ----
+    const bytes = (addr, n) => { const out = new Uint8Array(n); for (let i = 0; i < n; i++) out[i] = this.read8(addr + i); return out; };
+    this.romStubs.set(0x400011e8, (cpu) => { // memset(dst, val, len)
+      const dst = cpu.ar(2), val = cpu.ar(3) & 0xff, len = cpu.ar(4);
+      for (let i = 0; i < len; i++) this.write8(dst + i, val);
+      return dst;
+    });
+    this.romStubs.set(0x400011f4, (cpu) => { // memcpy(dst, src, len)
+      const dst = cpu.ar(2), src = cpu.ar(3), len = cpu.ar(4);
+      const tmp = bytes(src, len);
+      for (let i = 0; i < len; i++) this.write8(dst + i, tmp[i]);
+      return dst;
+    });
+    this.romStubs.set(0x40001200, (cpu) => { // memmove(dst, src, len)
+      const dst = cpu.ar(2), src = cpu.ar(3), len = cpu.ar(4);
+      const tmp = bytes(src, len);
+      for (let i = 0; i < len; i++) this.write8(dst + i, tmp[i]);
+      return dst;
+    });
+    this.romStubs.set(0x4000120c, (cpu) => { // memcmp
+      const a = cpu.ar(2), b = cpu.ar(3), len = cpu.ar(4);
+      for (let i = 0; i < len; i++) {
+        const d = this.read8(a + i) - this.read8(b + i);
+        if (d) return d | 0;
+      }
+      return 0;
+    });
+    this.romStubs.set(0x40001218, (cpu) => { // strcpy
+      const dst = cpu.ar(2), src = cpu.ar(3);
+      let i = 0;
+      for (;;) { const b = this.read8(src + i); this.write8(dst + i, b); if (!b) break; i++; }
+      return dst;
+    });
+    this.romStubs.set(0x40001224, (cpu) => { // strncpy
+      const dst = cpu.ar(2), src = cpu.ar(3), n = cpu.ar(4);
+      let i = 0;
+      for (; i < n; i++) { const b = this.read8(src + i); this.write8(dst + i, b); if (!b) break; }
+      for (; i < n; i++) this.write8(dst + i, 0);
+      return dst;
+    });
+    this.romStubs.set(0x40001230, (cpu) => { // strcmp
+      const a = cpu.ar(2), b = cpu.ar(3);
+      for (let i = 0; i < 4096; i++) {
+        const x = this.read8(a + i), y = this.read8(b + i);
+        if (x !== y) return (x - y) | 0;
+        if (!x) return 0;
+      }
+      return 0;
+    });
+    this.romStubs.set(0x4000123c, (cpu) => { // strncmp
+      const a = cpu.ar(2), b = cpu.ar(3), n = cpu.ar(4);
+      for (let i = 0; i < n; i++) {
+        const x = this.read8(a + i), y = this.read8(b + i);
+        if (x !== y) return (x - y) | 0;
+        if (!x) return 0;
+      }
+      return 0;
+    });
+    this.romStubs.set(0x40001248, (cpu) => { // strlen
+      const a = cpu.ar(2);
+      let n = 0;
+      while (this.read8(a + n) && n < 65536) n++;
+      return n;
+    });
+    this.romStubs.set(0x40001260, (cpu) => { // bzero
+      const dst = cpu.ar(2), len = cpu.ar(3);
+      for (let i = 0; i < len; i++) this.write8(dst + i, 0);
+      return dst;
+    });
+    this.romStubs.set(0x4000138c, (cpu) => { // strchr
+      const a = cpu.ar(2), c = cpu.ar(3) & 0xff;
+      for (let i = 0; i < 65536; i++) {
+        const b = this.read8(a + i);
+        if (b === c) return a + i;
+        if (!b) return 0;
+      }
+      return 0;
+    });
+    this.romStubs.set(0x400013f8, (cpu) => { // strnlen
+      const a = cpu.ar(2), max = cpu.ar(3);
+      let n = 0;
+      while (n < max && this.read8(a + n)) n++;
+      return n;
+    });
+    this.romStubs.set(0x40001458, (cpu) => { const v = cpu.ar(2) | 0; return v < 0 ? -v : v; }); // abs
+    this.romStubs.set(0x40000b70, (cpu) => { // spi_flash_read(addr, buf, len)
+      const addr = cpu.ar(2), buf = cpu.ar(3), len = cpu.ar(4);
+      for (let i = 0; i < len; i++) this.write8(buf + i, this.flash[(addr + i) & 0xffffff]);
+      return 0;
+    });
+
     this.romStubs.set(0x400014d0, (cpu) => { // atoi
       const s = this.readCString(cpu.ar(2));
       const n = parseInt(s, 10);

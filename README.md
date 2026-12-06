@@ -105,7 +105,13 @@ tools/frame-dump.mjs         프레임버퍼 → PPM
 | `0x6001_3000` | I2C0 | CTR.TRANS_START(bit5), DATA(0x1C), SLAVE_ADDR(0x10), COMD0..(0x58+, opcode[13:11], byte_num[7:0]) |
 | `0x6000_8000` 외 | RTC/TIMG/SYSTIMER/I2S/IO_MUX … | 쓰기 보관(무해 통과), 읽기 0 |
 
-ROM 주소는 ESP-IDF `esp32s3.rom.ld`의 실제 주소를 사용합니다(`ets_printf 0x400005d0`, `uart_tx_one_char 0x40000648`, `Cache_Disable_ICache 0x4000186c` …). 목록에 없는 ROM 주소는 "unknown"으로 0을 돌려주고 로그에 남깁니다.
+ROM 주소는 ESP-IDF `esp32s3.rom.ld`·`esp32s3.rom.libc.ld`의 실제 주소를 사용합니다.
+`ets_printf 0x400005d0`, `uart_tx_one_char 0x40000648`, `memset 0x400011e8`, `memcpy 0x400011f4`,
+`strlen 0x40001248`, `Cache_Disable_ICache 0x4000186c`, `rtc_get_reset_reason 0x4000057c`,
+`spi_flash_read 0x40000b70` 등. 목록에 없는 ROM 주소는 "unknown"으로 0을 돌려주고 로그에 남깁니다.
+`src/soc/esp32s3.js`의 `romStubs` 맵에 항목을 추가하면 바로 확장됩니다.
+
+명령 길이는 `op0`(비트 3:0)이 `0x8..0xD`이면 16비트, 그 외는 24비트로 판정합니다(Xtensa ISA 규칙).
 
 ## 5. 한계 (1단계에서 하지 않은 것)
 

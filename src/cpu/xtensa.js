@@ -206,7 +206,7 @@ export class XtensaCPU {
       throw new CpuTrap('memory', this.haltReason, { pc });
     }
     const nib0 = b0 & 0xf;
-    const is16 = nib0 >= 8 && nib0 <= 0xe;
+    const is16 = nib0 >= 8 && nib0 <= 0xd;
     let len = 3;
     let W = 0;
     if (is16) {
@@ -769,7 +769,7 @@ export class XtensaCPU {
     try {
       const b0 = this.bus.read8(addr);
       const nib0 = b0 & 0xf;
-      const is16 = nib0 >= 8 && nib0 <= 0xe;
+      const is16 = nib0 >= 8 && nib0 <= 0xd;
       if (is16) {
         const W = b0 | (this.bus.read8(addr + 1) << 8);
         return this.dryRun16(W);
