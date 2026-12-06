@@ -100,6 +100,8 @@ const milestones = [
   ['LittleFS size read back', /LittleFS total=/],
   ['Lua selftest result logged', /lua selftest/],
   ['encoder init (EC11)', /encoder: EC11 init/],
+  ['display_init passed (LovyanGFX init ok)', /display: LovyanGFX init ok/],
+  ['sprite created (PSRAM)', /display: sprite .*PSRAM/],
   ['display_init failed', /display init failed/],
 ];
 
