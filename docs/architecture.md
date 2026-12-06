@@ -93,18 +93,33 @@ src/soc/image.js                    ← ESP 이미지 / 파티션 테이블 파�
    `SPI_MEM_CMD(0x00)`에 USR 비트를 쓰면 `_spiFlashCommand()`가 실행됩니다.
 
 ```
-CMD    (0x00) bit18 = USR  → 이 순간 한 트랜잭션이 실행됩니다
-USER2[7:0]  = 명령 (0x9F JEDEC, 0x5A SFDP, 0x05/0x35/0x15 상태, 0x06 WREN,
-                     0x03/0x0B/0x3B/0x6B/0xEB/0xBB/0xE7/0x4B 읽기)
-ADDR   (0x04) = 플래시 바이트 주소
-MISO_DLEN(0x28) = 받을 비트 수 - 1
-→ W0..W15 (0x58..0x94) 에 4바이트씩 빅엔디언으로 채움
+CMD    (0x00) 비트 뱅크 — 요청 비트는 완료되면 스스로 0으로 돌아갑니다(cmd.val == 0 = idle)
+  bit18 USR   → 아래 USR 트랜잭션 한 번 실행
+  bit30 WREN(0x06) · bit29 WRDI(0x04) · bit24 SE(0x20) · bit23 BE(0xD8) · bit22 CE(0xC7)
+  bit25 PP(0x02) · bit27 RDSR(0x05) · bit28 RDID(0x9F) · bit26 WRSR(0x01)   ← IDF가 쓰는 경로
+USER2[7:0]  = 명령 (0x9F JEDEC, 0x5A SFDP, 0x05/0x35/0x15 상태, 0x06 WREN, 0x01/0x31 상태 쓰기,
+                     0x03/0x0B/0x3B/0x6B/0xEB/0xBB/0xE7/0x4B 읽기, 0x02 쓰기, 0x20/0xD8/0xC7 소거)
+ADDR   (0x04) = 플래시 바이트 주소 (PP는 bit31:24에 바이트 길이)
+MOSI_DLEN(0x24) / MISO_DLEN(0x28) = 보낼/받을 비트 수 - 1
+→ W0..W15 (0x58..0x94): 첫 바이트가 bit7:0인 **리틀엔디언 워드**
 ```
 
-주의: `W0`의 오프셋은 **0x58**입니다(ESP32-S3 `spi_mem_reg.h`). 5단계까지 0x98에
-써 두었는데, ROM 경로는 `esp_rom_opiflash_exec_cmd` HLE를 써서 드러나지 않다가
-`esp_flash_init`(memspi)이 드라이버 레지스터로 ID를 읽으면서 `memspi: no response`로
-막혔습니다. SFDP는 `_sfdpTable()`이 256바이트 최소 테이블로 응답합니다.
+주의 1: `W0`의 오프셋은 **0x58**입니다(ESP32-S3 `spi_mem_reg.h`).
+
+주의 2(11단계): **수신 바이트는 리틀엔디언입니다.** `spimem_flash_ll_get_buffer_data()`가
+`data_buf`를 memcpy하기 때문입니다. 10단계까지 빅엔디언(첫 바이트=bit31:24)으로 넣고 있었고,
+그 탓에 준비된 칩의 RDSR1이 `0xFF`(바쁨)로 읽혀 소거가 `err 263`으로 실패했습니다.
+
+주의 3(11단계): IDF의 `esp_flash`는 소거/쓰기를 **USR이 아니라 CMD 비트**로 겁니다
+(`spimem_flash_ll_erase_sector` → `cmd.flash_se = 1`). 이 비트들을 모델링하지 않으면
+`0x20`은 버스에 나가지도 않습니다. `flash_pp`는 `ADDR[31:24]`을 데이터 길이로 씁니다
+(`spi_flash_hal_program_page`). 상태 레지스터는 SR1/SR2를 유지해서 `WRSR`로 쓴 QE 비트가
+`RDSR2`로 다시 읽혀야 QIO 진입 검증이 통과합니다. 이 경로는 `tests/stage11.mjs`가
+정식 littlefs 슈퍼블록 64B를 쓰고 읽어 CRC까지 확인합니다.
+
+ROM 경로는 `esp_rom_opiflash_exec_cmd` HLE를 써서 드러나지 않다가 `esp_flash_init`(memspi)이
+드라이버 레지스터로 ID를 읽으면서 `memspi: no response`로 막혔습니다. SFDP는 `_sfdpTable()`이
+256바이트 최소 테이블로 응답합니다.
 
 ## 4-1. RTC/SENS 페이지 공유
 
@@ -182,6 +197,8 @@ ADC는 `SAR_MEASn_CTRL2`에 `START_SAR`(bit17)를 쓰면 곧바로 `DONE_SAR`(bi
 | `ILLEGAL 0x…` | `src/cpu/xtensa.js`의 해당 op0/op1/op2 분기, `tests/unit-encoding.mjs`에 케이스 추가 |
 | 힙/TLSF가 이상하게 동작 | 먼저 `SSAI`, `SSL/SSR→SAR`, `SLL/SRL`, `SEXT`, `SALT` 디코드 확인 — 산술이 틀리면 힙이 먼저 깨집니다(`tests/unit-cpu-extras.mjs`) |
 | `memspi: no response` / 플래시 인식 실패 | `_spiFlashCommand`의 명령·`W0(0x58)`·`MISO_DLEN`, `_sfdpTable` |
+| `failed to erase … err 263`(TIMEOUT) | `_spiFlashCmdRegister`(CMD 비트), `W*` 바이트 순서, `_flashStatus`(WEL) |
+| littlefs `Corrupted dir pair` | 플래시가 아니라 littlefs 디렉터리 파싱(태그 XOR·CRC) 경로 — 11단계에서 정식 이미지로도 재현 확인 |
 | ADC 폴링에서 멈춤 | `_sensWrite`(`DONE_SAR` bit16)와 SENS 페이지 분배 |
 | 화면이 안 나옴 | `pixelsWritten`, `lcdCam`/`st7789` 모델, 핀맵 `lcd.*` |
 | 엔코더가 안 먹음 | `pinmap.encoder.*`, `setGpioInput` 경로, 펌웨어의 디바운스/인터럽트 설정 |

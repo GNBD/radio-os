@@ -89,6 +89,11 @@ export class ESP32S3 {
     this.uartRegs = new Uint32Array(0x1000 / 4);
     this.plainRegs = new Uint32Array(0x100000 / 4); // catch-all MMIO register bank
     this.spiFlashRegs = new Uint32Array(0x1000 / 4); // SPI0/1 flash controller
+    // Virtual W25Q128 status: SR1 (write protection / WIP+WEL) and SR2 (QE).
+    // The driver sets the QE bit through WRSR and verifies it through RDSR,
+    // so both bytes are state, not constants.
+    this.flashSr = [0x00, 0x00];
+    this.flashWel = 0;
     this.anaRegs = new Uint32Array(0x1000 / 4);
     this.stray = new Uint32Array(0x1000 / 4);
     this.sensRegs = new Uint32Array(0x1000 / 4); // SENS (SAR ADC) block
@@ -598,6 +603,9 @@ export class ESP32S3 {
     this.gpio.out = 0; this.gpio.out1 = 0; this.gpio.enable = 0; this.gpio.enable1 = 0;
     this.i2cData = []; this.i2cRead = [];
     this.spiRegs.fill(0);
+    this.spiFlashRegs.fill(0);
+    this.flashSr = [0x00, 0x00];
+    this.flashWel = 0;
     this.uartRegs.fill(0);
     this.i2cRegs.fill(0);
     this.bootMode = 'idle';
@@ -803,17 +811,12 @@ export class ESP32S3 {
     // bytes are left in SPI_MEM_W0..W15, exactly where the driver reads them.
     for (const base of [P.SPI1, P.SPI0]) {
       this.mmio.set(base >>> 12, {
-        read: (o) => {
-          const v = this.spiFlashRegs[o >>> 2] >>> 0;
-          return (o === 0x000 ? (v & ~(1 << 18)) : v) >>> 0;
-        },
+        read: (o) => this.spiFlashRegs[o >>> 2] >>> 0,
         write: (o, v) => {
+          // SPI_MEM_CMD is a bank of request bits, not a plain latch: the FSM
+          // performs each requested operation and clears its bit when done.
+          if (o === 0x000) { this._spiFlashCmdRegister(v >>> 0); return; }
           this.spiFlashRegs[o >>> 2] = v >>> 0;
-          if (o === 0x000 && (v & (1 << 18))) {
-            this._spiFlashCommand();
-            // command "executes" instantly; drop the trigger bit
-            this.spiFlashRegs[0] = (this.spiFlashRegs[0] & ~(1 << 18)) >>> 0;
-          }
         },
       });
     }
@@ -1106,19 +1109,122 @@ export class ESP32S3 {
   }
 
   /**
+   * SPI_MEM_CMD (0x60002000+0x00 / 0x60003000+0x00): the flash FSM's request
+   * bits, each cleared by hardware once its operation has finished.
+   *
+   * This is why the driver never issues a USR transaction for the write
+   * enable or for a sector erase: `spimem_flash_ll_set_write_protect(false)`
+   * is `cmd.flash_wren = 1` and `spimem_flash_ll_erase_sector()` is
+   * `dev->addr = sector; cmd.flash_se = 1` (hal/esp32s3/include/hal/
+   * spimem_flash_ll.h).  Those bits make the controller send 0x06 / 0x20 on
+   * its own, so an emulator that only looks at bit 18 (USR) sees an idle
+   * engine and a flash chip that never gets erased — and the driver's
+   * RDSR1 poll loop then reports ESP_ERR_TIMEOUT.
+   *
+   * Layout (soc/esp32s3/register/soc/spi_mem_struct.h):
+   *   17 flash_pe  18 usr  19-21 hpm/res/dp  22 flash_ce  23 flash_be
+   *   24 flash_se  25 flash_pp  26 flash_wrsr  27 flash_rdsr  28 flash_rdid
+   *   29 flash_wrdi  30 flash_wren  31 flash_read
+   */
+  _spiFlashCmdRegister(v) {
+    const regs = this.spiFlashRegs;
+    const addr = regs[0x04 >>> 2] >>> 0;
+    if (v & (1 << 18)) this._spiFlashCommand();
+    if (v & (1 << 30)) this.flashWel = 1;              // WREN (0x06)
+    if (v & (1 << 29)) this.flashWel = 0;              // WRDI (0x04)
+    if (v & (1 << 24)) this._spiFlashErase(addr, 0x1000);       // SE (0x20)
+    if (v & (1 << 23)) this._spiFlashErase(addr, 0x10000);      // BE (0xD8)
+    if (v & (1 << 22)) this._spiFlashErase(0, this.flash.length); // CE (0xC7)
+    if (v & (1 << 25)) this._spiFlashProgramPage();      // PP (0x02)
+    if (v & (1 << 28)) {                                 // RDID (0x9F) -> RD_STATUS
+      this._setFlashStatusReg(0x1840ef);                 // W25Q128: EF 40 18
+    }
+    if (v & (1 << 27)) this._setFlashStatusReg(this._flashStatus()); // RDSR1 (0x05)
+    if (v & (1 << 26)) this.flashWel = 0;                // WRSR handled in the usr path
+    // Every request bit self-clears when the FSM returns to idle; the
+    // driver's spimem_flash_ll_cmd_is_done() reads cmd.val == 0.
+    this.spiFlashRegs[0] = 0;
+  }
+
+  _setFlashStatusReg(status) {
+    const i = 0x2c >>> 2;
+    this.spiFlashRegs[i] = ((this.spiFlashRegs[i] & 0xffff0000) | (status & 0xffff)) >>> 0;
+  }
+
+  /**
+   * Status register 1 as the chip reports it: bit0 WIP (always 0 here, the
+   * model finishes an erase/program in the write that starts it), bit1 WEL.
+   * The rest of SR1 and all of SR2 come from the last WRSR (0x01/0x31), so
+   * the QE bit the driver sets for QIO mode reads back and verifies.
+   */
+  _flashStatus() {
+    return ((this.flashSr[0] & ~0x03) | (this.flashWel ? 0x02 : 0)) & 0xff;
+  }
+
+  /** Erase `size` bytes of the virtual flash, the sector/block holding addr. */
+  _spiFlashErase(addr, size) {
+    const flash = this.flash;
+    const from = (addr >>> 0) & ~(size - 1);
+    if (from < flash.length) flash.fill(0xff, from, Math.min(from + size, flash.length));
+    this.flashWel = 0; // the chip clears WEL when the erase completes
+    this.flashOps = (this.flashOps || 0) + 1;
+    this.lastFlashErase = { addr: from, size };
+  }
+
+  /**
+   * Page program (0x02).  SPI_MEM_ADDR carries the flash address in bits
+   * 23:0 and the byte count in bits 31:24 — spi_flash_hal_program_page()
+   * stores `(address & 0xFFFFFF) | (length << 24)` there, because the PP
+   * command has no separate length register.  NOR flash can only clear
+   * bits, so the bytes are ANDed into the array.
+   */
+  _spiFlashProgramPage() {
+    const regs = this.spiFlashRegs;
+    const raw = regs[0x04 >>> 2] >>> 0;
+    const addr = raw & 0xffffff;
+    const bytes = Math.min(256, (raw >>> 24) & 0xff);
+    const buf = this._flashDataBuf();
+    for (let i = 0; i < bytes; i++) {
+      const p = (addr + i) & (this.flash.length - 1);
+      this.flash[p] = this.flash[p] & (buf[i] ?? 0xff);
+    }
+    this.flashWel = 0;
+    this.flashOps = (this.flashOps || 0) + 1;
+    this.lastFlashProgram = { addr, bytes };
+  }
+
+  /** The 16-word data buffer SPI_MEM_W0..W15 as bytes, little-endian words. */
+  _flashDataBuf() {
+    const regs = this.spiFlashRegs;
+    const out = new Uint8Array(64);
+    for (let w = 0; w < 16; w++) {
+      const v = regs[(0x58 >>> 2) + w] >>> 0;
+      out[w * 4] = v & 0xff;
+      out[w * 4 + 1] = (v >>> 8) & 0xff;
+      out[w * 4 + 2] = (v >>> 16) & 0xff;
+      out[w * 4 + 3] = (v >>> 24) & 0xff;
+    }
+    return out;
+  }
+
+  /**
    * Execute one SPI_MEM user command against the virtual flash.
    *
    * Registers used (ESP32-S3 SPI_MEM layout):
-   *   0x04 ADDR       flash byte address
+   *   0x04 ADDR       flash byte address (for PP: length in bits 31:24)
+   *   0x18 USER       phase enables; bit27 usr_mosi, bit28 usr_miso
    *   0x20 USER2      bits 7:0 = command value (the part that matters here)
+   *   0x24 MOSI_DLEN  transmit length in bits minus one (bits 9:0)
    *   0x28 MISO_DLEN  receive length in bits minus one (bits 9:0)
-   *   0x58 W0..W15    receive data, four bytes per register, first byte in
-   *                   bits 31:24 (the driver reads them straight into a buffer)
+   *   0x58 W0..W15    data buffer, little-endian words: the first byte is in
+   *                   bits 7:0, exactly where spimem_flash_ll_get_buffer_data()
+   *                   expects it (that function memcpy()s data_buf)
    *
    * Only the commands a loader or esp_flash uses are recognised: JEDEC ID
-   * (0x9F), SFDP (0x5A), RDID (0x4B unique id), the plain read commands and
-   * the status register reads/writes.  Anything else is acknowledged and
-   * leaves the receive registers untouched (the flash ignores it).
+   * (0x9F), SFDP (0x5A), RDID (0x4B unique id), the plain read commands, the
+   * status register reads/writes and program/erase.  Anything else is
+   * acknowledged and leaves the receive registers untouched (the flash
+   * ignores it).
    */
   _spiFlashCommand() {
     const regs = this.spiFlashRegs;
@@ -1129,7 +1235,49 @@ export class ESP32S3 {
     // WREN/WRDI/RSTEN/EQIO-style commands have no MISO phase at all: accept
     // them (and remember the write-enable latch) instead of returning early.
     if (cmd === 0x06 || cmd === 0x04 || cmd === 0x66 || cmd === 0x99) {
-      this.flashWriteEnable = cmd === 0x06 || cmd === 0x04;
+      this.flashWel = cmd === 0x06 || cmd === 0x04 ? 1 : 0;
+      this.flashWriteEnable = this.flashWel === 1;
+      this.lastSpiFlash = { cmd, addr, bytes: 0, data: [] };
+      return;
+    }
+    // Write-status-register commands are MOSI-only phases: WRSR (0x01) takes
+    // one or two bytes (SR1, SR2 — the S3 sets ctrl.wrsr_2b for 16-bit) and
+    // WRSR2 (0x31) one.  The driver writes the QE bit this way in QIO mode
+    // and then reads it back to verify, so the bytes have to stick.
+    if (cmd === 0x01 || cmd === 0x31) {
+      const buf = this._flashDataBuf();
+      const mosiBits = regs[0x24 >>> 2] & 0x3ff;
+      const n = Math.min(2, Math.ceil((mosiBits + 1) / 8));
+      if (cmd === 0x01) {
+        this.flashSr[0] = buf[0] & ~0x01;            // WIP is model-owned
+        if (n > 1) this.flashSr[1] = buf[1];
+      } else {
+        this.flashSr[1] = buf[0];
+      }
+      this.flashWel = 0;
+      this.lastSpiFlash = { cmd, addr, bytes: 0, data: [] };
+      return;
+    }
+    // Program/erase can also arrive as an ordinary user transaction (the
+    // driver's common_command path): 0x02 page program, 0x20 sector erase,
+    // 0xD8 block erase, 0xC7 chip erase, all with a 24-bit address and, for a
+    // program, the data in the MOSI phase of the same transaction.
+    const mosiBytes = (regs[0x18 >>> 2] & (1 << 27))
+      ? Math.min(64, Math.ceil(((regs[0x24 >>> 2] & 0x3ff) + 1) / 8)) : 0;
+    if (cmd === 0x02 && mosiBytes) {
+      const buf = this._flashDataBuf();
+      for (let i = 0; i < mosiBytes; i++) {
+        const p = (addr + i) & (this.flash.length - 1);
+        this.flash[p] = this.flash[p] & buf[i];
+      }
+      this.flashWel = 0;
+      this.flashOps = (this.flashOps || 0) + 1;
+      this.lastFlashProgram = { addr, bytes: mosiBytes };
+      this.lastSpiFlash = { cmd, addr, bytes: 0, data: [] };
+      return;
+    }
+    if (cmd === 0x20 || cmd === 0xd8 || cmd === 0xc7) {
+      this._spiFlashErase(addr, cmd === 0x20 ? 0x1000 : cmd === 0xd8 ? 0x10000 : this.flash.length);
       this.lastSpiFlash = { cmd, addr, bytes: 0, data: [] };
       return;
     }
@@ -1138,8 +1286,16 @@ export class ESP32S3 {
     if (cmd === 0x9f) {
       // Winbond W25Q128: manufacturer 0xEF, type 0x40, capacity 0x18 (16 MB).
       data.set([0xef, 0x40, 0x18].slice(0, bytes));
-    } else if (cmd === 0x05 || cmd === 0x35 || cmd === 0x15) {
-      // RDSR1/RDSR2/RDSR3: ready, no write in progress, no protection.
+    } else if (cmd === 0x05) {
+      // RDSR1: WIP clear, WEL follows the write-enable latch.
+      data.fill(0x00);
+      data[0] = this._flashStatus();
+    } else if (cmd === 0x35) {
+      // RDSR2: the driver reads bit1 (QE) here to see quad mode.
+      data.fill(0x00);
+      data[0] = this.flashSr[1] & 0xff;
+    } else if (cmd === 0x15) {
+      // RDSR3: no suspend/ECC state.
       data.fill(0x00);
     } else if (cmd === 0x5a) {
       // SFDP: answer with a small but well-formed table so esp_flash's size
@@ -1153,13 +1309,18 @@ export class ESP32S3 {
       return;
     }
     this.lastSpiFlash = { cmd, addr, bytes, data: Array.from(data) };
+    // SPI_MEM_W0..W15 hold the received bytes as little-endian words: the
+    // first byte shifted in lands in bits 7:0 of W0, which is exactly what
+    // spimem_flash_ll_get_buffer_data()'s memcpy() of data_buf assumes.  (A
+    // byte written into bits 31:24 instead makes RDSR1 answer 0xFF for a
+    // ready chip and the driver polls until ESP_ERR_TIMEOUT.)
     for (let w = 0; w < Math.ceil(bytes / 4) && w < 16; w++) {
       let v = 0;
       for (let k = 0; k < 4; k++) {
         // Bytes beyond the phased-in length are not shifted out of the flash;
         // the driver masks them, and 0xFF matches an erased line.
         const b = data[w * 4 + k] ?? 0xff;
-        v = ((v << 8) | b) >>> 0;
+        v = (v | (b << (8 * k))) >>> 0;
       }
       regs[(0x58 >>> 2) + w] = v >>> 0;
     }

@@ -1,4 +1,4 @@
-# ATS-Mini Web Emulator — stage 9
+# ATS-Mini Web Emulator — stage 11
 
 ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터입니다.
 순수 ES Modules + Canvas + Web Audio로만 되어 있어 **빌드 도구가 필요 없습니다.**
@@ -14,7 +14,9 @@ ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터�
 - 6단계: **PSRAM 힙 TLSF 막힘의 진짜 원인인 `SSL/SSR` 시프트 레지스터 규약과 `SLL/SRL` 수정 · `SEXT` · `RUR/WUR`(THREADPTR) · SPI_MEM 수신 레지스터 `W0` 오프셋(0x58) + SFDP/상태 레지스터 모델 → **`esp_flash_init` 통과** · SENS(SAR ADC) 변환 완료 비트 → ADC 폴링 통과 · XTOS/`xthal` 인터럽트 ROM 스텁 + CCOMPARE·TIMG0 레벨 인터럽트 — 그 결과 `heap_init` 이후 `spi_flash`·`efuse`·`sleep_gpio`·`coexist`까지 실행**
 - 7단계: **외부 메모리 창을 실제 32MB d-bus/I-bus(512 × 64KB 엔트리)로 재구성 · `SYSTEM_CPU_INTR_FROM_CPU_0..3` 크로스코어 IPI · `rom_spiflash_legacy_data`(칩 크기 16MB)·SFDP 밀도 정정 · ROM `MD5Init/Update/Final`·`ets_sha_*`·`esp_rom_spiflash_read/write/erase` 구현 — 그 결과 2차 부트로더의 `mismatch chip ID`가 사라지고 파티션 테이블 검증·OTA 슬롯 스캔까지 진행**
 - 8단계: **레벨1 인터럽트 벡터 규칙(`PS.UM=1 → VECBASE+0x340`, `EXCCAUSE=4`) · `RFE`/`RFI`/`RFWO`/`RFWU` 의미와 디코딩 · `CALLn`/`RETW`의 상위 2비트 호출 크기 규약 · `L32E`/`S32E` 단일 레지스터 · 실제 윈도 레지스터 링(16×4, `rotw` mod 16)과 윈도 오버플로/언더플로 예외 · 앱 진입 `PS.WOE=1` — 그 결과 첫 레벨1 인터럽트가 user vector로 전달되어 ISR·컨텍스트 저장/복원이 실제로 실행**
-- 9단계(이번 작업): **IRQ 복귀 경로 장애물 제거(`RSIL`의 부작용 커밋 순서 → 하드웨어처럼 페널티 없이 재실행) · 코어1 시작 상태(`PS.WOE=1`)와 **코어별 부트 스택** — 그 결과 실기 앱이 `main_task: Started on CPU0` · `Calling app_main()`까지 진행하고, 앱 자체 초기화(eibi · NVS · LittleFS)를 실행**
+- 9단계: **IRQ 복귀 경로 장애물 제거(`RSIL`의 부작용 커밋 순서 → 하드웨어처럼 페널티 없이 재실행) · 코어1 시작 상태(`PS.WOE=1`)와 **코어별 부트 스택** — 그 결과 실기 앱이 `main_task: Started on CPU0` · `Calling app_main()`까지 진행하고, 앱 자체 초기화(eibi · NVS · LittleFS)를 실행**
+- 10단계: **캐시 MMU 512엔트리 테이블 하나를 d-bus/I-bus 두 창이 공유**(실리콘과 동일) — 그 결과 `esp_mmu_vaddr_to_paddr` abort가 사라지고 LittleFS가 파티션을 찾아 마운트/포맷까지 진행
+- 11단계(이번 작업): **SPI0/1 플래시 명령 엔진을 IDF 드라이버가 쓰는 하드웨어 비트까지 모델링**(`cmd.flash_wren/se/be/ce/pp/rdsr/rdid`, `SPI_MEM_W*` 리틀엔디언, `ADDR[31:24]`=PP 길이, `WRSR` SR1/SR2) — `failed to erase ... err 263`(ESP_ERR_TIMEOUT)이 사라지고 **소거·페이지 쓰기·상태 폴백이 실제로 동작**합니다. LittleFS 포맷이 **CRC까지 유효한 슈퍼블록**을 기록·검증합니다. 저장소 루트에 `netlify.toml` 추가(빌드 없이 `.` 정적 배포)
 
 ![부팅 화면](docs/screenshot.png)
 
@@ -68,10 +70,10 @@ python3 -m http.server 8000
 
 ### 실제 펌웨어로 확인한 결과 (정직한 범위)
 
-| 이미지 | 2단계 | 3단계 | 4단계 | 6단계 | 7단계 | 8단계 | 9단계 | 10단계 |
-|---|---|---|---|---|---|---|
-| `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령 | 13,184 명령 | **20,530 명령**(CPU1 포함), UART 출력 전 abort — 이 이미지는 PSRAM 없이 빌드되어 부팅 경로가 다릅니다 | — | — | — |
-| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령 | 13,615 명령 | **CPU0 4,219,853 + CPU1 4,205,504 명령**, UART **1,398 B** | **CPU0 15,007,199 + CPU1 14,992,896 명령**(30M 예산), UART **3,507 B / 62줄**, `coexist`까지 통과 | **CPU0 4,804,446 + CPU1 4,790,080 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트에서 `break 1,0`(아래 참고) | **CPU0 4,820,676 + CPU1 4,802,345 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트가 user vector로 전달되어 ISR 수행 후 `ILLEGAL @0x403829EC` | **CPU0 15,007,470 + CPU1 14,992,832 명령**(30M 예산), UART **4,608 B / 50줄**, `main_task: Started on CPU0` → `Calling app_main()` → 앱 초기화(`eibi`)까지. 패널 0픽셀 | **CPU0 15,007,470 + CPU1 14,992,832 명령**(파티션 테이블과 함께, 30M 예산), `esp_partition_mmap` 통과 → LittleFS 마운트/포맷 시도 후 `err 263`, `eibi` 실패 뒤 정지. 패널 0픽셀 |
+| 이미지 | 2단계 | 3단계 | 4단계 | 6단계 | 7단계 | 8단계 | 9단계 | 10단계 | 11단계 |
+|---|---|---|---|---|---|---|---|---|---|
+| `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령 | 13,184 명령 | **20,530 명령**(CPU1 포함), UART 출력 전 abort — 이 이미지는 PSRAM 없이 빌드되어 부팅 경로가 다릅니다 | — | — | — | — | — |
+| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령 | 13,615 명령 | **CPU0 4,219,853 + CPU1 4,205,504 명령**, UART **1,398 B** | **CPU0 15,007,199 + CPU1 14,992,896 명령**(30M 예산), UART **3,507 B / 62줄**, `coexist`까지 통과 | **CPU0 4,804,446 + CPU1 4,790,080 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트에서 `break 1,0`(아래 참고) | **CPU0 4,820,676 + CPU1 4,802,345 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트가 user vector로 전달되어 ISR 수행 후 `ILLEGAL @0x403829EC` | **CPU0 15,007,470 + CPU1 14,992,832 명령**(30M 예산), UART **4,608 B / 50줄**, `main_task: Started on CPU0` → `Calling app_main()` → 앱 초기화(`eibi`)까지. 패널 0픽셀 | **CPU0 15,007,470 + CPU1 14,992,832 명령**(파티션 테이블과 함께, 30M 예산), `esp_partition_mmap` 통과 → LittleFS 마운트/포맷 시도 후 `err 263`, `eibi` 실패 뒤 정지. 패널 0픽셀 | **CPU0 20,007,470 + CPU1 19,992,832 명령**(40M 예산), UART **4,410 B**, `err 263` 소멸 → 디렉터리 커밋(`0x0A00000`, 64B×2)이 **CRC 유효**하게 기록됨. LittleFS 마운트는 여전히 `Corrupted dir pair`(`eibi` 실패) 뒤 `0x42063D71` 루프. 패널 0픽셀 |
 
 ### 5단계: 멀티 슬롯 플래싱과 `heap_init` 돌파
 
@@ -278,6 +280,72 @@ node tests/real-firmware-boot.mjs --slots bm/ats-mini-bootloader-v4.bin bm/ats-m
 
 검증: `tests/stage10.mjs` — 테이블이 512엔트리 하나인지, 두 창이 같은 엔트리로 번역되는지, 실행 중인 i-bus 주소가 `DR_REG_MMU_TABLE` 조회로 올바른 paddr로 풀리는지, 이미지 로더가 DROM/IROM을 같은 테이블에 심는지(15검사).
 
+### 11단계: SPI 플래시 소거/쓰기 엔진 · `err 263` 소멸
+
+10단계가 남긴 정지점은 플래시 **소거**였습니다.
+
+```
+E (30) esp_littlefs: failed to erase addr 00000000, size 00001000, err 263   ← ESP_ERR_TIMEOUT
+W (30) main: NVS init failed
+```
+
+#### 원인 1: IDF는 소거·쓰기를 **USR 명령이 아니라 CMD 레지스터 비트**로 겁니다
+
+`spimem_flash_ll.h`(`components/hal/esp32s3/include/hal/`)를 보면:
+
+```c
+spimem_flash_ll_set_write_protect(dev, false) → dev->cmd.flash_wren = 1;   // 0x06
+spimem_flash_ll_erase_sector(dev)            → dev->ctrl.val = 0;
+                                               dev->cmd.flash_se  = 1;   // 0x20
+spimem_flash_ll_program_page(dev, buf, len)  → set_buffer_data(...); dev->cmd.flash_pp = 1;  // 0x02
+```
+
+에뮬레이터는 `CMD`의 **bit18(USR)**만 보고 있었기 때문에, 소거 요청(`flash_se`)도 WREN 요청(`flash_wren`)도 "아무 일 없음"이었습니다. 드라이버는 `cmd.val == 0`(idle)을 확인한 뒤 RDSR1(`0x05`)을 폴링하는데, 그 답이 계속 "바쁨"으로 오면 **20,004회 폴링 뒤 `ESP_ERR_TIMEOUT`** 으로 포기합니다 — `0x20`은 버스에도 나가지 않습니다.
+
+#### 원인 2: `SPI_MEM_W*`의 수신 바이트 순서
+
+`spimem_flash_ll_get_buffer_data()`는 `data_buf`를 **memcpy** 합니다. 즉 첫 번째로 받은 바이트는 `W0`의 **bit7:0**에 있어야 합니다(`spi_mem_struct.h`). 에뮬레이터는 bit31:24에 넣고 있었기 때문에, 준비된 칩의 RDSR1이 `0x00`이 아니라 `0xFF`로 읽혔습니다 — 바로 위의 "영원히 바쁨"과 같은 증상입니다.
+
+#### 원인 3: 페이지 쓰기 길이는 `ADDR[31:24]`에 있습니다
+
+`spi_flash_hal_program_page()`는 `SPI_MEM_ADDR = (address & 0xFFFFFF) | (length << 24)`로 길이를 실어 보냅니다(PP 명령에는 길이 레지스터가 없음). 주소만 보면 128바이트 페이지를 한 바이트씩 쓰는 셈이 됩니다.
+
+| # | 고친 것 | 고친 곳 |
+|---|---|---|
+| 1 | `SPI_MEM_CMD`를 요청 비트 뱅크로 모델링: `flash_wren`(30)·`flash_wrdi`(29)·`flash_se`(24)·`flash_be`(23)·`flash_ce`(22)·`flash_pp`(25)·`flash_rdsr`(27)·`flash_rdid`(28)·`flash_wrsr`(26), 요청 비트는 완료 시 스스로 클리어 | `src/soc/esp32s3.js` (`_spiFlashCmdRegister`) |
+| 2 | 수신 바이트를 **리틀엔디언 워드**로 `W0..W15`에 기록(첫 바이트가 bit7:0) | `_spiFlashCommand` |
+| 3 | `flash_pp`는 `ADDR[23:0]` 주소 + `ADDR[31:24]` 길이, NOR처럼 **AND 쓰기**(0비트는 1로 못 돌림) | `_spiFlashProgramPage` |
+| 4 | SR1/SR2 상태 레지스터 상태 유지: WREN→WEL=1, 소거/쓰기 완료→WEL=0, `WRSR`(0x01/0x31)로 SR2의 QE 비트 저장 → QIO 진입 검증 통과 | `_flashStatus`, `flashSr` |
+| 5 | `0x02`/`0x20`/`0xD8`/`0xC7`을 **USR 트랜잭션**으로도 지원(`common_command` 경로, MOSI 위상 데이터 사용) | `_spiFlashCommand` |
+| 6 | 저장소 루트 `netlify.toml` — 빌드 명령 없이 `.`을 그대로 정적 배포 | `netlify.toml` |
+
+#### 11단계 실기 `.bin` 결과 (정직한 범위)
+
+앱 + 실제 파티션 테이블, 40,000,000 명령 예산:
+
+- **CPU0 20,007,470 + CPU1 19,992,832 명령**, trap 없음, UART **4,410 B**.
+- `err 263`이 **사라졌습니다**. LittleFS 포맷이 디렉터리 커밋을 실제로 씁니다:
+
+```
+W (30) esp_littlefs: mount failed,  (-84). formatting...
+W (30) esp_littlefs: lfs.c:2106: warn: Superblock 0x0 has become unwritable
+E (30) esp_littlefs: Failed to format filesystem
+```
+
+- 플래시 내용을 직접 떠 보면 `0x0A00000`(littlefs 파티션)의 첫 64바이트가 **littlefs 2.1 슈퍼블록 커밋**이고,
+  CRC도 littlefs 자신의 CRC-32와 일치합니다(리틀fs-python으로 만든 정식 이미지와 rev·CRC 외 **바이트 단위 동일**).
+  즉 "소거가 안 돼서 쓰기가 안 되는" 문제는 끝났습니다. `tests/stage11.mjs` 마지막 검사가 이 블록을
+  쓰고 다시 읽어 CRC까지 검증합니다.
+- 남은 관문: **LittleFS가 그 블록을 마운트하지 못합니다**(`Corrupted dir pair`). 정식 littlefs 이미지를
+  시드해도 같은 오류라서, 플래시 모델이 아니라 **littlefs의 디렉터리 파싱 경로**(태그/CRC 해석) 쪽 문제로
+  좁혇습니다. 그 뒤 앱은 `0x42063D71`(힙/리스트 순회)에서 예산을 다 씁니다. **패널 0픽셀** → 지시대로
+  `downloads/ats-mini-emulator-phase11.png`는 만들지 않았습니다(그린 픽셀이 없음).
+- NVS도 여전히 `NVS init failed`입니다(같은 littlefs/파싱 계열인지 미확인).
+
+검증: `tests/stage11.mjs` (25검사) — WREN/WEL, `flash_se`/`be`/`ce` 소거 범위, `ADDR[31:24]` 길이의 PP와
+NOR AND 쓰기, USR `0x02`/`0x20`, WRSR 2바이트→QE, JEDEC ID, 그리고 **정식 littlefs 슈퍼블록 64B의
+쓰기→읽기 왕복 + CRC 재검증**.
+
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
 
 `bm/ats-mini-bootloader-v4.bin`(20,000 B, entry `0x403C88B8`)을 `0x0`, 파티션 테이블을 `0x8000`, 앱을 `0x10000`에 굽고 **2차 부트로더부터** 부팅하면 실제 부트로더 코드가 실행됩니다.
@@ -462,7 +530,7 @@ ROM 주소는 ESP-IDF `esp32s3.rom.ld`·`esp32s3.rom.libc.ld`의 실제 주소�
 - **인터럽트는 1단계(레벨1)만** — `INTENABLE`/`INTERRUPT`/`INTCLEAR`, `PS.INTLEVEL`, 벡터(`VECBASE+0x300`)·`RFE`/`RFI`를 구현했고 SYSTIMER·TIMG0 알람을 CPU 인터럽트로 올립니다. 6단계에서 `_xtos_ints_on/off`·`xthal_get/set_ccompare`·`xthal_get_ccount`·`xthal_set_intclear` ROM 스텁, CCOMPARE 코어 타이머 인터럽트, 레벨 소스 추적(`_setLevelSource`)을 연결했고, 7단계에서 **코어 간 IPI**(`SYSTEM_CPU_INTR_FROM_CPU_0..3` → 매트릭스 소스 79..82)를 넣었습니다. 다만 앱의 레벨1 벡터 슬롯이 `break 1,0`으로 끝나 실제 핸들러 설치 경로는 아직 모델링하지 못했습니다(README 7단계 참고). 다중 레벨·NMI·디버그 예외는 없습니다.
 - **외부 메모리 창은 실제와 같은 32MB** — d-bus `0x3C000000`·I-bus `0x42000000` 각 512 × 64KB, 엔트리 단위로 플래시/PSRAM 페이지가 번역됩니다. 플래시는 16MB(W25Q128) 한 벌, PSRAM은 8MB 배열입니다.
 - **윈도우는 슬라이딩** — 실리콘의 16윈도우 링 + `WindowOverflow/Underflow` 벡터 대신 윈도우 베이스를 단조 증가시키고 레지스터 파일을 늘립니다(호출자가 덮어써지지 않음). `ROTW`/`RSR.WINDOWBASE`를 쓰는 스필 벡터는 실행되지 않습니다.
-- **ESP-IDF 완전 부팅은 아직** — 10단계 기준으로 실기 `GNBD_miniradio_1.2.33_app.bin`은 `app_main`에 들어가 NVS·LittleFS 초기화까지 갑니다. 화면까지 남은 두 관문: ① **SPI 플래시 소거/쓰기** — 소거 명령 전에 상태 레지스터를 20,004회 폴링한 뒤 `ESP_ERR_TIMEOUT`(0x107)으로 포기합니다(파티션 포맷·NVS 저장이 모두 이 경로). ② LittleFS 실패 뒤 앱이 들어가는 힙/리스트 순회 경로. `esp_partition_mmap`(MMU)은 10단계에서 통과했습니다.
+- **ESP-IDF 완전 부팅은 아직** — 11단계 기준으로 실기 `GNBD_miniradio_1.2.33_app.bin`은 `app_main`에 들어가 NVS·LittleFS 초기화까지 갑니다. SPI 플래시 소거/쓰기(`err 263`)는 11단계에서 끝났고, `0x0A00000`에 CRC 유효한 littlefs 슈퍼블록까지 씁니다. 화면까지 남은 관문: ① **LittleFS 디렉터리 파싱** — 정식 littlefs 이미지를 넣어도 `Corrupted dir pair`로 마운트되지 않습니다(플래시 아님). ② NVS 초기화 실패. ③ 실패 뒤 앱이 들어가는 힙/리스트 순회 경로.
 - **병렬 LCD 검증 범위** — `LCD_CAM`+`GDMA` 경로는 이 저장소가 생성한 샘플 펌웨어로 검증했습니다(실기 `.bin`은 아직 그 지점에 도달하지 못함). RGB/YUV 변환, 카메라, AFIFO 백프레셔는 모델링하지 않습니다.
 - **Xtensa 확장 미구현** — 부동소수점, MAC16, ESP32-S3 벡터(`ee.*`) 명령은 만나면 `Illegal instruction`으로 정지하고 PC/명령/이유를 표시합니다.
 - **Wi-Fi/BLE는 드라이버가 아님** — UI가 조작하는 가상 상태 머신이며, 펌웨어는 `0x600A0000` 가상 제어 블록으로 켜고 끌 수만 있습니다.

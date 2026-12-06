@@ -109,7 +109,11 @@ function run(bytes, setup) {
   soc.write32(base + 0x00, 1 << 18);
   const id = soc.read32(base + 0x58) >>> 0;
   const wrong = soc.read32(base + 0x98) >>> 0;
-  ok((id >>> 8) === 0xef4018, `W0 holds the JEDEC ID 0x${id.toString(16)}`);
+  // Received bytes are little-endian words: 0xEF (manufacturer) is the first
+  // byte shifted in, so it sits in bits 7:0 — spimem_flash_ll_get_buffer_data()
+  // memcpy()s data_buf, it does not shift a byte-aligned value down.
+  ok((id & 0xff) === 0xef && ((id >>> 8) & 0xff) === 0x40 && ((id >>> 16) & 0xff) === 0x18,
+    `W0 holds the JEDEC ID bytes EF 40 18 in bits 23:0 (W0=0x${id.toString(16).padStart(8, '0')})`);
   ok(wrong === 0, `the old (wrong) 0x98 window stays empty (0x${wrong.toString(16)})`);
 }
 

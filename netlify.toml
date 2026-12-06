@@ -1,0 +1,21 @@
+# The emulator is a plain static site: index.html, styles.css, src/, docs/.
+# Netlify runs no build step and publishes the repository root as-is.
+[build]
+  publish = "."
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "no-referrer"
+
+# ES modules and the JSON profiles must keep their JavaScript/MIME types.
+[[headers]]
+  for = "*.mjs"
+  [headers.values]
+    Content-Type = "text/javascript; charset=utf-8"
+
+[[headers]]
+  for = "*.js"
+  [headers.values]
+    Content-Type = "text/javascript; charset=utf-8"
