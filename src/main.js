@@ -303,15 +303,18 @@ if (saved) {
   try { soc.pinmap = PinMap.fromJSON(JSON.parse(saved)); } catch (e) { /* ignore */ }
 }
 $('preset').value = soc.pinmap.preset;
-$('audio-mode').value = soc.pinmap.map.audio.mode || 'i2s';
+$('audio-mode').value = soc.pinmap.map.audio.mode || 'analog';
 
 function renderPinmap() {
   const wrap = $('pinmap');
   wrap.innerHTML = '';
   for (const [path, label] of PIN_ROLES) {
     const v = soc.pinmap.get(path);
-    if (v === undefined || (path === 'audio.micAdc' && soc.pinmap.map.audio.mode !== 'adc')) {
-      if (path !== 'audio.micAdc') continue;
+    if (v === undefined) continue;
+    // the ADC tap is only wired in ADC/tap modes; I2S pins only in I2S mode
+    if (path === 'audio.micAdc' && soc.pinmap.map.audio.mode !== 'adc') continue;
+    if (path.startsWith('audio.bck') || path.startsWith('audio.ws') || path.startsWith('audio.din')) {
+      if (soc.pinmap.map.audio.mode !== 'i2s') continue;
     }
     const l = document.createElement('label');
     l.innerHTML = `<span>${label}</span>`;

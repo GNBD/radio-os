@@ -28,11 +28,13 @@ const GPIO = 0x60004000;
 const SPI2 = 0x60024000;
 const I2C0 = 0x60013000;
 
-// ATS-Mini V3 wiring (must match peripherals/pinmap.js preset "v3")
-const PIN_LCD_DC = 9;
-const PIN_LCD_CS = 10;
-const PIN_LCD_RST = 14;
-const PIN_LCD_BL = 46;
+// ATS-Mini V4 control pins (must match peripherals/pinmap.js preset "v4").
+// The demo drives the panel over SPI2 (a synthetic bus); the real V4 board
+// uses the same CS/DC/RST/BL lines with an 8-bit parallel data bus.
+const PIN_LCD_DC = 7;
+const PIN_LCD_CS = 6;
+const PIN_LCD_RST = 5;
+const PIN_LCD_BL = 38;
 
 const SCREEN_W = 320;
 const SCREEN_H = 170;

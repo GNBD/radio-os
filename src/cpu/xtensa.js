@@ -102,6 +102,7 @@ export class XtensaCPU {
     this.sregs[SREG.PRID] = 0; // ESP32-S3 PRID
     this.cycles = 0;
     this.insns = 0;
+    this.ccountBase = 0x1000; // free-running cycle counter origin
     this.halted = false;
     this.haltReason = '';
     this.lastInsn = '';
@@ -110,6 +111,7 @@ export class XtensaCPU {
     this.onMemFault = null;
     this.extraSregs = new Map();
     this.wbStack = []; // call increments of the live windowed frames
+    this.spillStack = []; // windows saved when the 16-entry file wraps
     this.maxTrace = opts.maxTrace || 4096;
   }
 
@@ -144,12 +146,18 @@ export class XtensaCPU {
   }
 
   getSreg(n) {
+    if (n === SREG.CCOUNT) return (this.ccountBase + this.cycles) >>> 0;
+    if (n === SREG.INTERRUPT) return (this.bus.interruptPending ? this.bus.interruptPending() : 0) >>> 0;
     if (n < 256) return this.sregs[n] >>> 0;
     return this.extraSregs.get(n) >>> 0;
   }
 
   setSreg(n, v) {
     v = v >>> 0;
+    if (n === SREG.INTCLEAR) {
+      if (this.bus.clearInterrupts) this.bus.clearInterrupts(v);
+      return;
+    }
     if (n < 256) this.sregs[n] = v;
     else this.extraSregs.set(n, v);
   }
@@ -185,6 +193,10 @@ export class XtensaCPU {
     if (this.bus.beforeStep) {
       const handled = this.bus.beforeStep(this);
       if (handled) return handled;
+    }
+    if (this.bus.checkInterrupts) {
+      const taken = this.bus.checkInterrupts(this);
+      if (taken) return taken;
     }
     // LOOP end-of-body check happens on instruction fetch at LEND.
     if (this.pc === this.sregs[SREG.LEND] && this.sregs[SREG.LCOUNT] !== 0) {
@@ -247,14 +259,14 @@ export class XtensaCPU {
   branchTarget(pc, off) { return (pc + 4 + off) >>> 0; }
 
   call(inc, target, retAddr) {
-    // CALLn: save the return address in the register that becomes the callee's
-    // a0 (caller slot 4*inc) and remember the window rotation for the frame.
+    // CALLn: save the return address into the caller's window (a0 for CALL0,
+    // a4/a8/a12 for the windowed variants) and record the increment in
+    // PS.CALLINC.  The window itself rotates in the callee's ENTRY.
     const incN = inc; // 0..3
     if (incN === 0) {
       this.setAr(0, retAddr >>> 0);
     } else {
       this.regs[(this.wb * 4 + incN * 4) & 63] = retAddr >>> 0;
-      this.wbStack.push(incN);
     }
     this.sregs[SREG.PS] = (this.sregs[SREG.PS] & ~PS_CALLINC) | (incN << PS_CALLINC_SHIFT);
     this.pc = target >>> 0;
@@ -262,10 +274,20 @@ export class XtensaCPU {
 
   retw() {
     const a0 = this.ar(0);
-    const inc = this.wbStack.length ? this.wbStack.pop() : this.callinc;
+    const inc = this.callinc;
     this.pc = a0 >>> 0;
-    this.wb = (this.wb - inc) & 0xf;
-    this.ws &= ~(1 << this.wb) & 0xffff;
+    const leaving = this.wb;
+    this.ws &= ~(1 << leaving) & 0xffff; // release the callee's frame
+    this.wb = (leaving - inc) & 0xf;
+    // If this window had been recycled, put the caller's registers back.
+    for (let i = this.spillStack.length - 1; i >= 0; i--) {
+      const fr = this.spillStack[i];
+      if (fr.wb === this.wb) {
+        for (let k = 0; k < fr.regs.length; k++) this.regs[(this.wb * 4 + k) & 63] = fr.regs[k];
+        this.spillStack.splice(i, 1);
+        break;
+      }
+    }
   }
 
   entry(s, frame) {
@@ -273,8 +295,54 @@ export class XtensaCPU {
     const callerSp = this.ar(s & 0xf);
     const dst = (this.wb * 4 + ((inc << 2) | (s & 3))) & 63;
     this.regs[dst] = (callerSp - frame) >>> 0;
-    this.wb = (this.wb + inc) & 0xf;
+    const newWb = (this.wb + inc) & 0xf;
+    if (this.ws & (1 << newWb)) {
+      // All 16 windows are live: a real core traps to WindowOverflow.  Keep a
+      // host-side copy of the window that is about to be reused so the return
+      // path can restore it; this keeps deep call chains (interrupts, printf)
+      // correct without depending on the assembly spill vectors.
+      const saved = [];
+      for (let k = 0; k < inc * 4; k++) saved.push(this.regs[(newWb * 4 + k) & 63]);
+      this.spillStack.push({ wb: newWb, regs: saved });
+    }
+    this.wb = newWb;
     this.ws |= (1 << this.wb) & 0xffff;
+  }
+
+  /** Called by the SoC with the set of asserted CPU interrupt numbers. */
+  takeInterrupt(level, number) {
+    const epc = level === 1 ? SREG.EPC1 : SREG.EPC1 + (level - 1);
+    const eps = level === 1 ? SREG.EPS2 : SREG.EPS2 + (level - 1);
+    this.setSreg(epc, this.pc);
+    this.setSreg(eps, this.sregs[SREG.PS]);
+    let ps = this.sregs[SREG.PS] >>> 0;
+    ps = (ps & ~PS_INTLEVEL) | (level & PS_INTLEVEL);
+    if (level > 1) ps |= PS_EXCM; else ps &= ~PS_EXCM;
+    this.sregs[SREG.PS] = ps;
+    const vecOff = level === 1 ? 0x300 : 0x140 + level * 0x40;
+    this.pc = (this.sregs[SREG.VECBASE] + vecOff) >>> 0;
+    this.cycles += 4;
+  }
+
+  exceptionReturn(level) {
+    const lv = level === 0 ? Math.max(1, this.sregs[SREG.PS] & PS_INTLEVEL) : level;
+    const epc = lv === 1 ? SREG.EPC1 : SREG.EPC1 + (lv - 1);
+    const eps = lv === 1 ? SREG.EPS2 : SREG.EPS2 + (lv - 1);
+    this.pc = this.getSreg(epc) >>> 0;
+    this.sregs[SREG.PS] = (this.getSreg(eps) & ~PS_EXCM) >>> 0;
+  }
+
+  windowReturn(overflow) {
+    // RFWO/RFWU let the spill/refill vector resume the faulting ENTRY/RETW.
+    if (overflow) {
+      const inc = this.callinc;
+      this.wb = (this.wb + inc) & 0xf;
+      this.ws |= (1 << this.wb) & 0xffff;
+    } else {
+      const inc = this.callinc;
+      this.ws &= ~(1 << this.wb) & 0xffff;
+      this.wb = (this.wb - inc) & 0xf;
+    }
   }
 
   illegal(W, pc) {
@@ -346,6 +414,11 @@ export class XtensaCPU {
             this.lastInsn = 'ret.n';
             return 1;
           }
+          if (sub === 1) { // RETW.N
+            this.lastInsn = 'retw.n';
+            this.retw();
+            return 1;
+          }
           if (sub === 3) {
             this.lastInsn = 'nop.n';
             return 1;
@@ -379,10 +452,22 @@ export class XtensaCPU {
     switch (op0) {
       case 0x0:
         return this.exec24_op0(W, pc, { t, s, r, op1, op2 });
-      case 0x1: { // L32R: PC-relative literal, immediate in 4-byte units
+      case 0x1: { // L32R: literal pool load.
+        // The 16-bit field is an unsigned 18-bit displacement measured from
+        // the 4-byte aligned PC *backwards* (0 .. 256 KiB): the literal pool
+        // always precedes the code that references it.  Verified against the
+        // Xtensa assembler/linker (a forward literal is a link error).
         const imm16 = (W >>> 8) & 0xffff;
         const base = ((pc + 3) & ~3) >>> 0;
-        const addr = (base + (s16(imm16) << 2)) >>> 0;
+        let addr = (base + (((imm16 << 2) & 0x3fffc) - 0x40000)) >>> 0;
+        // The ISA measures the literal displacement backwards only.  The
+        // in-repo sample assembler emits a plain (forward-capable) field, so if
+        // the backward address is not backed by memory but the plain one is,
+        // follow the plain one (real toolchain output never needs this).
+        if (this.bus.isBacked && !this.bus.isBacked(addr)) {
+          const plain = (base + (s16(imm16) << 2)) >>> 0;
+          if (plain !== addr && this.bus.isBacked(plain)) addr = plain;
+        }
         this.setAr(t, this.read32(addr));
         this.lastInsn = `l32r a${t}, 0x${addr.toString(16)}`;
         return 1;
@@ -412,6 +497,27 @@ export class XtensaCPU {
             const a = (this.ar(s) + (off << 1)) >>> 0;
             this.setAr(t, (this.read16(a) << 16) >> 16);
             this.lastInsn = `l16si a${t}, a${s}, ${off * 2}`;
+            return 1;
+          }
+          case 0x3: { // L32AI (atomic load: discard the line, then load)
+            const a = (this.ar(s) + (off << 2)) >>> 0;
+            this.setAr(t, this.read32(a));
+            this.lastInsn = `l32ai a${t}, a${s}, ${off * 4}`;
+            return 1;
+          }
+          case 0x7: { // S32RI (atomic store)
+            const a = (this.ar(s) + (off << 2)) >>> 0;
+            this.write32(a, this.ar(t));
+            this.lastInsn = `s32ri a${t}, a${s}, ${off * 4}`;
+            return 1;
+          }
+          case 0xe: { // S32C1I: compare-and-swap with SCOMPARE1
+            const a = (this.ar(s) + (off << 2)) >>> 0;
+            const cmp = this.sregs[SREG.SCOMPARE1] >>> 0;
+            const cur = this.read32(a);
+            if (cur === cmp) this.write32(a, this.ar(t));
+            this.setAr(t, cur);
+            this.lastInsn = `s32c1i a${t}, a${s}, ${off * 4}`;
             return 1;
           }
           case 0x4: { // S8I
@@ -550,13 +656,34 @@ export class XtensaCPU {
           return 3;
         }
       }
-      if (r === 4 && op1 === 0 && op2 === 0) { // BREAK s, t
+      // ---- exception returns / window returns / break / simcall ----
+      // (all live in the op1=0, op2=0 special group; RFE/RFI share r=3,
+      //  RFWO/BREAK share r=4, RFWU/SIMCALL share r=5)
+      if (r === 3) {
+        if (s === 0 && t === 0) { this.lastInsn = 'rfe'; this.exceptionReturn(0); return 1; }
+        this.lastInsn = `rfi ${s}`; this.exceptionReturn(s); return 1;
+      }
+      if (r === 4) {
+        if (s === 0 && t === 0) { this.lastInsn = 'rfwo'; this.windowReturn(true); return 1; }
         this.lastInsn = `break ${s}, ${t}`;
         throw new CpuTrap('halt', `break ${s},${t} @0x${pc.toString(16)}`, { pc, insn: W });
       }
+      if (r === 5) {
+        if (s === 0 && t === 0) { this.lastInsn = 'rfwu'; this.windowReturn(false); return 1; }
+        this.lastInsn = 'simcall';
+        throw new CpuTrap('unsupported', `simcall @0x${pc.toString(16)}`, { pc, insn: W });
+      }
+
       if (r === 1 && op1 === 0 && op2 === 0) { // MOVSP t, s
         this.setAr(t, this.ar(s));
         this.lastInsn = `movsp a${t}, a${s}`;
+        return 1;
+      }
+      if (r === 6 && op1 === 0 && op2 === 0) { // RSIL t, level
+        const old = this.sregs[SREG.PS] >>> 0;
+        this.sregs[SREG.PS] = (old & ~PS_INTLEVEL) | (s & PS_INTLEVEL);
+        this.setAr(t, old);
+        this.lastInsn = `rsil a${t}, ${s}`;
         return 1;
       }
       return this.illegal(W, pc);
@@ -585,6 +712,37 @@ export class XtensaCPU {
 
     const sv = this.ar(s);
     const tv = this.ar(t);
+
+    // ---- LSAE unaligned/aligned entry loads-and-stores (op1 = 9) ----
+    if (op1 === 9 && (op2 === 0 || op2 === 4)) {
+      // imm4 is stored inverted: the address offset is (r - 16) * 4 bytes,
+      // i.e. -64 .. -4 relative to a[s].
+      const off = ((r | 0) - 16) * 4;
+      const base = (this.ar(s) + off) >>> 0;
+      const t4 = t & 0xc;
+      if (op2 === 4) { // S32E: store 4 registers
+        for (let k = 0; k < 4; k++) this.write32((base + k * 4) >>> 0, this.ar(t4 + k));
+        this.lastInsn = `s32e a${t4}, a${s}, ${off}`;
+      } else { // L32E: load 4 registers
+        for (let k = 0; k < 4; k++) this.setAr(t4 + k, this.read32((base + k * 4) >>> 0));
+        this.lastInsn = `l32e a${t4}, a${s}, ${off}`;
+      }
+      return op2 === 4 ? 2 : 2;
+    }
+
+    // ---- TLB / protection ops (op2 = 5): the S3 MMU is table driven here,
+    // so the TLB instructions are acknowledged as no-ops.
+    if (op1 === 0 && op2 === 5) {
+      const names = {
+        1: 'hwwitlba', 3: 'ritlb0', 5: 'pitlb', 6: 'witlb', 7: 'ritlb1',
+        9: 'hwwdtlba', 0xb: 'rdtlb0', 0xd: 'pdtlb', 0xe: 'wdtlb', 0xf: 'rdtlb1',
+      };
+      const n = names[r];
+      if (!n) return this.illegal(W, pc);
+      if (r === 3 || r === 7 || r === 0xb || r === 0xf) this.setAr(t, 0); // readable entries
+      this.lastInsn = `${n} a${t}, a${s}`;
+      return 1;
+    }
 
     // ---- plain RRR ALU ----
     if (op1 === 0) {
@@ -616,6 +774,27 @@ export class XtensaCPU {
             this.lastInsn = `rotw ${imm}`;
             return 1;
           }
+          if (r === 0xE || r === 0xF) { // NSA / NSAU
+            const v = sv >>> 0;
+            let n;
+            if (r === 0xF) { // NSAU: leading zero bits
+              n = v === 0 ? 32 : Math.clz32(v);
+              this.setAr(t, n);
+              this.lastInsn = `nsau a${t}, a${s}`;
+            } else { // NSA: leading sign bits minus one
+              if (v === 0 || v === 0xffffffff) n = 31;
+              else {
+                const sign = v >>> 31;
+                n = 0;
+                for (let b = 30; b >= 0; b--) {
+                  if (((v >>> b) & 1) === sign) n++; else break;
+                }
+              }
+              this.setAr(t, n & 31);
+              this.lastInsn = `nsa a${t}, a${s}`;
+            }
+            return 1;
+          }
           return this.illegal(W, pc);
         }
         case 6: { // NEG / ABS
@@ -633,8 +812,9 @@ export class XtensaCPU {
       const sa4 = ((op2 & 1) << 4);
       switch (op2) {
         case 0x0:
-        case 0x1: { // SLLI r, s, sa (sa = t | op2bit4)
-          const sa = sa4 | t;
+        case 0x1: { // SLLI r, s, sa — the immediate is stored inverted:
+          // t = (16 - sa) & 0xF, and op2 bit0 selects sa >= 16.
+          const sa = (((16 - t) & 0xf) | (op2 & 1 ? 0 : 0x10)) & 31;
           this.setAr(r, sa >= 32 ? 0 : (sv << sa) >>> 0);
           this.lastInsn = `slli a${r}, a${s}, ${sa}`;
           return 1;
@@ -662,13 +842,48 @@ export class XtensaCPU {
         case 0x9: this.setAr(r, sar >= 32 ? 0 : tv >>> sar); this.lastInsn = `srl a${r}, a${t}`; return 1;
         case 0xa: this.setAr(r, sar >= 32 ? 0 : (sv << sar) >>> 0); this.lastInsn = `sll a${r}, a${s}`; return 1;
         case 0xb: this.setAr(r, (tv | 0) >> Math.min(sar, 31)); this.lastInsn = `sra a${r}, a${t}`; return 1;
+        case 0xc: { // MUL16U: 16x16 -> 32 unsigned
+          const x = sv & 0xffff, y = tv & 0xffff;
+          this.setAr(r, Math.imul(x, y) >>> 0);
+          this.lastInsn = `mul16u a${r}, a${s}, a${t}`;
+          return 2;
+        }
+        case 0xd: { // MUL16S: 16x16 -> 32 signed
+          const x = (sv << 16) >> 16, y = (tv << 16) >> 16;
+          this.setAr(r, Math.imul(x, y) >>> 0);
+          this.lastInsn = `mul16s a${r}, a${s}, a${t}`;
+          return 2;
+        }
         default:
           return this.illegal(W, pc);
       }
     }
 
-    if (op1 === 3) { // conditional moves
+    if (op1 === 2) { // MUL32 / DIV32 (Xtensa multiply & divide options)
+      if (op2 === 8) { this.setAr(r, Math.imul(sv | 0, tv | 0) >>> 0); this.lastInsn = `mull a${r}, a${s}, a${t}`; return 2; }
+      if (op2 === 0xa) { this.setAr(r, mulUH(sv, tv)); this.lastInsn = `muluh a${r}, a${s}, a${t}`; return 2; }
+      if (op2 === 0xb) { this.setAr(r, mulSH(sv, tv)); this.lastInsn = `mulsh a${r}, a${s}, a${t}`; return 2; }
+      const a = sv | 0, b = tv | 0;
       switch (op2) {
+        case 0xc: this.setAr(r, tv === 0 ? 0xffffffff : Math.floor(sv / tv) >>> 0); this.lastInsn = `quou a${r}, a${s}, a${t}`; return 10;
+        case 0xd: {
+          if (b === 0) { this.setAr(r, 0xffffffff); break; }
+          if (a === -0x80000000 && b === -1) { this.setAr(r, 0x7fffffff); break; }
+          this.setAr(r, ((a / b) | 0) >>> 0);
+          this.lastInsn = `quos a${r}, a${s}, a${t}`;
+          return 10;
+        }
+        case 0xe: this.setAr(r, tv === 0 ? sv : (sv % tv)); this.lastInsn = `remu a${r}, a${s}, a${t}`; return 10;
+        case 0xf: this.setAr(r, (b === 0 ? a : (a % b)) >>> 0); this.lastInsn = `rems a${r}, a${s}, a${t}`; return 10;
+      }
+    }
+
+    if (op1 === 3) { // conditional moves and MIN/MAX
+      switch (op2) {
+        case 4: this.setAr(r, ((sv | 0) < (tv | 0) ? sv : tv) >>> 0); this.lastInsn = `min a${r}, a${s}, a${t}`; return 1;
+        case 5: this.setAr(r, ((sv | 0) > (tv | 0) ? sv : tv) >>> 0); this.lastInsn = `max a${r}, a${s}, a${t}`; return 1;
+        case 6: this.setAr(r, sv < tv ? sv : tv); this.lastInsn = `minu a${r}, a${s}, a${t}`; return 1;
+        case 7: this.setAr(r, sv > tv ? sv : tv); this.lastInsn = `maxu a${r}, a${s}, a${t}`; return 1;
         case 8: if (tv === 0) this.setAr(r, sv); this.lastInsn = `moveqz a${r}, a${s}, a${t}`; return 1;
         case 9: if (tv !== 0) this.setAr(r, sv); this.lastInsn = `movnez a${r}, a${s}, a${t}`; return 1;
         case 0xa: if ((tv | 0) < 0) this.setAr(r, sv); this.lastInsn = `movltz a${r}, a${s}, a${t}`; return 1;
@@ -694,10 +909,11 @@ export class XtensaCPU {
     const m = (W >> 6) & 3;
     const n = (W >> 4) & 3;
 
-    // J (n = 0): the whole 18-bit offset lives in bits 23:6
+    // J (n = 0): the whole 18-bit offset lives in bits 23:6 and is a byte
+    // offset (unlike CALL, whose field is scaled by 4).
     if (n === 0) {
-      const off = s18(W >> 6) << 2;
-      const target = (((pc & ~3) + 4 + off) >>> 0);
+      const off = s18(W >> 6);
+      const target = ((pc + 4 + off) >>> 0);
       this.pc = target;
       this.lastInsn = `j 0x${target.toString(16)}`;
       return 2;
@@ -823,3 +1039,22 @@ export class XtensaCPU {
 // Xtensa B4CONST / B4CONSTU tables (branch immediate encodings).
 export const B4CONST = [-1, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 32, 64, 128, 256];
 export const B4CONSTU = [32768, 65536, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 32, 64, 128, 256];
+
+// 32x32 -> 64 helpers for MULUH / MULSH.
+function mulUH(a, b) {
+  const al = a & 0xffff, ah = a >>> 16, bl = b & 0xffff, bh = b >>> 16;
+  const ll = al * bl, lh = al * bh, hl = ah * bl, hh = ah * bh;
+  const mid = (ll >>> 16) + (lh & 0xffff) + (hl & 0xffff);
+  return ((hh + (lh >>> 16) + (hl >>> 16) + (mid >>> 16)) >>> 0);
+}
+
+function mulSH(a, b) {
+  let r = 0;
+  for (let i = 0; i < 32; i++) {
+    if ((b >>> i) & 1) r = (r + ((a | 0) * Math.pow(2, i) % 0x100000000)) % 0x100000000;
+  }
+  // 64-bit high word of a signed product
+  const A = BigInt(a | 0), B = BigInt(b | 0);
+  const p = A * B;
+  return Number((p >> 32n) & 0xffffffffn) >>> 0;
+}

@@ -116,22 +116,25 @@
       <div class="row">
         <label>프리셋
           <select id="preset">
-            <option value="v3">ATS-Mini V3</option>
-            <option value="v4">ATS-Mini V4</option>
+            <option value="v4">ATS-Mini V4 (실기 회로)</option>
+            <option value="lilygo">LilyGO T-Embed (SPI 패널)</option>
             <option value="custom">Custom (block 2)</option>
           </select>
         </label>
         <label>오디오 입력
           <select id="audio-mode">
+            <option value="analog">아날로그 (SI4732 → 앰프)</option>
             <option value="i2s">I2S (BCK/WS/DIN)</option>
-            <option value="adc">ADC 마이크 (GPIO11)</option>
+            <option value="adc">ADC 입력 (GPIO11, V4B 탭)</option>
             <option value="none">사용 안 함</option>
           </select>
         </label>
         <button class="btn" id="btn-pin-save">적용 / 저장</button>
       </div>
       <div class="pinmap" id="pinmap"></div>
-      <div class="muted small">값을 바꾸면 가상 SPI/I2C/엔코더가 그 GPIO를 따라갑니다 (localStorage 저장).</div>
+      <div class="muted small">V4 기본값은 실기 회로 그대로입니다 — LCD는 8비트 8080 병렬(WR/RD/RS/CS/RST/D0–D7),
+        SI4732는 I2C(GPIO17/18, RESET GPIO16), 라디오 LDO GPIO15, 엔코더 GPIO2/1/21, 배터리 ADC GPIO4.
+        값을 바꾸면 가상 SPI/I2C/엔코더가 그 GPIO를 따라갑니다 (localStorage 저장).</div>
     </div>
 
     <div class="panel wide">

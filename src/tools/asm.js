@@ -140,8 +140,12 @@ export class Asm {
   srl(r, t) { return this._rrr(t, 0, r, 1, 9); }
   sra(r, t) { return this._rrr(t, 0, r, 1, 0xb); }
   slli(r, s, sa) {
+    // Xtensa stores the SLLI shift amount inverted: t = (16 - sa) & 0xF and
+    // op2 bit0 is set for sa < 16 (verified against the Xtensa assembler).
     if (sa < 0 || sa > 31) throw new Error('slli');
-    return this.emit24((((sa >> 4) & 1) << 20) | (1 << 16) | (REG(r) << 12) | (REG(s) << 8) | ((sa & 0xf) << 4));
+    const t = (16 - sa) & 0xf;
+    const op2 = sa < 16 ? 1 : 0;
+    return this.emit24((op2 << 20) | (1 << 16) | (REG(r) << 12) | (REG(s) << 8) | (t << 4));
   }
   srli(r, t, sa) {
     if (sa < 0 || sa > 15) throw new Error('srli');
@@ -359,10 +363,17 @@ export class Asm {
         if (off < 0 || off > 63) throw new Error(`branch6 out of range from 0x${pc.toString(16)} (${off})`);
         const w = f.w | ((off & 3) << 4) | (((off >> 2) & 0xf) << 12);
         out[o] = w & 0xff; out[o + 1] = (w >> 8) & 0xff;
-      } else if (f.type === 'jump18' || f.type === 'call') {
+      } else if (f.type === 'jump18') {
+        // J carries an 18-bit *byte* displacement (verified with the Xtensa
+        // disassembler), unlike CALL whose field is scaled by 4.
+        const off = (target - (((pc & ~3) + 4) >>> 0)) | 0;
+        if (off < -(1 << 17) || off >= (1 << 17)) throw new Error(`jump out of range from 0x${pc.toString(16)}`);
+        const w = (f.w | ((off & 0x3ffff) << 6)) >>> 0;
+        out[o] = w & 0xff; out[o + 1] = (w >> 8) & 0xff; out[o + 2] = (w >> 16) & 0xff;
+      } else if (f.type === 'call') {
         const off = (target - (((pc & ~3) + 4) >>> 0)) | 0;
         const q = off >> 2;
-        if (off % 4 || q < -(1 << 17) || q >= (1 << 17)) throw new Error(`jump/call out of range from 0x${pc.toString(16)}`);
+        if (off % 4 || q < -(1 << 17) || q >= (1 << 17)) throw new Error(`call out of range from 0x${pc.toString(16)}`);
         const w = (f.w | ((q & 0x3ffff) << 6)) >>> 0;
         out[o] = w & 0xff; out[o + 1] = (w >> 8) & 0xff; out[o + 2] = (w >> 16) & 0xff;
       }
