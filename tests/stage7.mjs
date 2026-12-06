@@ -99,11 +99,18 @@ test('a PSRAM-backed page is writable through the window', () => {
   assert.equal(soc.read32(0x3C280000) >>> 0, 0x12345678);
 });
 
-test('I-bus window uses the upper half of the MMU table', () => {
+test('one MMU table serves both the d-bus and the i-bus window', () => {
+  // ESP32-S3 has a single 512-entry table (DR_REG_MMU_TABLE, 0x600C5000).
+  // The entry is (vaddr & SOC_MMU_VADDR_MASK) >> 16 with SOC_MMU_VADDR_MASK =
+  // 0x1FFFFFF, so 0x42010000 and 0x3C010000 both translate through entry 1.
   const soc = new ESP32S3({});
   soc.flash[0x10000] = 0x5a;
-  soc.write32(0x600C5000 + (512 + 1) * 4, 1); // I-bus entry 1 → flash page 1
+  soc.write32(0x600C5000 + 1 * 4, 1); // entry 1 → flash page 1
   assert.equal(soc.read8(0x42010000), 0x5a);
+  assert.equal(soc.read8(0x3C010000), 0x5a);
+  // esp_mmu_vaddr_to_paddr() reads the same entry_id for an I-bus address.
+  const entryId = (0x42010000 & 0x1ffffff) >> 16;
+  assert.equal(soc.read32(0x600C5000 + entryId * 4) & 0x3fff, 1);
 });
 
 // ----------------------------------------------------- cross-core IPI path

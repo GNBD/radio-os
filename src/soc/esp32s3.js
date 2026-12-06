@@ -97,9 +97,10 @@ export class ESP32S3 {
     this.romStubs = new Map();
     this._installMmio();    this._installRomStubs();
 
-    // Cache MMU: 1024 x 4B entries live in a real table the firmware can
-    // program (0x600C5000).  D-bus uses entries 0..511, I-bus 512..1023.
-    this.mmuTable = new Uint32Array(2 * ESP32S3_MAP.MMU_ENTRY_NUM);
+    // Cache MMU: 512 x 4B entries live in a real table the firmware can program
+    // (0x600C5000).  The table is shared by the D-bus and I-bus windows: entry
+    // (vaddr & 0x1FFFFFF) >> 16 is the same entry for 0x3C... and 0x42....
+    this.mmuTable = new Uint32Array(ESP32S3_MAP.MMU_ENTRY_NUM);
     this.mmuTable.fill(ESP32S3_MAP.MMU_ENTRY_INVALID);
     this.psram = null; // 8 MB, allocated on first access
     this.extmemRegs = new Uint32Array(0x1000 / 4);
@@ -406,18 +407,15 @@ export class ESP32S3 {
         // Program MMU entries exactly like the bootloader does: one 64 KiB
         // page per entry, value = physical page number, valid = bit14 clear.
         const pages = Math.ceil(((seg.addr & 0xffff) + seg.len) / 0x10000);
-        const ibus = kind.startsWith('IROM');
-        const vbase = ibus ? ESP32S3_MAP.IROM_BASE : ESP32S3_MAP.DROM_BASE;
-        const tableOff = ibus ? ESP32S3_MAP.MMU_IBUS_OFFSET : ESP32S3_MAP.MMU_DBUS_OFFSET;
-        const idx0 = (seg.addr - vbase) >> 16;
+        const idx0 = (seg.addr & ESP32S3_MAP.MMU_VADDR_MASK) >> 16;
         const flashBase = flashOff + seg.fileOff;
         for (let i = 0; i < pages; i++) {
           const physPage = (flashBase >> 16) + i;
           const entry = physPage & ESP32S3_MAP.MMU_ENTRY_PAGE_MASK; // valid, flash
-          this.mmuTable[tableOff + idx0 + i] = entry;
+          this.mmuTable[idx0 + i] = entry;
         }
         rec.mappedPages = pages;
-        rec.mmuFirstEntry = this.mmuTable[tableOff + idx0] >>> 0;
+        rec.mmuFirstEntry = this.mmuTable[idx0] >>> 0;
       } else {
         // RAM segment: write through the bus so the D/I-bus alias and the
         // 32 KiB below the DIRAM alias are handled per byte.
@@ -689,7 +687,7 @@ export class ESP32S3 {
 
   _flashRead(addr, base, ibus) {
     const M = ESP32S3_MAP;
-    const idx = (ibus ? M.MMU_IBUS_OFFSET : M.MMU_DBUS_OFFSET) + ((addr - base) >> 16);
+    const idx = ((addr - base) >> 16) & (M.MMU_ENTRY_NUM - 1);
     const entry = this.mmuTable[idx] >>> 0;
     if (entry & M.MMU_ENTRY_INVALID) return 0xff;
     const paddr = ((entry & M.MMU_ENTRY_PAGE_MASK) * M.MMU_PAGE_SIZE) + (addr & 0xffff);
@@ -712,7 +710,7 @@ export class ESP32S3 {
   _extRead(addr, bus) {
     const M = ESP32S3_MAP;
     const base = bus ? M.IBUS_BASE : M.DBUS_BASE;
-    const idx = (bus ? M.MMU_IBUS_OFFSET : M.MMU_DBUS_OFFSET) + ((addr - base) >> 16);
+    const idx = ((addr - base) >> 16) & (M.MMU_ENTRY_NUM - 1);
     const entry = this.mmuTable[idx] >>> 0;
     if (entry & M.MMU_ENTRY_INVALID) return 0xff;
     const paddr = ((entry & M.MMU_ENTRY_PAGE_MASK) * M.MMU_PAGE_SIZE) + (addr & 0xffff);
@@ -727,7 +725,7 @@ export class ESP32S3 {
   _extWrite(addr, bus, v) {
     const M = ESP32S3_MAP;
     const base = bus ? M.IBUS_BASE : M.DBUS_BASE;
-    const idx = (bus ? M.MMU_IBUS_OFFSET : M.MMU_DBUS_OFFSET) + ((addr - base) >> 16);
+    const idx = ((addr - base) >> 16) & (M.MMU_ENTRY_NUM - 1);
     const entry = this.mmuTable[idx] >>> 0;
     if (entry & M.MMU_ENTRY_INVALID) return;
     if (!(entry & M.MMU_ENTRY_PSRAM)) return; // flash window is read-only
@@ -743,11 +741,11 @@ export class ESP32S3 {
     if (addr >= M.RTC_SLOW && addr < M.RTC_SLOW + M.RTC_SLOW_SIZE) return true;
     if (addr >= M.ROM_BASE && addr < M.ROM_BASE + M.ROM_SIZE) return true;
     if (addr >= M.DBUS_BASE && addr < M.DBUS_BASE + M.DBUS_SIZE) {
-      const e = this.mmuTable[M.MMU_DBUS_OFFSET + ((addr - M.DBUS_BASE) >> 16)] >>> 0;
+      const e = this.mmuTable[((addr - M.DBUS_BASE) >> 16) & (M.MMU_ENTRY_NUM - 1)] >>> 0;
       return !(e & M.MMU_ENTRY_INVALID);
     }
     if (addr >= M.IBUS_BASE && addr < M.IBUS_BASE + M.IBUS_SIZE) {
-      const e = this.mmuTable[M.MMU_IBUS_OFFSET + ((addr - M.IBUS_BASE) >> 16)] >>> 0;
+      const e = this.mmuTable[((addr - M.IBUS_BASE) >> 16) & (M.MMU_ENTRY_NUM - 1)] >>> 0;
       return !(e & M.MMU_ENTRY_INVALID);
     }
     return false;
@@ -778,7 +776,7 @@ export class ESP32S3 {
    */
   _flashWrite(addr, base, ibus, v) {
     const M = ESP32S3_MAP;
-    const idx = (ibus ? M.MMU_IBUS_OFFSET : M.MMU_DBUS_OFFSET) + ((addr - base) >> 16);
+    const idx = ((addr - base) >> 16) & (M.MMU_ENTRY_NUM - 1);
     const entry = this.mmuTable[idx] >>> 0;
     if (entry & M.MMU_ENTRY_INVALID) return;
     if (!(entry & M.MMU_ENTRY_PSRAM)) return; // flash window is read-only
@@ -840,8 +838,12 @@ export class ESP32S3 {
       write: (o, v) => this._extmemWrite(o, v),
     });
     this.mmio.set(P.MMU_TABLE >>> 12, {
-      read: (o) => this.mmuTable[(o >>> 2) & 1023] >>> 0,
-      write: (o, v) => { this.mmuTable[(o >>> 2) & 1023] = v >>> 0; },
+      // Only entries 0..511 exist (0x600C5000..0x600C5FFC).  A read above
+      // them is a reserved register, not an entry of a second bank.
+      read: (o) => ((o >>> 2) < this.mmuTable.length ? this.mmuTable[o >>> 2] >>> 0 : 0),
+      write: (o, v) => {
+        if ((o >>> 2) < this.mmuTable.length) this.mmuTable[o >>> 2] = v >>> 0;
+      },
     });
     // Tag tables (ITAG/DTAG) - the cache reads them from hardware; treat as RAM.
     for (const tag of [0x600c6000, 0x600c7000, 0x600c8000, 0x600c9000]) {
@@ -1739,8 +1741,12 @@ export class ESP32S3 {
     this.romStubs.set(0x40000660, () => 0); // uart_rx_one_char
     this.romStubs.set(0x4000066c, () => 0); // uart_rx_one_char_block
     this.romStubs.set(0x40000600, (cpu) => { // ets_delay_us
-      // Time has to move for the delay loops the boot code spins in: the
-      // system timer and the RTC counters are derived from the CPU clock.
+      // A delay parks the calling core until the SoC clock has moved on.  It
+      // must not add the delay to the clock itself: a core that polls
+      // ets_delay_us(1) in a loop would otherwise run the system timer (and
+      // every timeout in the firmware) hundreds of times faster than the work
+      // the other core is doing.  The clock advances with executed
+      // instructions; when both cores are parked, run() jumps to the wake time.
       const us = cpu.ar(2) >>> 0;
       if (us) cpu.cycles += Math.min(us, 100000) * this.cpuFreqMHz();
       return 0;

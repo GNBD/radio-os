@@ -21,9 +21,14 @@ import { describeImage } from '../src/soc/image.js';
 
 const args = process.argv.slice(2);
 let slotPaths = null;
+let forceApp = false;
 if (args[0] === '--slots') {
   slotPaths = { bootloader: args[1], partitions: args[2], app: args[3] };
   args.splice(0, 4);
+  // `--app`: boot the application directly even though a bootloader image is
+  // supplied.  The bootloader path is still the first stage, but the app path
+  // is the one that exercises esp_partition_mmap() against a real table.
+  if (args[0] === '--app') { forceApp = true; args.shift(); }
 }
 const fwPath = slotPaths ? '' : (args[0] || process.env.REAL_FW || '');
 const budget = Number(slotPaths ? args[0] : args[1]) || 3_000_000;
@@ -43,7 +48,7 @@ let report;
 if (slotPaths) {
   const rd = (p) => (p && fs.existsSync(p) ? new Uint8Array(fs.readFileSync(p)) : null);
   const slots = { bootloader: rd(slotPaths.bootloader), partitions: rd(slotPaths.partitions), app: rd(slotPaths.app) };
-  report = soc.loadFlashSlots({ ...slots, boot: slots.bootloader ? 'bootloader' : 'app' });
+  report = soc.loadFlashSlots({ ...slots, boot: (slots.bootloader && !forceApp) ? 'bootloader' : 'app' });
   mode = report.boot;
   console.log('  flash slots: ' + report.slots.map((s) => `${s.name}@0x${s.offset.toString(16)}(${s.size}B)`).join(' '));
 } else {

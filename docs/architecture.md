@@ -69,8 +69,15 @@ src/soc/image.js                    ← ESP 이미지 / 파티션 테이블 파�
     플래시 또는 PSRAM 페이지에서 읽기(쓰기는 PSRAM 매핑일 때만). `_extRead`/`_extWrite`.
   - `0x600FE000..` RTC fast RAM, `0x60000000..0x60100000` MMIO
     (블록별 모델 또는 일반 레지스터 뱅크)
-- **MMU**: `mmuTable[1024]` — D-bus 0..511, I-bus 512..1023.
+- **MMU**: `mmuTable[512]` — **실리콘과 같이 테이블 하나를 두 창이 공유**합니다.
+  엔트리 번호는 `(vaddr & SOC_MMU_VADDR_MASK) >> 16` 이고 `SOC_MMU_VADDR_MASK =
+  0x1FFFFFF` 이므로, `0x3C010000`(d-bus)과 `0x42010000`(i-bus)은 **같은 엔트리 1**로
+  번역됩니다. 레지스터는 `DR_REG_MMU_TABLE(0x600C5000)` 한 곳뿐이며(엔트리 0..511,
+  0x600C5800 이상은 예약), ESP-IDF의 `mmu_ll_read_entry`도 이 한 곳만 읽습니다.
   `MMU_ENTRY_INVALID = 1<<14`, `MMU_ENTRY_PSRAM = 1<<15`.
+  10단계 이전에는 ESP32(구형)처럼 d-bus 0..511 / i-bus 512..1023 두 뱅크를 두었고,
+  그래서 `esp_mmu_vaddr_to_paddr()`이 **실행 중인 IROM 페이지를 invalid로 보아**
+  `esp_partition_mmap`이 abort했습니다(README 10단계).
   창 안의 페이지는 **고정이 아닙니다**: 2차 부트로더는 512개 엔트리를 모두 무효로
   지우고 엔트리 511만 플래시 페이지 0에 매핑해 앱 헤더를 읽습니다. 7단계까지의
   고정 8MB DROM + 8MB PSRAM 창 모델은 이 매핑을 창 밖으로 밀어내 0을 읽었고,

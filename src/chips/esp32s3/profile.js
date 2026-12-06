@@ -35,13 +35,20 @@ export const ESP32S3_MAP = {
   ROM_DATA_SIZE: 0x40000,
   RTC_SLOW: 0x50000000,
   RTC_SLOW_SIZE: 0x2000,
-  MMU_ENTRY_NUM: 512, // per bus (D-bus entries 0..511, I-bus 512..1023)
+  // One MMU table, shared by both buses.  The S3 has no per-bus table: entry
+  // (vaddr & 0x1FFFFFF) >> 16 translates the 64 KiB page at the same linear
+  // offset of the D-bus (0x3C000000) and I-bus (0x42000000) windows alike
+  // (components/soc/esp32s3/include/soc/ext_mem_defs.h: SOC_MMU_VADDR_MASK is
+  // 0x1FFFFFF for both).  That is also what ESP-IDF's own MMU HAL reads and
+  // writes (mmu_ll_read_entry -> DR_REG_MMU_TABLE + entry_id*4), so a model with
+  // separate I/D banks makes esp_mmu_vaddr_to_paddr() see unmapped pages for
+  // code that is executing.
+  MMU_ENTRY_NUM: 512,
+  MMU_VADDR_MASK: 0x1ffffff,
   MMU_PAGE_SIZE: 0x10000,
   MMU_ENTRY_INVALID: 1 << 14,
   MMU_ENTRY_PSRAM: 1 << 15,
-  MMU_ENTRY_PAGE_MASK: 0x3fff,
-  MMU_DBUS_OFFSET: 0,
-  MMU_IBUS_OFFSET: 512,
+  MMU_ENTRY_PAGE_MASK: 0x3fff, // physical page number in the 1 GiB paddr space
 };
 
 /** Peripheral register blocks (addresses are the chip's, not the board's). */

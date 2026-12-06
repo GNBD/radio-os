@@ -57,7 +57,7 @@ python3 -m http.server 8000
 |---|---|---|
 | ESP32-S3 이미지 로더 | ✅ `0xE9` 헤더, 세그먼트, 체크섬, 확장 헤더, appended SHA-256, merged 파티션 테이블 | `tests/boot-test.mjs` |
 | Xtensa LX7 CPU | ✅ 정수 명령어 서브셋(24-bit + 16-bit 코드 밀도), **실제 윈도 레지스터 링(16×4)과 윈도 오버플로/언더플로 예외**, `LOOP`, MAP16(NSA/MIN/MAX), MUL32/DIV32, `S32C1I`, `L32E/S32E`(단일 레지스터), `SALTU`, `RSIL`, `RFE/RFI/RFWO/RFWU` | 202개 인코딩/디코딩 검사 + `tests/stage8.mjs` |
-| 메모리 | ✅ IRAM/DRAM(512 KiB alias), RTC slow, DROM `0x3C000000`·IROM `0x42000000` 64 KiB 페이지 MMU, 주변장치 MMIO | — |
+| 메모리 | ✅ IRAM/DRAM(512 KiB alias), RTC slow, DROM `0x3C000000`·IROM `0x42000000` 64 KiB 페이지 MMU(**512엔트리 테이블 하나를 두 창이 공유** — 실리콘과 동일), 주변장치 MMIO | `tests/stage10.mjs` |
 | UART0 | ✅ FIFO TX/RX, STATUS, INT 레지스터 | 샘플 부팅 로그 |
 | ST7789 | ✅ SPI2 **와** 병렬(i80) 두 경로의 명령 파서, CASET/RASET/RAMWR/MADCTL/INVON 등, 320×170 RGB565 프레임버퍼 → Canvas | 54,528픽셀 렌더 |
 | SI4732 | ✅ I2C0(주소 0x11/0x63) `POWER_UP`/`GET_REV`/`SET_PROPERTY`/`FM/AM_TUNE_FREQ`/`*_STATUS`/`GET_FREQ` 응답 | 보드에서 리비전·RSSI 읽음 |
@@ -68,10 +68,10 @@ python3 -m http.server 8000
 
 ### 실제 펌웨어로 확인한 결과 (정직한 범위)
 
-| 이미지 | 2단계 | 3단계 | 4단계 | 6단계 | 7단계 | 8단계 | 9단계 |
+| 이미지 | 2단계 | 3단계 | 4단계 | 6단계 | 7단계 | 8단계 | 9단계 | 10단계 |
 |---|---|---|---|---|---|---|
-| `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령 | 13,184 명령 | **20,530 명령**(CPU1 포함), UART 출력 전 abort — 이 이미지는 PSRAM 없이 빌드되어 부팅 경로가 다릅니다 | — | — |
-| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령 | 13,615 명령 | **CPU0 4,219,853 + CPU1 4,205,504 명령**, UART **1,398 B** | **CPU0 15,007,199 + CPU1 14,992,896 명령**(30M 예산), UART **3,507 B / 62줄**, `coexist`까지 통과 | **CPU0 4,804,446 + CPU1 4,790,080 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트에서 `break 1,0`(아래 참고) | **CPU0 4,820,676 + CPU1 4,802,345 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트가 user vector로 전달되어 ISR 수행 후 `ILLEGAL @0x403829EC` | **CPU0 15,007,470 + CPU1 14,992,832 명령**(30M 예산), UART **4,608 B / 50줄**, `main_task: Started on CPU0` → `Calling app_main()` → 앱 초기화(`eibi`)까지. 패널 0픽셀 |
+| `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령 | 13,184 명령 | **20,530 명령**(CPU1 포함), UART 출력 전 abort — 이 이미지는 PSRAM 없이 빌드되어 부팅 경로가 다릅니다 | — | — | — |
+| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령 | 13,615 명령 | **CPU0 4,219,853 + CPU1 4,205,504 명령**, UART **1,398 B** | **CPU0 15,007,199 + CPU1 14,992,896 명령**(30M 예산), UART **3,507 B / 62줄**, `coexist`까지 통과 | **CPU0 4,804,446 + CPU1 4,790,080 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트에서 `break 1,0`(아래 참고) | **CPU0 4,820,676 + CPU1 4,802,345 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트가 user vector로 전달되어 ISR 수행 후 `ILLEGAL @0x403829EC` | **CPU0 15,007,470 + CPU1 14,992,832 명령**(30M 예산), UART **4,608 B / 50줄**, `main_task: Started on CPU0` → `Calling app_main()` → 앱 초기화(`eibi`)까지. 패널 0픽셀 | **CPU0 15,007,470 + CPU1 14,992,832 명령**(파티션 테이블과 함께, 30M 예산), `esp_partition_mmap` 통과 → LittleFS 마운트/포맷 시도 후 `err 263`, `eibi` 실패 뒤 정지. 패널 0픽셀 |
 
 ### 5단계: 멀티 슬롯 플래싱과 `heap_init` 돌파
 
@@ -229,6 +229,54 @@ E (0) boot: load partition table error!
 배포된 `ats-mini-partitions-v4.bin`의 MD5 항목(`0x140`, `7b200265…`)은 **파일 앞 0x140바이트의 MD5와 일치**하고 우리 `Md5Context`도 그 값을 정확히 냅니다. 즉 남은 문제는 MD5 계산이 아니라 **부트로더가 호출한 ROM 주소(0x40001C5C/0x40001C68/0x40001C74)의 심볼 매핑**입니다(그 표의 주변 항목에 BLE LL 훅이 섞여 있어 신뢰도가 낮습니다). 다음 단계는 이 세 주소를 부트로더가 실제로 쓰는 `MD5Init/Update/Final`로 확정하는 것입니다.
 
 검증: `tests/stage9.mjs` — 부작용 없는 `RSIL`(윈도 오버플로가 나도 INTLEVEL 불변, 재실행 후에만 적용), 코어1의 `PS.WOE`·코어별 스택·`PRID`.
+
+### 10단계: MMU 테이블 통합 · `esp_partition_mmap` 돌파
+
+9단계가 남긴 마지막 정지점은 앱 자신의 로그였습니다.
+
+```
+W (30) esp_littlefs: mount failed,  (-84). formatting...
+E (30) mmap: esp_mmu_vaddr_to_paddr(812): vaddr isn't mapped
+```
+
+#### 원인: MMU 테이블을 버스별로 나눠 갖고 있었습니다
+
+ESP32-S3의 캐시 MMU는 **512엔트리 테이블 하나**이고, d-bus(`0x3C000000`)와 i-bus(`0x42000000`) 창이 **같은 엔트리**를 공유합니다. 엔트리 번호는 `(vaddr & SOC_MMU_VADDR_MASK) >> 16`, `SOC_MMU_VADDR_MASK = 0x1FFFFFF` (`components/soc/esp32s3/include/soc/ext_mem_defs.h`). ESP-IDF의 MMU HAL(`mmu_ll_read_entry`)도 `DR_REG_MMU_TABLE(0x600C5000) + entry*4` 한 곳만 읽습니다.
+
+에뮬레이터는 ESP32(구형)처럼 **d-bus 0..511 / i-bus 512..1023 두 뱅크**를 두고 있었습니다. 그래서 펌웨어가 실행 중인 IROM 페이지(`0x420BBF10` → 엔트리 11)를 `esp_mmu_vaddr_to_paddr`로 조회하면, HAL은 d-bus 뱅크(엔트리 11)를 읽고 **실행 중인 코드의 페이지가 invalid**로 보였습니다. `esp_partition_mmap`이 이 함수로 매핑을 확인하는 순간 abort했습니다.
+
+| # | 고친 것 | 고친 곳 |
+|---|---|---|
+| 1 | MMU 테이블을 **512엔트리 하나**로 (d-bus/i-bus 공유) | `src/chips/esp32s3/profile.js`, `src/soc/esp32s3.js` |
+| 2 | 창 읽기/쓰기·`isBacked`가 `((addr-base)>>16)` 엔트리 하나만 보도록 | `src/soc/esp32s3.js` (`_extRead`/`_extWrite`/`_flashRead`/`_flashWrite`) |
+| 3 | 이미지 로더의 DROM/IROM 페이지 seeding을 `(seg.addr & 0x1FFFFFF)>>16`로 | `src/soc/esp32s3.js` (`_loadAppImage`) |
+| 4 | `0x600C5000` MMIO는 엔트리 0..511만 (그 위는 예약 — 두 번째 뱅크 없음) | `src/soc/esp32s3.js` (`_installMmio`) |
+
+#### 10단계 실기 `.bin` 결과 (정직한 범위)
+
+**앱 + 실제 파티션 테이블**(`loadFlashSlots({ partitions, app, boot: 'app' })`, 30,000,000 명령 예산):
+
+- **CPU0 15,007,470 + CPU1 14,992,832 명령**(9단계와 동일), trap 없음, UART **4,607 B**.
+- `esp_mmu_vaddr_to_paddr` 오류가 **사라졌습니다**. LittleFS가 파티션을 찾고 마운트를 시도한 뒤(플래시가 비어 있어 `Corrupted dir pair`), 포맷을 시도합니다:
+
+```
+W (30) esp_littlefs: mount failed,  (-84). formatting...
+E (30) esp_littlefs: failed to erase addr 00000000, size 00001000, err 263   ← 0x107 ESP_ERR_TIMEOUT
+E (30) esp_littlefs: Failed to format filesystem
+W (30) eibi: LittleFS mount failed: UNKNOWN ERROR
+```
+
+- 그 뒤 CPU0은 `0x42063D6E` 계열(힙/리스트 순회로 보이는 루프)에서 예산을 다 씁니다. **패널 0픽셀, 엔코더 0회** → 지시대로 **`downloads/ats-mini-emulator-phase10.png`는 만들지 않았습니다**(그린 픽셀이 없음).
+- 남은 관문 ① **SPI 플래시 소거/쓰기**: 소거 명령(`0x20`)이 나가기 전에 드라이버가 상태 레지스터(`0x05`)를 **20,004회** 폴링하고 `ESP_ERR_TIMEOUT`으로 포기합니다. 플래시 상태/소거 모델이 다음 작업입니다. ② NVS도 같은 이유로 초기화에 실패합니다(`W main: NVS init failed`). ③ LittleFS 실패 뒤 앱이 들어가는 힙 경로.
+- 2차 부트로더의 파티션 MD5 문제(9단계)는 그대로입니다(이번 단계에서는 미착수).
+
+앱+파티션 테이블 경로를 저장소 도구로 재현하려면 `--app`을 붙입니다:
+
+```bash
+node tests/real-firmware-boot.mjs --slots bm/ats-mini-bootloader-v4.bin bm/ats-mini-partitions-v4.bin <app.bin> --app 30000000
+```
+
+검증: `tests/stage10.mjs` — 테이블이 512엔트리 하나인지, 두 창이 같은 엔트리로 번역되는지, 실행 중인 i-bus 주소가 `DR_REG_MMU_TABLE` 조회로 올바른 paddr로 풀리는지, 이미지 로더가 DROM/IROM을 같은 테이블에 심는지(15검사).
 
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
 
@@ -414,7 +462,7 @@ ROM 주소는 ESP-IDF `esp32s3.rom.ld`·`esp32s3.rom.libc.ld`의 실제 주소�
 - **인터럽트는 1단계(레벨1)만** — `INTENABLE`/`INTERRUPT`/`INTCLEAR`, `PS.INTLEVEL`, 벡터(`VECBASE+0x300`)·`RFE`/`RFI`를 구현했고 SYSTIMER·TIMG0 알람을 CPU 인터럽트로 올립니다. 6단계에서 `_xtos_ints_on/off`·`xthal_get/set_ccompare`·`xthal_get_ccount`·`xthal_set_intclear` ROM 스텁, CCOMPARE 코어 타이머 인터럽트, 레벨 소스 추적(`_setLevelSource`)을 연결했고, 7단계에서 **코어 간 IPI**(`SYSTEM_CPU_INTR_FROM_CPU_0..3` → 매트릭스 소스 79..82)를 넣었습니다. 다만 앱의 레벨1 벡터 슬롯이 `break 1,0`으로 끝나 실제 핸들러 설치 경로는 아직 모델링하지 못했습니다(README 7단계 참고). 다중 레벨·NMI·디버그 예외는 없습니다.
 - **외부 메모리 창은 실제와 같은 32MB** — d-bus `0x3C000000`·I-bus `0x42000000` 각 512 × 64KB, 엔트리 단위로 플래시/PSRAM 페이지가 번역됩니다. 플래시는 16MB(W25Q128) 한 벌, PSRAM은 8MB 배열입니다.
 - **윈도우는 슬라이딩** — 실리콘의 16윈도우 링 + `WindowOverflow/Underflow` 벡터 대신 윈도우 베이스를 단조 증가시키고 레지스터 파일을 늘립니다(호출자가 덮어써지지 않음). `ROTW`/`RSR.WINDOWBASE`를 쓰는 스필 벡터는 실행되지 않습니다.
-- **ESP-IDF 완전 부팅은 아직** — 6단계에서 `heap_init` → `esp_flash_init`(`detected chip: generic`, `flash io: qio`) → `efuse` → `sleep_gpio` → `coexist`까지 지나갑니다. 그 다음에서 멈추는 원인은 ① **코어 간 IPI와 틱 소스가 없어 CPU1이 CPU0 소유 태스크(ipc0)를 실행하다 `assert failed: ipc_task esp_ipc.c:56`로 정지** ② 외부 메모리 창이 **32MB d-bus 창(엔트리 단위 flash/PSRAM)** 이 아니라 8MB DROM + 고정 PSRAM으로 모델링되어 **2차 부트로더가 앱 이미지 헤더를 읽지 못함**(`mismatch chip ID, expected 9, found 0`)입니다(README "6단계에서 아직 막힌 것" 참고).
+- **ESP-IDF 완전 부팅은 아직** — 10단계 기준으로 실기 `GNBD_miniradio_1.2.33_app.bin`은 `app_main`에 들어가 NVS·LittleFS 초기화까지 갑니다. 화면까지 남은 두 관문: ① **SPI 플래시 소거/쓰기** — 소거 명령 전에 상태 레지스터를 20,004회 폴링한 뒤 `ESP_ERR_TIMEOUT`(0x107)으로 포기합니다(파티션 포맷·NVS 저장이 모두 이 경로). ② LittleFS 실패 뒤 앱이 들어가는 힙/리스트 순회 경로. `esp_partition_mmap`(MMU)은 10단계에서 통과했습니다.
 - **병렬 LCD 검증 범위** — `LCD_CAM`+`GDMA` 경로는 이 저장소가 생성한 샘플 펌웨어로 검증했습니다(실기 `.bin`은 아직 그 지점에 도달하지 못함). RGB/YUV 변환, 카메라, AFIFO 백프레셔는 모델링하지 않습니다.
 - **Xtensa 확장 미구현** — 부동소수점, MAC16, ESP32-S3 벡터(`ee.*`) 명령은 만나면 `Illegal instruction`으로 정지하고 PC/명령/이유를 표시합니다.
 - **Wi-Fi/BLE는 드라이버가 아님** — UI가 조작하는 가상 상태 머신이며, 펌웨어는 `0x600A0000` 가상 제어 블록으로 켜고 끌 수만 있습니다.
