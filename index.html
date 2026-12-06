@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ATS-Mini Web Emulator — stage 1</title>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<header>
+  <h1>ATS-Mini Web Emulator</h1>
+  <span class="stage">stage 1 · Xtensa LX7 · ST7789 · SI4732</span>
+  <span class="spacer"></span>
+  <span id="clock" class="muted">—</span>
+</header>
+
+<main>
+  <!-- ============================ device ============================ -->
+  <section class="device" aria-label="ATS-Mini device">
+    <div class="bezel">
+      <canvas id="lcd" width="320" height="170"></canvas>
+      <div class="lcd-glow"></div>
+    </div>
+    <div class="controls">
+      <div class="encoder" id="encoder" tabindex="0" role="slider" aria-label="rotary encoder">
+        <div class="knob" id="knob"></div>
+        <div class="encoder-label">VOL / TUNE</div>
+      </div>
+      <div class="buttons">
+        <button id="btn-reset" class="btn">RESET</button>
+        <button id="btn-boot" class="btn primary">BOOT SAMPLE</button>
+        <div class="leds">
+          <span class="led" id="led-run"></span><label>run</label>
+          <span class="led" id="led-lcd"></span><label>lcd</label>
+          <span class="led" id="led-i2c"></span><label>i2c</label>
+        </div>
+      </div>
+    </div>
+    <div class="drop" id="drop">
+      <strong>.bin 을 여기로 끌어다 놓기</strong>
+      <span class="muted">Merged 이미지 또는 App 이미지 (오프셋 지정)</span>
+      <div class="drop-row">
+        <input type="file" id="file" accept=".bin,application/octet-stream" hidden />
+        <button class="btn" id="btn-file">파일 선택</button>
+        <label class="muted">App 오프셋
+          <input id="offset" type="text" value="0x0" size="8" />
+        </label>
+      </div>
+      <div id="load-status" class="muted small"></div>
+    </div>
+  </section>
+
+  <!-- ============================ panels ============================ -->
+  <section class="panels">
+    <div class="panel">
+      <h2>CPU</h2>
+      <div class="grid2">
+        <div>PC</div><div id="cpu-pc" class="mono">0x00000000</div>
+        <div>WindowBase</div><div id="cpu-wb" class="mono">0</div>
+        <div>PS / CALLINC</div><div id="cpu-ps" class="mono">0</div>
+        <div>사이클 / 명령</div><div id="cpu-cycles" class="mono">0 / 0</div>
+        <div>마지막 명령</div><div id="cpu-insn" class="mono ellipsis">—</div>
+      </div>
+      <div class="regs" id="regs"></div>
+      <div id="halt" class="halt hidden"></div>
+    </div>
+
+    <div class="panel wide">
+      <h2>UART0 콘솔 <button class="mini" id="btn-clear">clear</button></h2>
+      <pre id="uart" class="console"></pre>
+    </div>
+
+    <div class="panel">
+      <h2>가상 SI4732 <span class="muted small" id="si-state">off</span></h2>
+      <div class="grid2">
+        <div>모드</div><div id="si-func" class="mono">FM</div>
+        <div>주파수</div><div id="si-freq" class="mono">—</div>
+        <div>RSSI / SNR</div><div id="si-signal" class="mono">—</div>
+        <div>마지막 명령</div><div id="si-last" class="mono ellipsis">—</div>
+      </div>
+      <div class="row">
+        <span class="muted small">오디오 소스</span>
+      </div>
+      <div class="chips" id="audio-chips">
+        <button class="chip" data-audio="broadcast">FM 방송</button>
+        <button class="chip" data-audio="cw">CW</button>
+        <button class="chip" data-audio="rtty">RTTY</button>
+        <button class="chip" data-audio="sstv">SSTV</button>
+        <button class="chip" data-audio="mp3">MP3</button>
+        <button class="chip" data-audio="off">끔</button>
+      </div>
+      <input type="range" id="volume" min="0" max="100" value="15" />
+      <input type="file" id="mp3file" accept="audio/*" hidden />
+      <div class="muted small" id="audio-note">브라우저 오디오는 “BOOT SAMPLE” 또는 소스 선택 후 시작됩니다.</div>
+    </div>
+
+    <div class="panel">
+      <h2>가상 무선</h2>
+      <div class="grid2">
+        <div>Wi-Fi</div><div id="wifi-state" class="mono">off</div>
+        <div>SSID / IP</div><div id="wifi-ssid" class="mono ellipsis">—</div>
+        <div>BLE</div><div id="ble-state" class="mono">off</div>
+      </div>
+      <div class="chips">
+        <button class="chip" id="wifi-toggle">Wi-Fi 켬/끔</button>
+        <button class="chip" id="wifi-scan">스캔</button>
+        <button class="chip" id="wifi-connect">연결</button>
+        <button class="chip" id="ble-toggle">BLE 켬/끔</button>
+        <button class="chip" id="ble-adv">광고 켬/끔</button>
+      </div>
+      <ul class="aplist" id="aplist"></ul>
+    </div>
+
+    <div class="panel wide">
+      <h2>커스텀 핀맵 · 블록2 입력</h2>
+      <div class="row">
+        <label>프리셋
+          <select id="preset">
+            <option value="v3">ATS-Mini V3</option>
+            <option value="v4">ATS-Mini V4</option>
+            <option value="custom">Custom (block 2)</option>
+          </select>
+        </label>
+        <label>오디오 입력
+          <select id="audio-mode">
+            <option value="i2s">I2S (BCK/WS/DIN)</option>
+            <option value="adc">ADC 마이크 (GPIO11)</option>
+            <option value="none">사용 안 함</option>
+          </select>
+        </label>
+        <button class="btn" id="btn-pin-save">적용 / 저장</button>
+      </div>
+      <div class="pinmap" id="pinmap"></div>
+      <div class="muted small">값을 바꾸면 가상 SPI/I2C/엔코더가 그 GPIO를 따라갑니다 (localStorage 저장).</div>
+    </div>
+
+    <div class="panel wide">
+      <h2>주변장치 / 로그</h2>
+      <div class="grid3">
+        <div>LCD 픽셀</div><div id="lcd-pixels" class="mono">0</div>
+        <div>SPI 트랜잭션</div><div id="spi-count" class="mono">0</div>
+        <div>MMIO 쓰기</div><div id="mmio-count" class="mono">0</div>
+      </div>
+      <ul class="log" id="log"></ul>
+    </div>
+  </section>
+</main>
+
+<footer class="muted small">
+  edu/demo build · 실행되는 코드는 .bin 안의 실제 Xtensa LX7 명령어입니다 · Wi-Fi/BLE는 가상 상태 머신입니다
+</footer>
+
+<script type="module" src="src/main.js"></script>
+</body>
+</html>

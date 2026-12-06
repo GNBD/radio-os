@@ -1,0 +1,14 @@
+{
+  "name": "ats-mini-web-emulator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "ATS-Mini (ESP32-S3 + SI4732) web emulator - stage 1: Xtensa LX7, ST7789, virtual SI4732",
+  "scripts": {
+    "test": "node tests/unit-encoding.mjs && node tests/boot-test.mjs",
+    "test:encoding": "node tests/unit-encoding.mjs",
+    "test:boot": "node tests/boot-test.mjs",
+    "serve": "python3 -m http.server 8000",
+    "frame": "node tools/frame-dump.mjs frame.ppm"
+  }
+}
