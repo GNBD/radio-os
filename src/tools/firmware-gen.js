@@ -357,9 +357,9 @@ export function buildSampleFirmware() {
   A.s32i('a3', 'a6', 0x20);              // IN_LINK (channel 0)
   ldw('a7', 0x60041000);                 // LCD_CAM
   set32('a5', 0x2c);                     // RAMWR command phase
-  A.s32i('a5', 'a7', 0x04);              // LCD_CMD
-  set32('a5', 1 << 24);                  // LCD_LCD_START
-  A.s32i('a5', 'a7', 0x18);              // LCD_USER -> runs the transfer
+  A.s32i('a5', 'a7', 0x28);              // LCD_CMD_VAL (0x28)
+  set32('a5', (1 << 27) | (1 << 26) | (1 << 24)); // START | CMD | DOUT
+  A.s32i('a5', 'a7', 0x14);              // LCD_USER -> runs the transfer
   epilogue(32);
 
   A.align(4);

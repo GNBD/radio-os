@@ -930,6 +930,22 @@ export class ESP32S3 {
       read: (o) => this.lcdCam.readGdma(o),
       write: (o, v) => this.lcdCam.writeGdma(o, v),
     });
+    // RNG (0x60035000): esp_random() polls RNG_DATA_REG (0x7c) until the word
+    // changes, with a CCOUNT timeout that costs about a billion cycles in the
+    // emulator.  A deterministic LCG keeps the boot moving and keeps runs
+    // reproducible; the value is never 0 so the "valid" test passes at once.
+    this.rngState = 0x2545f491;
+    this.rngRegs = new Uint32Array(0x100 / 4);
+    this.mmio.set(P.RNG >>> 12, {
+      read: (o) => {
+        if (o === 0x7c) {
+          this.rngState = (Math.imul(this.rngState, 1664525) + 1013904223) >>> 0;
+          return this.rngState || 0x6d2b79f5;
+        }
+        return this.rngRegs[o >>> 2] >>> 0;
+      },
+      write: (o, v) => { this.rngRegs[o >>> 2] = v >>> 0; },
+    });
     // TIMG0: timer group with the RTC calibration block the clock init polls.
     this.mmio.set(P.TIMG0 >>> 12, {
       read: (o) => this._timgRead(o),
@@ -2698,7 +2714,13 @@ export class ESP32S3 {
       cpu.setAr(2, Number(u & 0xffffffffn) >>> 0);
       cpu.setAr(3, Number((u >> 32n) & 0xffffffffn) >>> 0);
     };
-    const sh = (cpu, f) => { put(cpu, f(u64(cpu.ar(2), cpu.ar(3)), cpu.ar(4) & 63)); return undefined; };
+    // The shift count must be a BigInt: `bigint >> number` throws, and the ROM
+    // stub wrapper swallows stub exceptions (see beforeStep), so the old
+    // version returned 0 for every 64-bit shift.  That silently broke
+    // `mask & (1ULL << gpio_num)` in ledc_channel_config: GPIO 38 read as an
+    // invalid output pin and display_init() stopped at the backlight.
+    const sh = (cpu, f) => { put(cpu, f(u64(cpu.ar(2), cpu.ar(3)), BigInt(cpu.ar(4) & 63))); return undefined; };
+    this.stubErrors = 0;
 
     this.romStub('__udivdi3', (cpu) => {
       const b = u64(cpu.ar(4), cpu.ar(5));
@@ -2867,6 +2889,10 @@ export class ESP32S3 {
       try {
         ret = stub ? stub(cpu) : 0;
       } catch (e) {
+        // Count it: a stub that throws used to be indistinguishable from one
+        // that returned 0, which hid the 64-bit shift bug for whole stages.
+        this.stubErrors = (this.stubErrors || 0) + 1;
+        this.lastStubError = { pc, name: ROM_SYMBOLS[pc] || 'unknown', message: e && e.message };
         ret = 0;
       }
       const ra = cpu.ar(0);

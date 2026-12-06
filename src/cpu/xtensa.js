@@ -104,6 +104,12 @@ export class XtensaCPU {
     this.freeWindows = 3; // consecutive free windows after the current one (0..3)
     this.sregs = new Uint32Array(256);
     this.userRegs = new Uint32Array(256); // RUR/WUR user registers (THREADPTR, FCR…)
+    // Floating-point option (Xtensa single precision): h[0..15] are the FP
+    // registers as raw bits; the Float32Array aliases the same buffer so WFR /
+    // RFR move bits and the arithmetic reads/writes IEEE singles.
+    this.fregs = new Uint32Array(16);
+    this.fbits = new Float32Array(this.fregs.buffer);
+    this.bregs = new Uint32Array(16); // BOOLEAN registers used by BF/BT
     this.sregs[SREG.PS] = 0;
     this.sregs[SREG.SAR] = 0;
     this.sregs[SREG.LBEG] = 0;
@@ -138,6 +144,9 @@ export class XtensaCPU {
     this.sregs.fill(0);
     this.sregs[SREG.PS] = 0;
     this.sregs[SREG.PRID] = 0;
+    this.fregs.fill(0);
+    this.bregs.fill(0);
+    this.userRegs.fill(0);
     this.cycles = 0;
     this.insns = 0;
     this.halted = false;
@@ -389,9 +398,17 @@ export class XtensaCPU {
     // from (PS.CALLINC is only valid until the callee's ENTRY), so nested
     // windowed calls depend on it.  The window itself rotates in ENTRY.
     const incN = inc; // 0..3
-    // CALL0 has no window increment: it stores the plain return address.
+    // CALL0 has no window increment: it stores the plain return address and,
+    // per the ISA ("CALL0 does not communicate a window increment"; QEMU's
+    // translate_call0 likewise never touches PS), it leaves PS.CALLINC alone.
+    // Clearing it here broke the windowed ABI's first frame: ESP-IDF's
+    // UserExceptionVector runs `call0 _xt_user_exc`, so a level-1 interrupt
+    // taken just before a task's first `entry` (PS.CALLINC=1 from the frame)
+    // saved PS=0x40021 into the frame, and the resumed `entry a1, 48` rotated
+    // by zero blocks: ipc_task read its argument as 0 and tripped
+    // `assert(cpuid == xPortGetCoreID())`.
     this.setAr(incN * 4, incN ? (((incN << 30) | (retAddr & 0x3fffffff))) >>> 0 : (retAddr >>> 0));
-    this.sregs[SREG.PS] = (this.sregs[SREG.PS] & ~PS_CALLINC) | (incN << PS_CALLINC_SHIFT);
+    if (incN) this.sregs[SREG.PS] = (this.sregs[SREG.PS] & ~PS_CALLINC) | (incN << PS_CALLINC_SHIFT);
     this.pc = target >>> 0;
   }
 
@@ -552,6 +569,126 @@ export class XtensaCPU {
     this.sregs[SREG.PS] = (this.sregs[SREG.PS] & ~PS_EXCM) >>> 0;
     this.pc = this.sregs[SREG.EPC1] >>> 0;
     this._updateBlkMask();
+  }
+
+  // ---- floating point (Xtensa FP option, single precision) ------------
+  fr(i) { return this.fbits[i & 15]; }
+  frBits(i) { return this.fregs[i & 15]; }
+  setFrBits(i, v) { this.fregs[i & 15] = v >>> 0; }
+  setFf(i, v) { this.fbits[i & 15] = Math.fround(v); }
+
+  /** FCR rounding mode: 0 nearest-even, 1 toward zero, 2 -inf, 3 +inf. */
+  fpRound(x) {
+    const mode = this.userRegs[232] & 3; // FCR.RM
+    switch (mode) {
+      case 1: return Math.trunc(x);
+      case 2: return Math.floor(x);
+      case 3: return Math.ceil(x);
+      default: {
+        // round half to even, the hardware default
+        const r = Math.round(x);
+        if (Math.abs(x - Math.trunc(x)) === 0.5 && r % 2 !== 0) return r - Math.sign(x);
+        return r;
+      }
+    }
+  }
+
+  /**
+   * FP instructions.  All of them live in the RRR format (op0=0):
+   *   op1=0xA  arithmetic/convert          op1=0xB  compare / conditional move
+   * Field use was checked with the Xtensa assembler (see tests/stage17.mjs):
+   *   ADD/SUB/MUL/MADD/MSUB.S  r=dst f, s=f, t=f
+   *   MOV/ABS/NEG.S, WFR, RFR r=dst, s=src, t=sub-opcode
+   *   FLOAT/UFLOAT.S           r=dst f, s=src a, t=fraction bits
+   *   TRUNC/ROUND/FLOOR/CEIL   r=dst a, s=src f, t=fraction bits
+   */
+  execFP(W, pc, f) {
+    const { t, s, r, op1, op2 } = f;
+    if (op1 === 0xb) {
+      switch (op2) {
+        case 0x2: case 0x4: case 0x6: case 0x1: { // OEQ / OLT / OLE / UN .S
+          const a = this.frBits(s), b = this.frBits(t);
+          const x = new Float32Array(new Uint32Array([a]).buffer)[0];
+          const y = new Float32Array(new Uint32Array([b]).buffer)[0];
+          let v;
+          if (op2 === 0x2) v = x === y;
+          else if (op2 === 0x4) v = x < y;
+          else if (op2 === 0x6) v = x <= y;
+          else v = Number.isNaN(x) || Number.isNaN(y);
+          this.bregs[r & 15] = v ? 1 : 0;
+          this.lastInsn = `${op2 === 2 ? 'oeq.s' : op2 === 4 ? 'olt.s' : op2 === 6 ? 'ole.s' : 'un.s'} b${r}, f${s}, f${t}`;
+          return 1;
+        }
+        case 0x8: case 0x9: case 0xa: case 0xb: { // MOVEQZ/MOVNEZ/MOVLTZ/MOVGEZ .S
+          const v = this.ar(t) | 0;
+          const take = op2 === 8 ? v === 0 : op2 === 9 ? v !== 0 : op2 === 0xa ? v < 0 : v >= 0;
+          if (take) this.fregs[r & 15] = this.fregs[s & 15];
+          this.lastInsn = `mov${op2 === 8 ? 'eqz' : op2 === 9 ? 'nez' : op2 === 0xa ? 'ltz' : 'gez'}.s f${r}, f${s}, a${t}`;
+          return 1;
+        }
+        case 0xc: case 0xd: { // MOVF / MOVT .S
+          const b = this.bregs[t & 15];
+          if (op2 === 0xc ? b === 0 : b !== 0) this.fregs[r & 15] = this.fregs[s & 15];
+          this.lastInsn = `${op2 === 0xc ? 'movf' : 'movt'}.s f${r}, f${s}, b${t}`;
+          return 1;
+        }
+        default: return this.illegal(W, pc);
+      }
+    }
+    switch (op2) {
+      case 0x0: this.setFf(r, this.fr(s) + this.fr(t)); this.lastInsn = `add.s f${r}, f${s}, f${t}`; return 1;
+      case 0x1: this.setFf(r, this.fr(s) - this.fr(t)); this.lastInsn = `sub.s f${r}, f${s}, f${t}`; return 3;
+      case 0x2: this.setFf(r, this.fr(s) * this.fr(t)); this.lastInsn = `mul.s f${r}, f${s}, f${t}`; return 2;
+      case 0x4: this.setFf(r, Math.fround(Math.fround(this.fr(s) * this.fr(t)) + this.fr(r))); this.lastInsn = `madd.s f${r}, f${s}, f${t}`; return 4;
+      case 0x5: this.setFf(r, Math.fround(Math.fround(this.fr(s) * this.fr(t)) - this.fr(r))); this.lastInsn = `msub.s f${r}, f${s}, f${t}`; return 4;
+      case 0x8: { // ROUND.S a[r] = round(f[s] * 2^t)
+        this.setAr(r, this.fpRound(this.fr(s) * Math.pow(2, t)) >>> 0);
+        this.lastInsn = `round.s a${r}, f${s}, ${t}`;
+        return 1;
+      }
+      case 0x9: { // TRUNC.S
+        this.setAr(r, Math.trunc(this.fr(s) * Math.pow(2, t)) >>> 0);
+        this.lastInsn = `trunc.s a${r}, f${s}, ${t}`;
+        return 1;
+      }
+      case 0xa: { // FLOOR.S
+        this.setAr(r, Math.floor(this.fr(s) * Math.pow(2, t)) >>> 0);
+        this.lastInsn = `floor.s a${r}, f${s}, ${t}`;
+        return 1;
+      }
+      case 0xb: { // CEIL.S
+        this.setAr(r, Math.ceil(this.fr(s) * Math.pow(2, t)) >>> 0);
+        this.lastInsn = `ceil.s a${r}, f${s}, ${t}`;
+        return 1;
+      }
+      case 0xc: { // FLOAT.S f[r] = (signed a[s]) / 2^t
+        this.setFf(r, (this.ar(s) | 0) / Math.pow(2, t));
+        this.lastInsn = `float.s f${r}, a${s}, ${t}`;
+        return 1;
+      }
+      case 0xd: { // UFLOAT.S
+        this.setFf(r, (this.ar(s) >>> 0) / Math.pow(2, t));
+        this.lastInsn = `ufloat.s f${r}, a${s}, ${t}`;
+        return 1;
+      }
+      case 0xe: { // UTRUNC.S
+        const x = this.fr(s) * Math.pow(2, t);
+        this.setAr(r, (x <= 0 ? 0 : Math.trunc(x)) >>> 0);
+        this.lastInsn = `utrunc.s a${r}, f${s}, ${t}`;
+        return 1;
+      }
+      case 0xf: {
+        switch (t) {
+          case 0x0: this.fregs[r & 15] = this.fregs[s & 15]; this.lastInsn = `mov.s f${r}, f${s}`; return 1;
+          case 0x1: this.setFrBits(r, this.frBits(s) & 0x7fffffff); this.lastInsn = `abs.s f${r}, f${s}`; return 1;
+          case 0x6: this.setFrBits(r, this.frBits(s) ^ 0x80000000); this.lastInsn = `neg.s f${r}, f${s}`; return 1;
+          case 0x4: this.setAr(r, this.fregs[s & 15]); this.lastInsn = `rfr a${r}, f${s}`; return 1;
+          case 0x5: this.fregs[r & 15] = this.ar(s); this.lastInsn = `wfr f${r}, a${s}`; return 1;
+          default: return this.illegal(W, pc);
+        }
+      }
+      default: return this.illegal(W, pc);
+    }
   }
 
   illegal(W, pc) {
@@ -777,6 +914,27 @@ export class XtensaCPU {
             return this.illegal(W, pc);
         }
       }
+      case 0x3: { // LSAI: LSI / SSI -- one FP register at a[s]+offset
+        // The displacement is a 5-bit field {op2[0], op1[3:0]} scaled by 4
+        // (0..124), checked with the assembler: `lsi f0, a2, 116` encodes
+        // op1=0xd, op2[0]=1.  Using only op1 wrapped every offset >= 64 back
+        // by 64 bytes, so the float stores that initialise a panel config
+        // landed on the function-pointer table 64 bytes below and LGFX called
+        // 85.0f as a function.
+        const off = ((((op2 & 1) << 4) | op1) << 2);
+        const addr = (this.ar(s) + off) >>> 0;
+        if (r === 0) {
+          this.setFrBits(t, this.read32(addr));
+          this.lastInsn = `lsi f${t}, a${s}, ${off}`;
+          return 2;
+        }
+        if (r === 4) {
+          this.write32(addr, this.frBits(t));
+          this.lastInsn = `ssi f${t}, a${s}, ${off}`;
+          return 2;
+        }
+        return this.illegal(W, pc);
+      }
       case 0x5: { // CALLn
         const inc = (W >> 4) & 3;
         const off = s18(W >> 6) << 2;
@@ -835,6 +993,8 @@ export class XtensaCPU {
 
   exec24_op0(W, pc, f) {
     const { t, s, r, op1, op2 } = f;
+    // ---- floating point (op1=0xA arithmetic, op1=0xB compare/move) ----
+    if (op1 === 0xa || op1 === 0xb) return this.execFP(W, pc, f);
     // ---- CALLX / RET / RETW / JX / special zero-op1 group ----
     if (op1 === 0 && op2 === 0) {
       const m = (W >> 6) & 3;
@@ -1007,9 +1167,14 @@ export class XtensaCPU {
         case 0xa: this.setAr(r, ((sv << 2) + tv) >>> 0); this.lastInsn = `addx4 a${r}, a${s}, a${t}`; return 1;
         case 0xb: this.setAr(r, ((sv << 3) + tv) >>> 0); this.lastInsn = `addx8 a${r}, a${s}, a${t}`; return 1;
         case 0xc: this.setAr(r, (sv - tv) >>> 0); this.lastInsn = `sub a${r}, a${s}, a${t}`; return 1;
-        case 0xd: this.setAr(r, (tv - (sv << 1)) >>> 0); this.lastInsn = `subx2 a${r}, a${s}, a${t}`; return 1;
-        case 0xe: this.setAr(r, (tv - (sv << 2)) >>> 0); this.lastInsn = `subx4 a${r}, a${s}, a${t}`; return 1;
-        case 0xf: this.setAr(r, (tv - (sv << 3)) >>> 0); this.lastInsn = `subx8 a${r}, a${s}, a${t}`; return 1;
+        // SUBX2/4/8 shift the *S* operand and subtract *T* (Cadence ISA
+        // summary: AR[r] ← (AR[s]<<n) − AR[t]; LLVM's SUBX patterns agree).
+        // The operands were swapped here, which turned GCC's `x*7` idiom
+        // `subx8 a,a,a` into -7x: esp_random()'s 254*7-cycle entropy window
+        // became 0xFFFFF90E cycles and the boot sat in that loop for good.
+        case 0xd: this.setAr(r, ((sv << 1) - tv) >>> 0); this.lastInsn = `subx2 a${r}, a${s}, a${t}`; return 1;
+        case 0xe: this.setAr(r, ((sv << 2) - tv) >>> 0); this.lastInsn = `subx4 a${r}, a${s}, a${t}`; return 1;
+        case 0xf: this.setAr(r, ((sv << 3) - tv) >>> 0); this.lastInsn = `subx8 a${r}, a${s}, a${t}`; return 1;
         case 4: { // SSL / SSR / SSA8L / SSAI
           // SAR is a 6-bit register whose value is *not* the shift amount the
           // programmer wrote: SSL stores 32 - s (so SLL can shift left by
@@ -1020,6 +1185,14 @@ export class XtensaCPU {
           if (r === 1) { this.sregs[SREG.SAR] = (32 - (sv & 31)) & 63; this.lastInsn = `ssl a${s}`; return 1; }
           if (r === 0) { this.sregs[SREG.SAR] = sv & 63; this.lastInsn = `ssr a${s}`; return 1; }
           if (r === 2) { this.sregs[SREG.SAR] = (sv & 3) << 3; this.lastInsn = `ssa8l a${s}`; return 1; }
+          if (r === 3) {
+            // SSA8B: same byte select, counted from the other end so SLL/SRL
+            // pick the byte big-endian style (LovyanGFX's 8-bit colour packing
+            // uses the pair: ssa8l/ssa8b + srl/sll + extui).
+            this.sregs[SREG.SAR] = (32 - ((sv & 3) << 3)) & 63;
+            this.lastInsn = `ssa8b a${s}`;
+            return 1;
+          }
           if (r === 4) {
             // SSAI imm8: the immediate is encoded in the instruction (low
             // nibble in s, high nibble in t), not in the register values.

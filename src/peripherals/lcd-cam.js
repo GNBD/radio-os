@@ -18,23 +18,60 @@
 // Both end up in the same ST7789 model, so the emulator's screen shows what
 // the firmware drew regardless of which route it took.
 
-/** LCD_CAM register offsets (esp32s3/lcd_cam_struct.h). */
+/**
+ * LCD_CAM register offsets (esp32s3/lcd_cam_struct.h, IDF v5.5).
+ *
+ * The block opens with the camera registers (CAM_CTRL 0x04, CAM_CTRL1 0x08,
+ * CAM_RGB_YUV 0x0c), so the LCD registers sit one slot lower than a naive
+ * "clock, cmd, ctrl, ..." layout suggests:
+ *   0x00 LCD_CLOCK   0x10 LCD_RGB_YUV  0x14 LCD_USER   0x18 LCD_MISC
+ *   0x1c LCD_CTRL    0x20 LCD_CTRL1    0x24 LCD_CTRL2  0x28 LCD_CMD_VAL
+ *   0x64 INT_ENA     0x68 INT_RAW      0x6c INT_ST     0x70 INT_CLR
+ * Stage 17 found the old map four bytes off (LCD_USER modelled at 0x18,
+ * INT_RAW at 0x6c): the real firmware writes LCD_START to 0x14 and then polls
+ * the TRANS_DONE status at 0x6c, so it spun forever on a transfer that never
+ * started and an interrupt that never arrived.
+ */
 export const LCD_CAM = {
   LCD_CLOCK: 0x00,
-  LCD_CMD: 0x04,
-  LCD_CTRL: 0x08,
-  LCD_CTRL1: 0x0c,
-  LCD_CTRL2: 0x10,
-  LCD_RGB_YUV: 0x14,
-  LCD_USER: 0x18,
-  LCD_MISC: 0x1c,
-  LCD_AFIFO: 0x20,
-  LCD_MEM: 0x60,
+  CAM_CTRL: 0x04,
+  CAM_CTRL1: 0x08,
+  CAM_RGB_YUV: 0x0c,
+  LCD_RGB_YUV: 0x10,
+  LCD_USER: 0x14,
+  LCD_MISC: 0x18,
+  LCD_CTRL: 0x1c,
+  LCD_CTRL1: 0x20,
+  LCD_CTRL2: 0x24,
+  LCD_CMD_VAL: 0x28,
+  LCD_DLY_MODE: 0x30,
+  // peripheral interrupt set (lcd_cam_reg.h 0x64..0x70)
   LC_DMA_INT_ENA: 0x64,
-  LC_DMA_INT_CLR: 0x68,
-  LC_DMA_INT_RAW: 0x6c,
-  LC_DMA_INT_ST: 0x70,
-  LCD_CTRL_REG: 0x74,
+  LC_DMA_INT_RAW: 0x68,
+  LC_DMA_INT_ST: 0x6c,
+  LC_DMA_INT_CLR: 0x70,
+};
+
+/** LCD_USER bits (lcd_cam_reg.h LCD_CAM_LCD_USER_REG). */
+export const LCD_USER = {
+  DOUT_CYCLELEN: 0x00001fff,
+  ALWAYS_OUT_EN: 1 << 13,
+  UPDATE: 1 << 20,   // "update LCD registers", clears itself
+  BIT_ORDER: 1 << 21,
+  BYTE_ORDER: 1 << 22,
+  TWO_BYTE_EN: 1 << 23,
+  DOUT: 1 << 24,
+  DUMMY: 1 << 25,
+  CMD: 1 << 26,
+  START: 1 << 27,
+  RESET: 1 << 28,
+  CMD_2_CYCLE_EN: 1 << 31,
+};
+
+/** LC_DMA_INT_* bits. */
+export const LCD_CAM_INT = {
+  LCD_VSYNC: 1 << 0,
+  LCD_TRANS_DONE: 1 << 1,
 };
 
 /** GDMA per-channel register block (in channel n at n * 0x60). */
@@ -70,6 +107,8 @@ export class LcdCam {
     this.bus = opt.bus || null;
     this.regs = new Uint32Array(0x100 / 4);
     this.gdma = new Uint32Array(0x400 / 4);
+    this.gdmaLinkCh = new Uint32Array(8);
+    this.gdmaChannel = 0;
     this.intRaw = 0;      // LCD_CAM DMA interrupt raw bits
     this.chInt = new Uint32Array(8);
     this.chIntEna = new Uint32Array(8);
@@ -139,8 +178,12 @@ export class LcdCam {
   read(off) {
     switch (off) {
       case LCD_CAM.LC_DMA_INT_RAW: return this.intRaw >>> 0;
-      case LCD_CAM.LC_DMA_INT_ST: return (this.intRaw & this.regs[LCD_CAM.LC_DMA_INT_ENA >>> 2]) >>> 0;
-      case LCD_CAM.LCD_USER: return this.regs[off >>> 2] & ~BIT(24); // start self-clears
+      case LCD_CAM.LC_DMA_INT_ST:
+        return (this.intRaw & this.regs[LCD_CAM.LC_DMA_INT_ENA >>> 2]) >>> 0;
+      case LCD_CAM.LCD_USER:
+        // LCD_START and LCD_UPDATE are cleared by hardware once the transfer
+        // has been issued, so a read-back never shows them set.
+        return (this.regs[off >>> 2] & ~(LCD_USER.START | LCD_USER.UPDATE)) >>> 0;
       default: return this.regs[off >>> 2] >>> 0;
     }
   }
@@ -154,20 +197,30 @@ export class LcdCam {
       return;
     }
     if (off === LCD_CAM.LCD_USER) {
-      // LCD_LCD_START (bit 24): run one 8080 transfer (command + DMA data).
-      if (v & BIT(24)) this._startTransfer();
-      if (v & BIT(25)) this.panel && (this.panel.ramwrActive = false); // LCD_RESET
+      // LCD_START (bit 27): run one 8080 transfer.  The phases come from the
+      // bits the driver set in the same write: LCD_CMD sends LCD_CMD_VAL,
+      // LCD_DOUT streams the GDMA descriptors, LCD_RESET resets the block.
+      if (v & LCD_USER.RESET) {
+        if (this.panel) this.panel.ramwrActive = false;
+        this.intRaw = 0;
+      }
+      if (v & LCD_USER.START) this._startTransfer(v);
+      // START and UPDATE are cleared by hardware after the transfer is issued.
+      this.regs[off >>> 2] &= ~(LCD_USER.START | LCD_USER.UPDATE);
       return;
     }
   }
 
   readGdma(off) {
     const ch = (off / GDMA.IN_CONF0_CH) | 0;
-    const base = ch * GDMA.IN_CONF0_CH;
-    const rel = off - base;
+    const rel = off - ch * GDMA.IN_CONF0_CH;
     if (rel === GDMA.IN_INT_RAW) return this.chInt[ch] >>> 0;
     if (rel === GDMA.IN_INT_ST) return (this.chInt[ch] & this.chIntEna[ch]) >>> 0;
     if (rel === GDMA.IN_INT_ENA) return this.chIntEna[ch] >>> 0;
+    if (rel === GDMA.IN_LINK) {
+      // PARK (bit 24) reads 1 when the descriptor FSM is idle.
+      return ((this.gdma[off >>> 2] & 0xfffff) | (1 << 24)) >>> 0;
+    }
     return this.gdma[off >>> 2] >>> 0;
   }
 
@@ -179,34 +232,52 @@ export class LcdCam {
     if (rel === GDMA.IN_INT_CLR) { this.chInt[ch] &= ~v; this.gdma[off >>> 2] = 0; return; }
     if (rel === GDMA.IN_INT_ENA) { this.chIntEna[ch] = v & 0x3f; return; }
     if (rel === GDMA.IN_LINK) {
-      // A driver writes the first descriptor address, then starts the LCD.
-      this.gdmaLink = v;
+      // INLINK_ADDR is only the 20 least significant bits of the descriptor
+      // address (gdma_reg.h: "stores the 20 least significant bits"); the
+      // upper bits are the internal-RAM window.  Taking the written value as
+      // the address (0x2EB638) made the walk read zeros while the real
+      // descriptor sat at 0x3FCEB638.  Each channel keeps its own link.
+      this.gdmaLinkCh[ch] = (((v & 0xfffff) | 0x3fc00000) >>> 0);
+      this.gdmaLink = this.gdmaLinkCh[ch];
+      this.gdmaChannel = ch;
     }
   }
 
   // ------------------------------------------------------- 8080 transfer
-  _startTransfer() {
-    const cmdReg = this.regs[LCD_CAM.LCD_CMD >>> 2];
-    const cmd = cmdReg & 0xff;
-    const hasCmd = (cmdReg & BIT(31)) === 0; // LCD_CMD_UPDATE / CMD_VALUE valid
-    const st = this.state;
+  /**
+   * One LCD_START: the command phase (LCD_CMD bit) sends LCD_CMD_VAL, the data
+   * phase (LCD_DOUT bit) pulls the GDMA descriptor chain into the panel, and
+   * TRANS_DONE is raised at the end — the bit esp_lcd/LovyanGFX poll at
+   * LC_DMA_INT_ST (0x6c) bit 1.
+   */
+  _startTransfer(flags = 0) {
+    const user = flags >>> 0;
+    const cmdVal = this.regs[LCD_CAM.LCD_CMD_VAL >>> 2] >>> 0;
+    const hasCmd = (user & LCD_USER.CMD) !== 0;
+    const hasDout = (user & LCD_USER.DOUT) !== 0;
+    const twoCycleCmd = (user & LCD_USER.CMD_2_CYCLE_EN) !== 0;
+    const twoByte = (user & LCD_USER.TWO_BYTE_EN) !== 0;
     this.running = true;
     this.transfers++;
     if (this.panel) {
       if (hasCmd) {
         this.panel.setDC(0);
-        this.panel.writeByte(cmd);
-        this.state.lastCmd = cmd;
+        this.panel.writeByte(cmdVal & 0xff);
+        if (twoCycleCmd || twoByte) this.panel.writeByte((cmdVal >>> 8) & 0xff);
+        this.state.lastCmd = cmdVal & 0xff;
       }
-      this.panel.setDC(1);
-      this.panel.startCommand();
-      this.panel.ramwrActive = true;
+      if (hasDout) {
+        this.panel.setDC(1);
+        // A data phase always means pixels for the command just issued
+        // (RAMWR/CASET-less streams); keep the panel in pixel mode.
+        this.panel.ramwrActive = true;
+      }
     }
-    const sent = this._runGdma();
+    const sent = hasDout ? this._runGdma() : 0;
     this.bytesSent += sent;
     this.running = false;
-    // Raised when the DMA descriptor chain ended with EOF.
-    this.intRaw |= BIT(0) | BIT(1);
+    // The i80 transfer-done interrupt.  LCD_VSYNC belongs to RGB mode only.
+    this.intRaw |= LCD_CAM_INT.LCD_TRANS_DONE;
     this.chInt[0] |= 0x2 | 0x1; // in_suc_eof | in_done
   }
 
@@ -239,6 +310,7 @@ export class LcdCam {
       if (eof) break;
       desc = next >>> 0;
     }
+    this.gdmaLinkCh[this.gdmaChannel] = 0;
     this.gdmaLink = 0;
     return sent;
   }

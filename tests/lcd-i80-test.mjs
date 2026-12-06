@@ -6,7 +6,7 @@
 // 8-bit bus and hands it a GDMA descriptor chain, the way LovyanGFX and
 // esp_lcd_panel_io_i80 drive the ATS-Mini V4 panel.  This test runs that
 // firmware on the emulated SoC and checks, without interpretation, that
-//   * the CPU reached the LCD_CAM registers (LCD_CMD / LCD_USER),
+//   * the CPU reached the LCD_CAM registers (LCD_CMD_VAL 0x28 / LCD_USER 0x14),
 //   * the GDMA channel consumed the descriptor and transferred every byte,
 //   * those bytes landed in the framebuffer at the programmed window,
 //   * and the SPI2 path used by the splash still works next to it.
@@ -33,7 +33,7 @@ ok(cam.transfers >= 1, 'LCD_CAM issued a parallel transfer', `${cam.transfers} t
 ok(cam.descCount >= 1, 'GDMA walked the descriptor chain', `${cam.descCount} descriptor(s)`);
 ok(cam.bytesSent === 256, 'all 256 strip bytes left the DMA', `${cam.bytesSent} bytes`);
 ok(cam.lastCmd === 0x2c, 'command phase carried RAMWR (0x2C)', `0x${cam.lastCmd.toString(16)}`);
-ok((cam.intRaw & 1) !== 0, 'DMA end-of-frame interrupt is raised');
+ok((cam.intRaw & 2) !== 0, 'LCD_TRANS_DONE (bit 1) is raised when the DMA chain ends');
 
 // The strip is 16x8 at (280,10): red | green over blue | yellow.
 const px = (x, y) => soc.st7789.pixel(x, y);

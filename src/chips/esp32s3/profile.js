@@ -77,6 +77,7 @@ export const ESP32S3_PERIPHERALS = {
   EXTMEM: 0x600c4000, // cache controller + MMU table
   MMU_TABLE: 0x600c5000,
   GDMA: 0x6003f000,
+  RNG: 0x60035000, // hardware entropy source (RNG_DATA_REG at +0x7c)
   LCD_CAM: 0x60041000,
   WIFI_CTRL: 0x600a0000, // virtual control block documented in README
 };

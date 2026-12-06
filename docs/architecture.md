@@ -364,6 +364,47 @@ CPU1이 처음 태스크를 시작할 때 `assert failed: ipc_task esp_ipc.c:56 
 호출 예산에 따라 코어 인터리브가 달라지면 안 됩니다. 이제 매 반복에서 두 코어에 같은 퀀텀(64)을
 주고, `maxInsns`는 **코어당** 예산입니다. 남은 퀀텀은 `_runDebt`로 다음 호출에 넘깁니다.
 
+## 5-17. 실기 펌웨어의 `display_init()` 돌파 (17단계)
+
+16단계가 "CPU1 태스크 첫 실행의 PS.CALLINC/프레임 처리"로 남긴 관문은 **`CALL0`이 `PS.CALLINC`를
+지우던 버그**였습니다. ISA에서 창 증가분을 싣는 것은 `CALL4/8/12`뿐이고(QEMU `translate_call0`도
+PS를 건드리지 않음), `CALL0`/`CALLX0`는 비윈도 호출입니다. ESP-IDF `UserExceptionVector`는
+`call0 _xt_user_exc`로 들어가므로, 태스크 첫 `entry` 직전의 레벨1 인터럽트에서 ISR이
+`PS=0x40021`(CALLINC=0)을 프레임에 저장하면 재개된 `entry a1, 48`이 회전하지 못합니다.
+
+그 뒤로는 실기 코드가 실제로 밟은 버그가 차례로 나왔습니다. 전부 "실행 트레이스가 증거"입니다.
+
+| # | 증상(실측) | 원인 | 고친 곳 |
+|---|---|---|---|
+| 1 | `assert ipc_task (cpuid == xPortGetCoreID())` | `CALL0`이 `PS.CALLINC`를 0으로 | `cpu/xtensa.js` `call()` |
+| 2 | 부팅이 `rsr.ccount` 루프에 정지, 시간 초과값 `0xFFFFF90E` | `SUBX2/4/8`이 `aT−(aS<<n)`(정의는 `(aS<<n)−aT`) → GCC의 `x*7`(`subx8 a,a,a`)이 −7x | `cpu/xtensa.js` |
+| 3 | LGFX가 `callx8 0x42AA0000`(85.0f) | `LSI/SSI` 변위가 5비트 `{op2[0],op1[0]}`×4인데 `op1` 4비트만 사용 → 116이 52로 | `cpu/xtensa.js` |
+| 4 | `LCD_START`를 써도 전송이 시작되지 않고 `0x6c` 폴링이 영원히 | `LCD_CAM` 맵이 4바이트 어긋남(`LCD_USER 0x14`, `INT_RAW 0x68`, `INT_ST 0x6c`) | `peripherals/lcd-cam.js` |
+| 5 | GDMA 디스크립터가 `dw0=buf=next=0` | `IN_LINK`는 주소의 **하위 20비트**만 저장(`0x2EB638` → 실제 `0x3FCEB638`) | `peripherals/lcd-cam.js` |
+| 6 | `ledc_channel_config: gpio_num argument is invalid` → `display_init: backlight` | libgcc `__lshrdi3/__ashldi3` 스텁이 `BigInt >> Number`로 예외, ROM 래퍼가 삼켜서 모든 64비트 시프트가 0 (`mask & (1ULL<<38)`) | `soc/esp32s3.js` |
+
+### LCD_CAM 레지스터 맵 (IDF v5.5, `lcd_cam_reg.h`)
+
+카메라 레지스터가 앞에 있어 LCD 쪽이 한 칸 내려갑니다. `LCD_USER`의 `LCD_START`는 **bit27**,
+`LCD_CMD` bit26, `LCD_DOUT` bit24, `LCD_UPDATE` bit20(자기소거)입니다. 실기 `esp_lcd` 드라이버는
+`LCD_CMD_VAL`(0x28)에 명령을 쓰고 `LCD_USER`(0x14)에 `START|CMD|DOUT`을 써서 한 전송을 시작한 뒤
+`LC_DMA_INT_ST`(0x6c) bit1(`TRANS_DONE`)을 폴링합니다.
+
+### FPU 서브셋
+
+LGFX가 패널 클럭을 계산할 때 `ufloat.s`/`trunc.s`/`mul.s`를 실제로 실행합니다. `WFR/RFR`은 비트
+이동, `FLOAT/UFLOAT.S`는 `a / 2^imm`, `TRUNC/ROUND/FLOOR/CEIL/UTRUNC.S`는 `f * 2^imm`의 정수화,
+`LSI/SSI`는 FP 레지스터 한 개의 적재/저장입니다. 반올림 모드는 `FCR.RM`을 따릅니다.
+
+### 남은 관문 (17단계 기준)
+
+1. **최종 프레임이 거의 검정** — 패널에 144,762픽셀이 들어가지만 dirty rect 창이 `x 0..257, y 0..0`
+   같은 1픽셀 높이로 잡힙니다. `setAddrWindow`/CASET·RASET 좌표와 스프라이트 스트라이드 계산을
+   따라가야 합니다.
+2. **NVS 초기화 실패** — LittleFS와 무관하게 `settings init`이 UNKNOWN ERROR로 끝납니다.
+3. **Wi-Fi 드라이버** — `wifi:Init dynamic rx buffer` 다음 `callx8 0`. 이 저장소는 Wi-Fi를 가상 제어
+   블록으로만 모델링하므로 실제 드라이버 경로는 멈춥니다.
+
 ## 6. 어디를 고치면 무엇이 바뀌나
 
 | 증상 | 보는 곳 |
