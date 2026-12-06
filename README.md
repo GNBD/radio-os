@@ -213,7 +213,10 @@ W (30) eibi: LittleFS mount failed: UNKNOWN ERROR              ← 여기서 UI 
 ```
 
 - 지금 멈춘 곳: CPU0 `0x42063D6E` — `app_main` 이후 앱의 UI/저장소 초기화 루프(약 520만 명령 지점부터 같은 함수 6개를 반복). 패널 **0픽셀**, 엔코더 0회 → **`downloads/ats-mini-emulator-phase9.png`는 만들지 않았습니다**(그린 픽셀이 없음).
+- **파티션 테이블을 함께 올리면**(`loadFlashSlots({ partitions, app, boot: 'app' })`) LittleFS가 실제로 발견되어 마운트/포맷까지 가고, 다음 흠이 드러납니다:
+  `E (30) mmap: esp_mmu_vaddr_to_paddr(812): vaddr isn't mapped` → `esp_partition_mmap`이 요구하는 **파티션용 MMU 매핑**(자유 MMU 엔트리를 빌려 플래시 구간을 vaddr에 매핑)이 아직 없습니다. 이것이 화면까지의 다음 관문입니다.
 - 남은 것: ① NVS/LittleFS가 살아나도록 **파티션 테이블과 함께 부팅**(2차 부트로더 경로 또는 `--slots`) ② `gpio_set_level`/`gpio_sleep_set_pull_mode`가 거부하는 GPIO 번호(보드 핀맵에 없는 백라이트/LCD 핀) ③ 앱 루프가 기다리는 타이머/큐 — `ets_delay_us`·CCOUNT 가상 시간 연동 ④ `LCD_CAM`+GDMA까지 도달하면 화면.
+- 파티션 테이블을 함께 올리면 LittleFS 마운트/포맷까지 가고 `esp_mmu_vaddr_to_paddr`(파티션 mmap)에서 멈춥니다 — 다음 작업은 **파티션용 MMU 매핑**입니다.
 
 **2차 부트로더** 경로도 9단계에서 더 진행합니다: 8단계의 `VECBASE=0` 회귀(6,000명령 부근 정지)는 사라지고, 부트로더가 **파티션 테이블을 읽어 MD5를 검증하는 지점**까지 갑니다.
 
