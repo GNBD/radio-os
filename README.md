@@ -1,4 +1,4 @@
-# ATS-Mini Web Emulator — stage 22
+# ATS-Mini Web Emulator — stage 23
 
 ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터입니다.
 순수 ES Modules + Canvas + Web Audio로만 되어 있어 **빌드 도구가 필요 없습니다.**
@@ -24,6 +24,7 @@ ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터�
 - 20단계: **PHY 전체 캘리브레이션이 끝까지 돕니다** — RF 프런트엔드(FE, `0x60006000`)의 캘리브레이션 완료 비트와 Wi-Fi MAC 전원(클럭 도메인) 핸드셰이크를 모델링해 `phy_init`이 **캘리브레이션 표를 저장**하고 지나갑니다. 그 뒤 `esp_wifi_start()`의 AP 브링업이 MAC 핸드셰이크를 통과합니다. **ROM `crc32_le`/`crc32_be` HLE**(NVS 페이지·엔트리 체크섬이 실제 값이 됨) · **`software_reset` 스텁**(`esp_restart()` 관측·코어 정지) · **`tools/nvs-image.mjs`**(실기 NVS 페이지 포맷으로 프로비저닝 이미지 생성, `--provision`)를 추가했습니다. 부팅은 첫 부팅 설정 마법사(`wifi_start_apsta()`)의 Wi-Fi AP 시작에서 멈춥니다(아래 20단계 참고)
 - 21단계: **실기 펌웨어가 라디오 메인 화면(`page_radio()`)을 그립니다** — NVS가 열리지 않던 진짜 원인은 ① 설정이 `nvs`가 아니라 **`settings` 파티션**에 있고 ② NVS 엔트리 키의 16바이트 필드가 **0xFF가 아니라 0x00 패딩**(아이템 해시에 그대로 들어감)이라는 두 가지였습니다. `loadFlashSlots({ provision: true })`가 마법사를 마친 기기의 `settings` 파티션(네임스페이스 `miniradio`: `setup`=1 + 92바이트 설정 blob)을 씁니다. **IDF 5.5 `i2c_master` 드라이버**(명령 1개 단위 전송 + 인터럽트)를 모델링해 가상 SI4732가 실제로 ACK하고 `si4732: init ok` → **`start band=VHF mode=FM freq=97500000 Hz`**까지 갑니다. **PCNT(펄스 카운터)**와 GPIO 매트릭스 입력 라우팅을 모델링해 EC11 엔코더가 디텐트당 4펄스로 셉니다. 부팅은 화면을 그린 뒤 **BLE/NimBLE 브링업**에서 멈춥니다(아래 21단계 참고)
 - 22단계: **메인 루프가 돌고, 엔코더가 실제로 주파수를 바꿉니다** — `BLE_INIT: Malloc failed`는 힙 부족이 아니라 ① **BT 컨트롤러가 ROM에 묻는 SDK 설정**(`r_sdk_config_get_opts`, 13번 바이트 × 68바이트)을 스텁이 0으로 돌려줘 **0바이트 할당**이 된 것, ② ESP32-S3의 BLE 컨트롤러가 **Mask ROM 코드**라 이 모델에 존재할 수 없다는 것이었습니다. ROM 설정을 데이터로 채우고 버퍼 풀 ROM 항목이 실패를 알리게 하자 `esp_bt_controller_init -9` → `nimble_port_init failed 257` → `app_main()`의 `while(1)`로 **펌웨어 자신의 오류 경로**를 타고 넘어갑니다. 그 상태에서 EC11 디텐트 한 칸이 **97.50 → 97.60 MHz**, `FM_TUNE_FREQ` 전송, 패널 246,500 → 300,900픽셀 재그리기까지 끝-단으로 확인됩니다. 함께: **INVON 색 반전 제거**(IPS 극성 보정은 색 변환이 아님), **`src/soc/nvs-image.js` 분리**(브라우저가 `node:fs`를 끌어와 로딩이 죽던 문제) + **import 그래프 브라우저 안전성 테스트**, **모바일 먹통 수정**(`tick()` 5,000명령/6 ms 예산), RTC RAM을 S3 창 `0x600FE000`으로
+- 23단계: **글자 배치가 실기대로 나옵니다 — `textWidth()`의 진짜 원인은 LSI/SSI 변위 필드** — 22단계 화면은 읽을 수는 있었지만 `MHz`가 `97.50` 위에 겹치고, 헤더 `VOL 40 BRT 100`이 `VO`만 남고, 파라미터 칸이 `A100K`/`+A4M`/`-60FF`로 뭉쳤습니다. 원인은 LGFX가 아니라 **명령 해석기**였습니다: LSI/SSI(opcode 3)의 변위는 RRI8과 같은 **8비트 필드**(×4)인데 해석기는 5비트만 읽어 **128바이트 이상이 `off-128`로 감겼습니다**. `int32_t sx = 65536 * _text_style.size_x;`가 `lsi f0, a7, 152`로 컴파일되므로 `size_x`를 `a7+24`(0인 필드)에서 읽어 **0.0** → `sx=0` → **모든 `textWidth()`가 0**이 됐고, 우측 정렬은 오른쪽 끝에서 시작하고 `adv_kv()`는 라벨/값을 같은 x에 겹쳐 그렸습니다(글자 모양은 `drawChar()`가 자기 반환값으로 커서를 넘겨서 멀쩡했습니다). 한 줄 수정 `((op2<<4)|op1)<<2` 뒤: `MHz`는 x=80에, 헤더는 222..310에 완전히 들어오고, 세 줄이 `BW AUTO ST 100K`(180..268)·`BFO +0 AGC AUTO SM 4`(180..286)·`AFC -- AVC 63 SQ OFF`(180..298)로 나옵니다. **`tests/stage23.mjs`** (26검사) 추가
 
 ![부팅 화면](docs/screenshot.png)
 
@@ -1237,6 +1238,65 @@ I (4796) eibi: EIBI 97600 kHz @ UTC 0 min -> (none)      ← 엔코더 한 칸
 아님). 앱 이미지 자체가 `0x600FE000`에 RTC_DATA_ATTR 세그먼트를 싣고, 부팅 로그의
 RTC 힙 영역도 `At 600FE060 len 1F88`입니다. 이제 두 주소가 같은 8 KiB를 가리킵니다.
 
+### 23단계: LSI/SSI 변위 8비트 — `textWidth()`가 살아나고 화면이 실기 배치가 됩니다
+
+22단계의 캡처는 **읽을 수는 있었지만 배치가 틀렸습니다**. 사용자가 짚은 그대로입니다:
+`MHz`가 `97.50` 위에 겹쳐 찍히고, 헤더 우측 `VOL 40 BRT 100`은 화면 밖으로 나가 `VO`만
+남았고, 우측 파라미터 칸은 `BW AUTO ST 100K` 대신 `A100K`, `BFO +0 AGC AUTO SM 4` 대신
+`+A4M`, `AFC -- AVC 63 SQ OFF` 대신 `-60FF`가 찍혔습니다.
+
+`19단계부터 관찰된 "textWidth()가 0"`의 정체는 **LovyanGFX가 아니라 명령 해석기**였습니다.
+LSI/SSI(opcode 3, LSAI)의 변위는 RRI8 로드/스토어와 같은 **8비트 필드**를 4배 스케일해
+쓰는데, 해석기는 `{op2[0], op1}` 5비트만 읽어 **0..124바이트까지만** 맞았습니다. 실기
+인코딩은 objdump로 확인했습니다:
+
+```
+42049cf8  lsi f0, a7, 152     26 07 03   → imm8 0x26 = 38, 38 × 4 = 152
+420000e9  lsi f2, a0, 0x100   40 00 23   → imm8 0x40 = 64, 64 × 4 = 256
+```
+
+LGFX는 `TextStyle`을 `LGFXBase` 안에 두므로 `int32_t sx = 65536 * _text_style.size_x;`가
+`lsi f0, a7, 152`가 되고, 이 변위가 `a7 + 24`(값이 0인 다른 필드)를 읽어 **`size_x`가
+0.0**이 됐습니다. `sx = 0`이면 `textWidth()`는 **항상 0**입니다. 그 결과는 펌웨어 소스가
+그대로 하는 일입니다:
+
+- `draw_string()`이 datum 보정에서 폭 0을 빼므로 **우측 정렬 텍스트가 오른쪽 끝(x=312)에서
+  시작** → 화면 밖(`VO`).
+- `adv_kv()`는 `x += textWidth(label)`로 다음 칸을 잡으므로 **라벨과 값이 같은 x에 겹침**
+  → 마지막에 그린 글자만 남음(`A100K`).
+- `UC_FREQ`는 단위를 `x + 6 + textWidth(num)`에 그리므로 **`MHz`가 숫자 위로** 올라옴.
+
+글자 모양이 멀쩡했던 이유: `IFont::drawChar()`는 **자기 반환값**(`fontWidth * sx >> 16`)으로
+커서를 넘기고, 넘겨받는 `style` 포인터는 이미 `&_text_style`로 편향돼 있어 작은
+변위(`lsi f0, a7, 12`)만 씁니다. 5비트 디코드로도 맞았고 **폭만 0**이었습니다.
+
+수정은 한 줄입니다.
+
+```js
+// src/cpu/xtensa.js, op0 = 3 (LSAI)
+const off = (((op2 << 4) | op1) << 2);   // imm8 전체 × 4
+```
+
+| 항목 | 22단계 | 23단계 |
+|---|---|---|
+| `textWidth("97.50")` (Font4) | 0 | **62 px** |
+| `MHz` 왼쪽 좌표 | 13 | **80** |
+| 헤더 `VOL 40 BRT 100` | 312..396 (잘림) | **222..310** |
+| 파라미터 1행 | `A100K` (180..208) | `BW AUTO ST 100K` (180..268) |
+| 파라미터 2행 | `+A4M` | `BFO +0 AGC AUTO SM 4` (180..286) |
+| 파라미터 3행 | `-60FF` | `AFC -- AVC 63 SQ OFF` (180..298) |
+
+패널 픽셀 수(246,500)와 주파수·상태 값은 22단계와 같습니다 — 바뀐 것은 **배치**뿐이고,
+그 배치가 곧 사용자가 본 "많이 생략됐고 잘렸다"는 증상이었습니다.
+
+![23단계 라디오 화면](docs/screenshot-stage23.png)
+
+검증: `tests/stage23.mjs` (26검사) — LSAI 변위 단위 검사(`lsi f0,a7,152`, `lsi f2,a0,0x100`,
+`ssi f0,a7,152`, 경계값 `116`, `&_text_style` 기준 작은 변위 회귀)와 실기 프레임 배치
+(숫자와 `MHz`의 x 분리, 헤더 상태줄이 222..310 안에 완전히 들어옴, 세 줄이 x=180에서
+시작해 255px 이상 뻗음, 라벨/값 간격 ≥5px). 22단계의 "픽셀 43개 변화" 비교로는 잡히지
+않던 회귀입니다.
+
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
 
 `bm/ats-mini-bootloader-v4.bin`(20,000 B, entry `0x403C88B8`)을 `0x0`, 파티션 테이블을 `0x8000`, 앱을 `0x10000`에 굽고 **2차 부트로더부터** 부팅하면 실제 부트로더 코드가 실행됩니다.
@@ -1430,8 +1490,8 @@ ROM 주소는 ESP-IDF `esp32s3.rom.ld`·`esp32s3.rom.libc.ld`의 실제 주소�
 - **인터럽트는 1단계(레벨1)만** — `INTENABLE`/`INTERRUPT`/`INTCLEAR`, `PS.INTLEVEL`, 벡터(`VECBASE+0x300`)·`RFE`/`RFI`를 구현했고 SYSTIMER·TIMG0 알람을 CPU 인터럽트로 올립니다. 6단계에서 `_xtos_ints_on/off`·`xthal_get/set_ccompare`·`xthal_get_ccount`·`xthal_set_intclear` ROM 스텁, CCOMPARE 코어 타이머 인터럽트, 레벨 소스 추적(`_setLevelSource`)을 연결했고, 7단계에서 **코어 간 IPI**(`SYSTEM_CPU_INTR_FROM_CPU_0..3` → 매트릭스 소스 79..82)를 넣었습니다. 다만 앱의 레벨1 벡터 슬롯이 `break 1,0`으로 끝나 실제 핸들러 설치 경로는 아직 모델링하지 못했습니다(README 7단계 참고). 다중 레벨·NMI·디버그 예외는 없습니다.
 - **외부 메모리 창은 실제와 같은 32MB** — d-bus `0x3C000000`·I-bus `0x42000000` 각 512 × 64KB, 엔트리 단위로 플래시/PSRAM 페이지가 번역됩니다. 플래시는 16MB(W25Q128) 한 벌, PSRAM은 8MB 배열입니다.
 - **윈도우는 실리콘과 같은 16×4 링** — `WINDOWBASE`/`WINDOWSTART`가 실제 레지스터이고 `WindowOverflow/Underflow` 벡터(스필/리필)가 실행됩니다(8단계).
-- **ESP-IDF 완전 부팅은 아직** — 22단계 기준 실기 `GNBD_miniradio_1.2.33_app.bin`은 `app_main` → LittleFS 마운트/포맷 → `lua selftest ok` → `encoder init` → `display_init()` → 패널 스플래시 → `esp_wifi_init()` 반환 → **`phy_init` 전체 캘리브레이션 완료** → `page_radio()`(패널 246,500픽셀, FM 97.50 MHz) → **`BLE_INIT` 실패를 펌웨어가 스스로 처리**(`nimble_port_init failed 257`) → **`while(1)` 메인 루프**(EIBI 갱신, `FM_RSQ_STATUS` 폴링)까지 갑니다. 그 루프에서 **엔코더 한 칸이 97.60 MHz로 튜닝하고 패널을 다시 그립니다**. 남은 관문: ① **BLE 자체는 모델에 없음** — ESP32-S3의 BLE 컨트롤러는 Mask ROM 코드(`r_ble_util_buf_*`·BB/COEX)라서 이 인터프리터로는 브링업할 수 없습니다(그래서 ROM 버퍼 환경이 실패를 알리고 펌웨어가 정상 오류 경로로 넘어갑니다). ② **`textWidth()`** — LGFX가 쓰는 `float.s`/`mul.s`/`trunc.s`(65536 스케일)는 이제 계측으로 검증했지만, 화면에서 `TC_DATUM` 글자가 한 칸 밀리는지에 대한 판정은 남아 있습니다(내용은 정확). ③ 1.2.33이 쓰는 NVS `BLOB_IDX`+청크 형식. ④ Wi-Fi AP 브링업은 `setup=1`이 없는 공장 초기 기기에서만 도는 경로입니다.
-- **병렬 LCD 검증 범위** — `LCD_CAM`(8080 i80) + GDMA 경로는 샘플 펌웨어와 **실기 `.bin`(19단계: 정상 스플래시)** 둘 다에서 확인했습니다. 실기 경로는 `Bus_Parallel8`의 바이트 규약(2-cycle 명령·`LCD_MISC` D/C·버스트 4바이트 헤더)과 170×320·offset 35·`MV|MY` 창 모델을 그대로 따릅니다. RGB/YUV 변환·카메라·AFIFO 백프레셔는 모델링하지 않습니다. LGFX의 `textWidth()`가 0을 돌려주는 바람에 `TC_DATUM` 글자가 가운데가 아니라 지정한 x에서 시작합니다(화면 내용은 읽을 수 있습니다).
+- **ESP-IDF 완전 부팅은 아직** — 23단계 기준 실기 `GNBD_miniradio_1.2.33_app.bin`은 `app_main` → LittleFS 마운트/포맷 → `lua selftest ok` → `encoder init` → `display_init()` → 패널 스플래시 → `esp_wifi_init()` 반환 → **`phy_init` 전체 캘리브레이션 완료** → `page_radio()`(패널 246,500픽셀, FM 97.50 MHz) → **`BLE_INIT` 실패를 펌웨어가 스스로 처리**(`nimble_port_init failed 257`) → **`while(1)` 메인 루프**(EIBI 갱신, `FM_RSQ_STATUS` 폴링)까지 갑니다. 그 루프에서 **엔코더 한 칸이 97.60 MHz로 튜닝하고 패널을 다시 그립니다**. 남은 관문: ① **BLE 자체는 모델에 없음** — ESP32-S3의 BLE 컨트롤러는 Mask ROM 코드(`r_ble_util_buf_*`·BB/COEX)라서 이 인터프리터로는 브링업할 수 없습니다(그래서 ROM 버퍼 환경이 실패를 알리고 펌웨어가 정상 오류 경로로 넘어갑니다). ② 1.2.33이 쓰는 NVS `BLOB_IDX`+청크 형식. ③ Wi-Fi AP 브링업은 `setup=1`이 없는 공장 초기 기기에서만 도는 경로입니다. (`textWidth()`는 23단계에서 해결 — LSI/SSI 변위 필드가 8비트였습니다)
+- **병렬 LCD 검증 범위** — `LCD_CAM`(8080 i80) + GDMA 경로는 샘플 펌웨어와 **실기 `.bin`(19단계: 정상 스플래시)** 둘 다에서 확인했습니다. 실기 경로는 `Bus_Parallel8`의 바이트 규약(2-cycle 명령·`LCD_MISC` D/C·버스트 4바이트 헤더)과 170×320·offset 35·`MV|MY` 창 모델을 그대로 따릅니다. RGB/YUV 변환·카메라·AFIFO 백프레셔는 모델링하지 않습니다. 텍스트 배치는 23단계에서 실기와 같아졌습니다(LSI/SSI 8비트 변위).
 - **Xtensa 확장 미구현** — 단정밀도 FPU는 17단계에서 서브셋(`ADD/SUB/MUL/MADD/MSUB/…S`, `FLOAT/TRUNC`, `LSI/SSI`, 비교·조건 이동)을 구현했습니다. 그 밖의 FP(`RECIP0/SQRT0` 등)·MAC16·ESP32-S3 벡터(`ee.*`) 명령은 만나면 `Illegal instruction`으로 정지하고 PC/명령/이유를 표시합니다.
 - **Wi-Fi/BLE는 드라이버가 아님** — UI가 조작하는 가상 상태 머신이며, 펌웨어는 `0x600A0000` 가상 제어 블록으로 켜고 끌 수만 있습니다.
 - **오디오는 합성음** — SI4732/DAC에서 나온 실제 PCM이 아닙니다.

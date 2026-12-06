@@ -915,13 +915,15 @@ export class XtensaCPU {
         }
       }
       case 0x3: { // LSAI: LSI / SSI -- one FP register at a[s]+offset
-        // The displacement is a 5-bit field {op2[0], op1[3:0]} scaled by 4
-        // (0..124), checked with the assembler: `lsi f0, a2, 116` encodes
-        // op1=0xd, op2[0]=1.  Using only op1 wrapped every offset >= 64 back
-        // by 64 bytes, so the float stores that initialise a panel config
-        // landed on the function-pointer table 64 bytes below and LGFX called
-        // 85.0f as a function.
-        const off = ((((op2 & 1) << 4) | op1) << 2);
+        // The displacement is the same 8-bit field as RRI8 (op1 is its low
+        // nibble, op2 its high nibble), scaled by 4: `lsi f0, a7, 152`
+        // encodes imm8 = 0x26 and `lsi f2, a0, 0x100` imm8 = 0x40.  Reading
+        // only {op2[0], op1} capped the range at 124 bytes, so every
+        // displacement >= 128 -- e.g. `lsi f0, a7, 152`, which loads
+        // TextStyle::size_x from LGFXBase -- read an unrelated field.  That
+        // returned 0.0 as the text scale, textWidth() collapsed to 0 and the
+        // firmware's right-aligned/centred labels piled up at one x.
+        const off = (((op2 << 4) | op1) << 2);
         const addr = (this.ar(s) + off) >>> 0;
         if (r === 0) {
           this.setFrBits(t, this.read32(addr));
