@@ -534,6 +534,106 @@ if (newSp < oldSp) {
 3. **`textWidth()`가 0** — LGFX의 `TC_DATUM` 정렬이 지정한 x에서 시작합니다(가운데 정렬 안 됨).
    화면 내용은 정상이라 그리는 경로가 아니라 폰트 메트릭 경로를 봐야 합니다.
 
+## 5-19. NVS 해시·`i2c_master`·PCNT (21단계)
+
+20단계는 "설정이 읽히지 않는다"에서 끝났습니다. 21단계는 그 원인을 확정하고,
+그 뒤에 있던 I²C와 엔코더를 모델링했습니다.
+
+### (a) 설정은 `settings` 파티션, 키는 0x00 패딩 — 그리고 해시
+
+`components/storage/storage.c`의 `storage_init()`은 **`settings`** 라벨의 NVS
+파티션을 `nvs_flash_init_partition("settings")`로 열고
+`nvs_open_from_partition("settings", "miniradio", …)`로 읽습니다. `nvs` 파티션은
+Wi-Fi 스택의 것입니다.
+
+키가 있는 모든 읽기는 `Page::findItem()` → `mHashList.find(start, Item(ns, type,
+0, key, chunkIdx))`를 지나고, 해시는
+`Item::calculateCrc32WithoutValue() & 0xFFFFFF` =
+`crc32_le([nsIndex]) → crc32_le(key[16]) → crc32_le([chunkIndex])`입니다.
+`Item::Item()`이 키 필드를 0xFF로 채운 뒤 `strncpy`하므로 **나머지 바이트는
+0x00**입니다. 0xFF 패딩은 다른 해시 → 해시 리스트 미스 → 즉시 `NOT_FOUND`.
+
+`Side note:` 네임스페이스 레코드는 이 함정을 피해 갑니다. `Storage::init()`이
+`findItem(NS_INDEX, U8, nullptr, …)`로 **키 없이** 스캔해 네임스페이스 목록을
+만들기 때문입니다. 그래서 "NVS는 열리는데(ns 레코드 OK) 키 읽기만 전부 실패"라는
+증상이 나옵니다 — 20단계 48 ms의 정체입니다.
+
+`tools/nvs-image.mjs`가 이 규칙대로 씁니다:
+
+```
++0x00 헤더(32B): state=0xFFFFFFFE, seq, version=0xFE, reserved[19]=0xFF, crc32
++0x20 엔트리 상태표(32B): 2비트/엔트리, EMPTY=11 WRITTEN=10
++0x40 엔트리(32B): nsIndex, type, span, chunkIndex, crc32, key[16]=0x00 패딩, data[8]
+```
+
+- 네임스페이스 레코드 = `nsIndex 0`·`U8`·key=이름·값=부여된 인덱스(1부터).
+- 8바이트 이하 값 = `varLength{dataSize, 0xFFFF, dataCrc32}` + inline 바이트.
+- 긴 BLOB = **스팬 엔트리**: 헤더 1개(`span = 1 + ceil(size/32)`) + 32바이트
+  페이로드 엔트리들. v5.5의 `Storage::readItem()`은 "인덱스 없는 이전 형식"으로
+  이것을 그대로 읽습니다. `BLOB_IDX`+청크(1.2.33이 쓰는 형식)는 아직 재현하지
+  않았습니다.
+- `loadFlashSlots({ provision: true })`가 `settings` 파티션에 네임스페이스
+  `miniradio`(`setup`=1, `settings`=92바이트 blob)을 씁니다.
+  `storage_settings_t`(92 B): `magic 0x4D523033`, `freq_hz`, 모드/볼륨/밝기/플래그,
+  `bw[3]`, `step_idx[3]`(-1=대역 기본), `bfo_hz`, `band_freq[16]`, `band_valid`,
+  `reserved[2]`.
+
+검증: `tests/stage21.mjs` — 두 키 해시(0x00 vs 0xFF) 비교, 페이지 CRC·상태표·
+스팬·페이로드 CRC, 그리고 실기 회귀에서 `storage: 설정 값 로드: freq=97500000 Hz`.
+
+### (b) I²C0은 `i2c_master` 드라이버의 프로토콜을 따릅니다
+
+`i2c_master`는 **명령 하나를 쓰고 `CTR.TRANS_START`를 세운 뒤 인터럽트를
+기다립니다**. 모델(`_i2cExecute`)이 맞춰야 하는 부분:
+
+| 레지스터 | 의미 | 모델 |
+|---|---|---|
+| `SR 0x08` | `bus_busy`(0), `rxfifo_cnt[13:8]`, `txfifo_cnt[23:18]` | FIFO 배열 크기 |
+| `DATA 0x1C` | FIFO 한 바이트 읽기/쓰기 | TX/RX 배열 |
+| `INT_RAW 0x20` / `INT_CLR 0x24` / `INT_ENA 0x28` / `INT_STATUS 0x2C` | 원인 비트 / 1-쓰면-지움 / enable / RAW&ENA | `TRANS_COMPLETE bit7`, `NACK bit10` |
+| `CTR 0x04` bit5 | TRANS_START(자기소거) | 쓰기 안에서 전송 실행 |
+| `COMD0.. 0x58` | `byte_num[7:0]`, `op_code[13:11]` (6 restart · 1 write · 2 stop · 3 read · 4 end) | 명령 순서대로 실행 |
+
+**주소 위상**: `i2c_master`는 `SLAVE_ADDR`(0x10)를 쓰지 않고 **주소 바이트를 TX
+FIFO에 넣어** `RESTART` 다음 `WRITE`의 `byte_num`에 포함합니다. 그래서 모델은
+`RESTART` 뒤 첫 WRITE 바이트를 주소로 해석합니다(`bit0` = 읽기/쓰기). 반대로
+`SLAVE_ADDR`이 쓰인 버스는 legacy 드라이버로 보고 그 레지스터의 주소를 씁니다
+(샘플 펌웨어가 이 경로입니다. legacy는 한 바이트 WRITE에 `byte_num=0`을 남기는
+경우가 있어 TX에 데이터가 있으면 1바이트로 취급합니다).
+
+전송이 끝나면 `INT_RAW`에 `TRANS_COMPLETE`(실패 시 `NACK`)를 세우고
+`ETS_I2C_EXT0_INTR_SOURCE = 42` 레벨을 올립니다 — 드라이버 ISR이
+`INT_STATUS`를 읽어 이벤트 큐로 넘기고 다음 명령을 진행합니다.
+
+### (c) PCNT — 엔코더는 `CNT` 레지스터로 읽습니다
+
+`driver/pulse_cnt`(=`components/encoder/encoder.c`)는 `pcnt_unit_get_count()`로
+`CNT`를 읽습니다. 모델(`src/peripherals/pcnt.js`)은 실리콘 규칙입니다:
+
+- 채널 = **edge 입력**(`PCNT_SIG_CHn`, 33+4u+2c) + **level 입력**
+  (`PCNT_CTRL_CHn`, 33+4u+2+c).
+- edge에서 `CONF0.chX_pos_mode/neg_mode`(0 keep, 1 increase, 2 decrease),
+  level이 낮으면 `chX_lctrl_mode`(1 inverse)로 부호 반전.
+- 레지스터: `CONF0`(0x00+0x0C·u) `CONF2`(상/하한, `0x7FFF/0x8000`) `CNT`(0x30+4u)
+  `CTRL`(0x60, `bit 2u`=리셋 자기소거, `bit 2u+1`=일시정지), `INT_RAW/ST/ENA/CLR`.
+- GPIO 연결은 `esp_rom_gpio_connect_in_signal()` = ROM `gpio_matrix_in`
+  (`0x40001A94`)의 **(signal → pin)** 매핑을 SoC가 기록하고,
+  `setGpioInput()`이 그 핀에 연결된 신호마다 `signalChanged()`를 부릅니다.
+  실기 부팅 뒤 매핑: `33→2 34→1 35→1 36→2`, `CONF0 = 0x46490450`.
+
+A를 채널 0 edge·B를 level, B를 채널 1 edge·A를 level로 배선하면 디텐트당 ±4가
+되어 드라이버의 `÷4` 뒤에 `encoder_get_delta()`가 ±1이 됩니다
+(`tests/stage21.mjs`, 실기 펌웨어의 PCNT 설정 그대로).
+
+### 남은 관문 (21단계 기준)
+
+1. **NimBLE 브링업** — 화면을 그린 뒤 `BLE_INIT: Malloc failed` →
+   `ILLEGAL 0x000000 @0x403829EC`. 내부 DRAM 힙이 부족한 것으로 보입니다. 메인
+   루프가 돌지 않아 엔코더 → 주파수 변화가 아직 관측되지 않습니다.
+2. **`textWidth()` = 0** — LGFX `TC_DATUM` 글자가 지정한 x에서 시작합니다.
+3. **NVS `BLOB_IDX` 형식** — 1.2.33이 쓰는 v2 blob(인덱스 + 청크)은 아직
+   재현하지 않았습니다(현재는 v1 스팬 형식으로 프로비저닝).
+
 ## 6. 어디를 고치면 무엇이 바뀌나
 
 | 증상 | 보는 곳 |

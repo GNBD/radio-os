@@ -7,9 +7,11 @@
 // timers, DMA and the RF PHY are not modelled (see README).
 
 import { XtensaCPU, CpuTrap, SREG, PS_EXCM, PS_WOE } from '../cpu/xtensa.js';
+import { provisionedSettingsImage, STORAGE_STORAGE_PART } from '../../tools/nvs-image.mjs';
 import { ST7789 } from '../peripherals/st7789.js';
 import { LcdCam } from '../peripherals/lcd-cam.js';
 import { SI4732 } from '../peripherals/si4732.js';
+import { Pcnt, PCNT_BASE } from '../peripherals/pcnt.js';
 import { ShaAccel } from '../peripherals/sha.js';
 import { RfFrontEnd } from '../peripherals/fe.js';
 import { WifiMacPower } from '../peripherals/wifi-mac.js';
@@ -100,6 +102,15 @@ export class ESP32S3 {
     this.i2cData = [];
     this.i2cRead = [];
     this.i2cAddr7 = 0;
+    // I2C0 as the new `i2c_master` driver sees it: FIFOs, interrupt bits and
+    // one transfer per command it programs.
+    this.i2c = { tx: [], rx: [], intrRaw: 0, intrEna: 0, cmdCount: 0, transfers: 0, nacks: 0 };
+    // PCNT: the encoder is read through the pulse counter, not GPIO polling.
+    this.pcnt = new Pcnt();
+    // GPIO matrix input routing: signal index -> pin (0xFF = not routed).
+    this.gpioMatrixIn = new Int16Array(128).fill(-1);
+    this.gpioMatrixInv = new Uint8Array(128);
+    this.gpioMatrixOut = new Int16Array(128).fill(-1);
     this.uartRegs = new Uint32Array(0x1000 / 4);
     this.plainRegs = new Uint32Array(0x100000 / 4); // catch-all MMIO register bank
     this.spiFlashRegs = new Uint32Array(0x1000 / 4); // SPI0/1 flash controller
@@ -246,6 +257,9 @@ export class ESP32S3 {
    *     appOffset?:  number,              // override (default: table / 0x10000)
    *     extra?:      [{ offset, bytes }], // LittleFS / NVS / boot_app0 ...
    *     boot?:       'auto'|'bootloader'|'app'
+   *     provision?:  true | { settings?: object }  // write the NVS contents a
+   *                  device has after the first-boot wizard ("settings"
+   *                  partition: namespace "miniradio", setup=1 + settings blob)
    *   }
    *
    * `boot: 'bootloader'` starts at the reset vector so the real bootloader runs
@@ -334,6 +348,20 @@ export class ESP32S3 {
         } else {
           report.warning = 'application slot does not start with an ESP image magic (0xE9)';
         }
+      }
+    }
+
+    // A provisioned unit: the NVS "settings" partition holds what the firmware's
+    // own storage layer reads (namespace "miniradio": `setup`=1 and the
+    // 92-byte settings blob).  Without it `storage_load_setup_done()` finds
+    // nothing and the firmware runs its first-boot wizard instead of the radio.
+    if (slots.provision && report.partitions) {
+      const part = report.partitions.entries.find((e) => e.label === STORAGE_STORAGE_PART);
+      if (part) {
+        const opts = slots.provision === true ? {} : slots.provision;
+        const img = provisionedSettingsImage({ sectors: Math.floor(part.size / 4096), settings: opts.settings, blobFormat: opts.blobFormat });
+        put(`NVS ${STORAGE_STORAGE_PART} (provisioned)`, part.offset, img);
+        report.provisioned = { partition: STORAGE_STORAGE_PART, offset: part.offset, sectors: Math.floor(part.size / 4096) };
       }
     }
 
@@ -646,6 +674,10 @@ export class ESP32S3 {
     this.flashWel = 0;
     this.uartRegs.fill(0);
     this.i2cRegs.fill(0);
+    this.i2c = { tx: [], rx: [], intrRaw: 0, intrEna: 0, cmdCount: 0, transfers: 0, nacks: 0 };
+    this.pcnt = new Pcnt();
+    this.gpioMatrixIn.fill(-1);
+    this.gpioMatrixInv.fill(0);
     this.bootMode = 'idle';
     this.image = null;
   }
@@ -895,6 +927,12 @@ export class ESP32S3 {
     this.mmio.set(P.I2C0 >>> 12, {
       read: (o) => this._i2cReadReg(o),
       write: (o, v) => this._i2cWriteReg(o, v),
+    });
+    // PCNT (0x60017000): the EC11 encoder arrives as quadrature edges on two
+    // GPIO-matrix input signals (see src/peripherals/pcnt.js).
+    this.mmio.set(PCNT_BASE >>> 12, {
+      read: (o) => this.pcnt.read(o),
+      write: (o, v) => this.pcnt.write(o, v),
     });
     this.mmio.set(P.WIFI_CTRL >>> 12, {
       read: (o) => this._wirelessRead(o),
@@ -1187,6 +1225,30 @@ export class ESP32S3 {
       const b = pin - 32;
       this.gpio.in1 = val ? (this.gpio.in1 | (1 << b)) : (this.gpio.in1 & ~(1 << b));
     }
+    // Anything routed from this pin through the GPIO matrix sees the level
+    // change: the PCNT channels are what the firmware's encoder depends on.
+    const level = val ? 1 : 0;
+    for (let sig = 0; sig < this.gpioMatrixIn.length; sig++) {
+      if (this.gpioMatrixIn[sig] !== pin) continue;
+      this.pcnt.signalChanged(sig, this.gpioMatrixInv[sig] ? (level ^ 1) : level);
+    }
+  }
+
+  /** Level a pin is driven to from outside (the board's pull-ups/inputs). */
+  gpioInputLevel(pin) {
+    if (pin < 0) return 0;
+    if (pin < 32) return (this.gpio.in >>> pin) & 1;
+    return (this.gpio.in1 >>> (pin - 32)) & 1;
+  }
+
+  /** GPIO-matrix input routing (`gpio_matrix_in`), what the PCNT sees. */
+  _gpioMatrixIn(gpio, signal, invert) {
+    if (signal < 0 || signal >= this.gpioMatrixIn.length) return;
+    this.gpioMatrixIn[signal] = gpio;
+    this.gpioMatrixInv[signal] = invert ? 1 : 0;
+    const raw = this.gpioInputLevel(gpio);
+    this.pcnt.signalLevel[signal] = raw;
+    this.pcnt.signalHigh[signal] = raw;
   }
 
   _applyGpio() {
@@ -1493,35 +1555,89 @@ export class ESP32S3 {
   }
 
   // =====================  I2C0 (SI4732)  ==============================
+  //
+  // Two drivers use this block in this project's history: the legacy `i2c`
+  // driver (a command list written in one go, polled) and the IDF v5.5
+  // `i2c_master` driver the 1.2.33 firmware links.  The latter programs **one**
+  // command, sets CTR.TRANS_START, and waits for an interrupt — so the model
+  // has to look like the hardware in the parts it reads:
+  //
+  //   SR (0x08)      bus_busy always 0 (a transfer finishes inside the write),
+  //                  rxfifo_cnt [13:8], txfifo_cnt [23:18]
+  //   FIFO_CONF(0x18) tx/rx fifo reset bits are accepted; the FIFOs are arrays
+  //   DATA (0x1c)    fifo_wdata / fifo_rdata: one byte per access
+  //   INT_RAW (0x20) END_DETECT 3, ARBITRATION_LOST 5, ACK_ERR 6,
+  //                  TRANS_COMPLETE 7, TIME_OUT 8, TRANS_START 9, NACK 10
+  //   INT_CLR (0x24) write-1-to-clear; INT_ENA (0x28); INT_STATUS = RAW & ENA
+  //   CTR (0x04)     bit 5 TRANS_START (self-clearing) starts the transfer
+  //   COMD0.. (0x58) byte_num [7:0], ack_check/exp, op_code [13:11]
+  //                  (0 restart, 1 write, 2 stop, 3 read, 4 end)
+  //
+  // A completed transfer raises TRANS_COMPLETE (and NACK when no device
+  // answered) through the interrupt matrix, which is what makes
+  // i2c_master_probe() and everything after it return instead of timing out.
   _i2cReadReg(o) {
-    if (o === 0x1c) { // DATA
-      return this.i2cRead.length ? this.i2cRead.shift() : 0;
+    switch (o) {
+      case 0x08: { // SR
+        const rx = this.i2c.rx.length;
+        return ((rx & 0x3f) << 8) >>> 0;
+      }
+      case 0x14: return 0;                       // STATUS: no stretch/state
+      case 0x1c: // DATA
+        return this.i2c.rx.length ? this.i2c.rx.shift() : 0xff;
+      case 0x20: return this.i2c.intrRaw >>> 0;
+      case 0x24: return 0;                       // INT_CLR is write-only
+      case 0x28: return this.i2c.intrEna >>> 0;
+      case 0x2c: return (this.i2c.intrRaw & this.i2c.intrEna) >>> 0;
+      case 0x04: return this.i2cRegs[0x04 >>> 2] & ~(1 << 5); // TRANS_START self-clears
+      default: return this.i2cRegs[o >>> 2] >>> 0;
     }
-    if (o === 0x04) return this.i2cRegs[0x04 >>> 2] & ~(1 << 5); // TRANS_START self-clearing
-    if (o === 0x14) return 0; // FIFO status
-    return this.i2cRegs[o >>> 2] >>> 0;
   }
 
   _i2cWriteReg(o, v) {
     v >>>= 0;
     const regs = this.i2cRegs;
-    if (o === 0x1c) { // DATA
-      this.i2cData.push(v & 0xff);
-      return;
+    switch (o) {
+      case 0x1c: // DATA: one TX byte into the FIFO
+        this.i2c.tx.push(v & 0xff);
+        return;
+      case 0x10: // SLAVE_ADDR: also selects the legacy transfer style for good
+        regs[0x10 >>> 2] = v;
+        this.i2cAddr7 = (v >> 1) & 0x7f;
+        this.i2c.legacyMode = true;
+        return;
+      case 0x18: // FIFO_CONF: honour the TX/RX FIFO reset bits
+        if (v & (1 << 13)) this.i2c.rx.length = 0;
+        if (v & (1 << 10)) this.i2c.tx.length = 0;
+        regs[0x18 >>> 2] = v & ~((1 << 13) | (1 << 10));
+        return;
+      case 0x20: return;                          // INT_RAW is status
+      case 0x24: // INT_CLR: write 1 to clear the raw bits
+        this.i2c.intrRaw &= ~v;
+        this._i2cRefreshIntr();
+        return;
+      case 0x28: // INT_ENA
+        this.i2c.intrEna = v;
+        this._i2cRefreshIntr();
+        return;
+      case 0x04: // CTR
+        regs[0x04 >>> 2] = v;
+        if (v & (1 << 5)) {
+          regs[0x04 >>> 2] &= ~(1 << 5);
+          this._i2cExecute();
+        }
+        return;
+      default:
+        regs[o >>> 2] = v;
+        if (o >= 0x58 && o < 0x98) this.i2c.cmdCount = Math.max(this.i2c.cmdCount, ((o - 0x58) >>> 2) + 1);
     }
-    if (o === 0x10) { // SLAVE_ADDR
-      regs[0x10 >>> 2] = v;
-      const raw = (v >> 1) & 0x7f;
-      this.i2cAddr7 = raw;
-      return;
-    }
-    if (o === 0x04) {
-      regs[0x04 >>> 2] = v;
-      if (v & (1 << 5)) this._i2cExecute();
-      return;
-    }
-    if (o >= 0x58 && o < 0x58 + 16 * 4) { regs[o >>> 2] = v; return; }
-    regs[o >>> 2] = v;
+  }
+
+  /** Drive the block's interrupt line from INT_STATUS (level, like the chip). */
+  _i2cRefreshIntr() {
+    const level = (this.i2c.intrRaw & this.i2c.intrEna) !== 0;
+    // ETS_I2C_EXT0_INTR_SOURCE = 42 (soc/interrupts.h, ESP32-S3)
+    this._setLevelSource(42, level);
   }
 
   i2cTarget() {
@@ -1531,54 +1647,93 @@ export class ESP32S3 {
     return null;
   }
 
+  /**
+   * Run the command(s) the driver programmed, against the virtual SI4732.
+   * One write to CTR.TRANS_START = one transfer = one TRANS_COMPLETE.
+   */
   _i2cExecute() {
     const regs = this.i2cRegs;
-    const dev = this.i2cTarget();
-    let acked = true;
+    const n = Math.max(1, Math.min(16, this.i2c.cmdCount));
+    this.i2c.cmdCount = 0;
+    this.i2c.transfers = (this.i2c.transfers || 0) + 1;
+    // Two protocols share this block: the legacy driver programs SLAVE_ADDR and
+    // writes only data, while `i2c_master` writes the address byte itself.  A
+    // programmed SLAVE_ADDR therefore means "legacy transfer, no address phase".
+    const legacy = !!this.i2c.legacyMode;
+    let dev = legacy ? this.i2cTarget() : null;
     let reading = false;
-    if (!dev) {
-      // no device at this address: fail the transaction
-      this.events.push({ t: Date.now(), type: 'i2c', text: `no ACK from 0x${this.i2cAddr7.toString(16)}` });
-    }
-    for (let i = 0; i < 16; i++) {
+    let expectAddress = false;   // a RESTART puts the next WRITE byte in the address phase
+    let nack = false;
+    let started = false;
+
+    for (let i = 0; i < n; i++) {
       const cmd = regs[(0x58 >>> 2) + i] >>> 0;
-      const op = (cmd >> 11) & 7;
-      if (op === 4) break; // END
-      if (op === 0) { // RSTART
-        reading = true;
-        if (dev) dev.prepareRead();
-        continue;
-      }
-      if (op === 2) { // STOP
-        if (dev) dev.stop();
+      const op = (cmd >>> 11) & 7;
+      // The legacy driver leaves byte_num 0 on a one-byte write (the early
+      // sample firmware does exactly this); treat it as one byte when the TX
+      // FIFO holds data.
+      const count = (cmd & 0xff) || (this.i2c.tx.length ? 1 : 0);
+      if (op === 4) break;                    // END
+      if (op === 6 || op === 0) {             // RESTART
+        // The slave address is the first byte the driver writes after a
+        // RESTART (`I2C_ADDRESS_TRANS_WRITE/READ(addr)` in its command list,
+        // byte_num counts it).  bit0 says read (1) or write (0).
+        if (legacy) {
+          if (!dev) nack = true;
+          else if (!started) { started = true; dev.start(true); }
+          else { reading = true; dev.prepareRead(); }   // repeated start: read phase
+          continue;
+        }
+        expectAddress = true;
         reading = false;
         continue;
       }
-      const count = (cmd & 0xff) || 1;   // byte_num field
-      if (op === 1) { // WRITE n bytes from the data FIFO
-        for (let k = 0; k < count && this.i2cData.length; k++) {
-          const b = this.i2cData.shift();
-          if (dev && !reading) dev.writeByte(b);
+      if (op === 2) {                         // STOP
+        if (dev) dev.stop();
+        expectAddress = false;
+        continue;
+      }
+      if (op === 1) {                         // WRITE count bytes from the TX FIFO
+        for (let k = 0; k < count; k++) {
+          const b = this.i2c.tx.length ? this.i2c.tx.shift() : 0xff;
+          if (expectAddress) {
+            expectAddress = false;
+            this.i2cAddr7 = (b >> 1) & 0x7f;
+            const target = this.i2cTarget();
+            if (!target) {
+              nack = true;
+              dev = null;
+              continue;
+            }
+            dev = target;
+            reading = (b & 1) === 1;
+            if (reading) dev.prepareRead(); else dev.start(true);
+            continue;
+          }
+          if (dev) dev.writeByte(b);
         }
         continue;
       }
-      if (op === 3) { // READ n bytes
+      if (op === 3) {                         // READ count bytes into the RX FIFO
         if (dev) {
           if (!reading) { reading = true; dev.prepareRead(); }
-          for (let k = 0; k < count; k++) this.i2cRead.push(dev.readByte());
+          for (let k = 0; k < count; k++) this.i2c.rx.push(dev.readByte());
         } else {
-          for (let k = 0; k < count; k++) this.i2cRead.push(0xff);
+          for (let k = 0; k < count; k++) this.i2c.rx.push(0xff);
         }
         continue;
       }
-      if (op === 6) { // RSTART variant (see TRM: 6 = RSTART on some parts)
-        reading = true;
-        if (dev) dev.prepareRead();
-      }
     }
-    regs[0x04 >>> 2] &= ~(1 << 5);
-    regs[0x20 >>> 2] |= acked ? 0 : (1 << 4);
-    this.i2cData.length = 0;
+    this.i2c.tx.length = 0;
+
+    let raw = 1 << 7;                          // TRANS_COMPLETE
+    if (nack) {
+      raw |= 1 << 10;                          // NACK
+      this.i2c.nacks = (this.i2c.nacks || 0) + 1;
+      this.events.push({ t: Date.now(), type: 'i2c', text: `no ACK from 0x${this.i2cAddr7.toString(16)}` });
+    }
+    this.i2c.intrRaw |= raw;
+    this._i2cRefreshIntr();
   }
 
   // =====================  virtual wireless control block  =============
@@ -2772,6 +2927,21 @@ export class ESP32S3 {
       const n = Math.ceil(bits / 8);
       for (let i = 0; i < n; i++) this.write8(base + i, fn(i));
     };
+
+    // GPIO matrix input routing.  `driver/pulse_cnt` connects each PCNT
+    // channel's edge/level GPIO with esp_rom_gpio_connect_in_signal(), i.e.
+    // this ROM entry point.  Recording the (signal -> pin) mapping is what lets
+    // the encoder's quadrature edges reach the pulse counter.
+    this.romStub('gpio_matrix_in', (cpu) => {
+      this._gpioMatrixIn(cpu.ar(2) & 0x3f, cpu.ar(3) & 0x7f, cpu.ar(4));
+      return undefined;
+    });
+    this.romStub('gpio_matrix_out', (cpu) => {
+      const gpio = cpu.ar(2) & 0x3f;
+      const signal = cpu.ar(3) & 0xff;
+      if (signal < this.gpioMatrixOut.length) this.gpioMatrixOut[signal] = gpio;
+      return undefined;
+    });
 
     this.romStub('esp_rom_opiflash_exec_cmd', (cpu) => {
       const sp = this.romCallerSp;

@@ -437,6 +437,9 @@ function flashAndBoot() {
       appOffset,
       extra: slotBytes.extra ? [{ name: '데이터', offset: extraOffset, bytes: slotBytes.extra }] : [],
       boot: $('boot-mode').value,
+      // 마법사를 한 번 마친 기기의 "settings" 파티션(NVS: setup=1 + 설정 blob).
+      // 이게 없으면 실기 펌웨어는 첫 부팅 설정 마법사로 빠집니다.
+      provision: $('chk-provision') ? $('chk-provision').checked : false,
     });
     const placed = report.slots.map((s) => `${s.name} 0x${s.offset.toString(16)} (${s.size} B)`).join(' · ');
     $('flash-status').textContent =

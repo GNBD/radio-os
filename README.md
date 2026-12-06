@@ -1,4 +1,4 @@
-# ATS-Mini Web Emulator — stage 20
+# ATS-Mini Web Emulator — stage 21
 
 ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터입니다.
 순수 ES Modules + Canvas + Web Audio로만 되어 있어 **빌드 도구가 필요 없습니다.**
@@ -22,6 +22,7 @@ ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터�
 - 18단계: **ROM 레이아웃 표(`ets_rom_layout_t`) 정정 → Wi-Fi `callx8 0` 돌파** · **`MOVSP`의 스필 영역 이동 구현** — 그 결과 `esp_wifi_init()`이 COEX 어댑터를 지나 `wifi_init: WiFi RX IRAM OP enabled`까지 반환하고, 스프라이트 그리기 루프의 `RETW a0=1` 트랩이 사라졌습니다. 프레임 내용(줄무늬)은 아직 남은 작업입니다
 - 19단계: **실기 펌웨어가 패널에 정상 스플래시를 그립니다** — 8080 버스 규약(2-cycle 명령의 둘째 바이트·`LCD_MISC`의 D/C·픽셀 버스트 앞 4바이트 헤더)과 이 모듈의 창/오프셋 모델(170×320·offset 35·`MV|MY`)을 바로잡아 세로 줄무늬가 사라졌습니다. **`esp_wifi_init()`의 `abort()`도 돌파**(SHA 가속기 모델·PHY ROM 함수 표·아날로그 I²C 상태·온도 센서)해 PHY 초기화까지 진행합니다. **웹 UI 전면 개선** — 키보드 전역 바인딩, OK가 더 이상 음소거를 토글하지 않음, 앱 `.bin` 자동 `0x10000` 배치, 플래시 맵 겹침 수정, 접이식 패널
 - 20단계: **PHY 전체 캘리브레이션이 끝까지 돕니다** — RF 프런트엔드(FE, `0x60006000`)의 캘리브레이션 완료 비트와 Wi-Fi MAC 전원(클럭 도메인) 핸드셰이크를 모델링해 `phy_init`이 **캘리브레이션 표를 저장**하고 지나갑니다. 그 뒤 `esp_wifi_start()`의 AP 브링업이 MAC 핸드셰이크를 통과합니다. **ROM `crc32_le`/`crc32_be` HLE**(NVS 페이지·엔트리 체크섬이 실제 값이 됨) · **`software_reset` 스텁**(`esp_restart()` 관측·코어 정지) · **`tools/nvs-image.mjs`**(실기 NVS 페이지 포맷으로 프로비저닝 이미지 생성, `--provision`)를 추가했습니다. 부팅은 첫 부팅 설정 마법사(`wifi_start_apsta()`)의 Wi-Fi AP 시작에서 멈춥니다(아래 20단계 참고)
+- 21단계: **실기 펌웨어가 라디오 메인 화면(`page_radio()`)을 그립니다** — NVS가 열리지 않던 진짜 원인은 ① 설정이 `nvs`가 아니라 **`settings` 파티션**에 있고 ② NVS 엔트리 키의 16바이트 필드가 **0xFF가 아니라 0x00 패딩**(아이템 해시에 그대로 들어감)이라는 두 가지였습니다. `loadFlashSlots({ provision: true })`가 마법사를 마친 기기의 `settings` 파티션(네임스페이스 `miniradio`: `setup`=1 + 92바이트 설정 blob)을 씁니다. **IDF 5.5 `i2c_master` 드라이버**(명령 1개 단위 전송 + 인터럽트)를 모델링해 가상 SI4732가 실제로 ACK하고 `si4732: init ok` → **`start band=VHF mode=FM freq=97500000 Hz`**까지 갑니다. **PCNT(펄스 카운터)**와 GPIO 매트릭스 입력 라우팅을 모델링해 EC11 엔코더가 디텐트당 4펄스로 셉니다. 부팅은 화면을 그린 뒤 **BLE/NimBLE 브링업**에서 멈춥니다(아래 21단계 참고)
 
 ![부팅 화면](docs/screenshot.png)
 
@@ -76,11 +77,12 @@ python3 -m http.server 8000
 | 메모리 | ✅ IRAM/DRAM(512 KiB alias), RTC slow, DROM `0x3C000000`·IROM `0x42000000` 64 KiB 페이지 MMU(**512엔트리 테이블 하나를 두 창이 공유** — 실리콘과 동일), 주변장치 MMIO | `tests/stage10.mjs` |
 | UART0 | ✅ FIFO TX/RX, STATUS, INT 레지스터 | 샘플 부팅 로그 |
 | ST7789 | ✅ SPI2 **와** 병렬(i80) 두 경로의 명령 파서, CASET/RASET/RAMWR/MADCTL/INVON 등, 320×170 RGB565 프레임버퍼 → Canvas. 19단계부터 **`Bus_Parallel8`의 실제 바이트 규약**(2-cycle 명령 = `CMD_VAL[7:0]`+`[23:16]`, D/C는 `LCD_MISC` 31/30/28, 버스트마다 4바이트 헤더)과 **모듈 창 모델**(170×320·offset 35·회전 3 = `MV\|MY`) | 54,528픽셀 렌더 + 실기 스플래시 320×170 |
-| SI4732 | ✅ I2C0(주소 0x11/0x63) `POWER_UP`/`GET_REV`/`SET_PROPERTY`/`FM/AM_TUNE_FREQ`/`*_STATUS`/`GET_FREQ` 응답 | 보드에서 리비전·RSSI 읽음 |
+| SI4732 | ✅ I2C0(주소 0x11/0x63) `POWER_UP`/`GET_REV`/`SET_PROPERTY`/`FM/AM_TUNE_FREQ`/`*_STATUS`/`GET_FREQ` 응답. 21단계부터 **IDF 5.5 `i2c_master` 드라이버**(주소 위상·`TRANS_COMPLETE` 인터럽트·RX/TX FIFO)로 실기 펌웨어가 직접 초기화 | `si4732: init ok`, `start band=VHF mode=FM freq=97500000 Hz` |
 | Mask ROM | ⚠️ 2,223개 심볼 테이블(ESP-IDF v5.2.3 `esp32s3.rom*.ld`) + 주요 함수 HLE 스텁(`ets_printf`, `uart_tx_one_char`, `Cache_*`, libc, **libgcc 64비트 연산**, **regi2c**, `esp_rom_opiflash_exec_cmd` …) | `src/chips/esp32s3/rom-table.js`, `src/soc/esp32s3.js` |
 | 병렬 LCD | ✅ `LCD_CAM` 8비트 8080(명령/데이터 위상) + `GDMA` IN 디스크립터 체인 → ST7789 프레임버퍼. GPIO 토글(bit-bang) 경로도 같은 패널로 연결 | `tests/lcd-i80-test.mjs` (16×8 스트립 0픽셀 오차) |
 | SHA 가속기 | ✅ `SHA_MODE/TEXT/START/CONTINUE/BUSY/H` — 한 블록 압축(SHA-1/224/256)을 OpenSSL 결과와 대조. SHA-384/512는 블록만 세고 상태는 계산하지 않습니다 | `tests/stage19.mjs` |
-| Wi-Fi / BLE | ⚠️ 가상 상태 머신(스캔·연결·광고·IP). 실기 블롭은 `esp_wifi_init()`까지 실제로 실행되지만 PHY 캘리브레이션은 아래 한계 참고 | UI 패널 · `tests/real-firmware-boot.mjs` |
+| Wi-Fi / BLE | ⚠️ 가상 상태 머신(스캔·연결·광고·IP). 실기 블롭은 `esp_wifi_init()`·PHY 캘리브레이션·AP 브링업까지 실제로 실행되지만 NimBLE 브링업은 아래 한계 참고 | UI 패널 · `tests/real-firmware-boot.mjs` |
+| PCNT | ✅ 4유닛 × 2채널, `CONF0/CONF1/CONF2/CNT/CTRL`·상/하한 포화, GPIO 매트릭스 입력 라우팅으로 EC11 4X 디코딩 | `tests/stage21.mjs`, 실기 `CONF0=0x46490450` |
 | 오디오 | ⚠️ 브라우저 합성음(방송/CW/RTTY/SSTV/MP3). 펌웨어가 만든 PCM이 아님 | `src/peripherals/audio.js` |
 
 ### 실제 펌웨어로 확인한 결과 (정직한 범위)
@@ -1008,11 +1010,11 @@ SHA-1/256/연속 블록 vs OpenSSL, PHY ROM 표·아날로그 I²C idle·온도 
 레코드(`miniradio`, 인덱스 1)를 그대로 유지하고, Wi-Fi 스택이 여는
 `misc`/`nvs.net80211`을 인덱스 2·3으로 **뒤에 덧붙입니다**(`tests/stage20.mjs`).
 
-다만 앱의 `storage_load_settings()`는 부팅 48 ms에 여전히
-`W storage: nvs open 실패`를 남깁니다(이 바이너리의 `s_part`는 "settings"
-파티션을 subtype `phy`로 찾지 못해 기본 `nvs` 파티션을 쓰는데, 그 open이
-실패하는 지점은 아직 원인 미확정). 그래서 `setup`=1 키가 읽히지 않고 마법사가
-그대로 뜹니다. **다음 단계의 첫 번째 일**입니다.
+앱의 `storage_load_settings()`는 이때 부팅 48 ms에 여전히 설정을 읽지 못합니다
+(그 원인은 21단계에서 확정: ① 설정은 `nvs`가 아니라 **`settings` 파티션**에
+있고 ② NVS **엔트리 키의 0x00 패딩**이 아이템 해시에 들어가 우리 페이지의 키가
+`nvs_get_*()`에서 전부 miss였습니다). 그래서 `setup`=1 키가 읽히지 않고 마법사가
+그대로 떴습니다. **21단계가 이 두 가지를 고칩니다.**
 
 #### 5) `software_reset` 스텁
 
@@ -1043,6 +1045,123 @@ SHA-1/256/연속 블록 vs OpenSSL, PHY ROM 표·아날로그 I²C idle·온도 
 요청·승인, `crc32_le`/`crc32_be`(표준 벡터 + ROM 스텁 경유), `software_reset`의
 코어 정지, NVS 이미지의 헤더·상태표·엔트리 CRC, 그리고 이미지가 있을 때만 도는
 실기 회귀(`phy_init` 완료·캘리브레이션 저장·AP 브링업·NVS 페이지 채택). `npm test` **0 FAIL**.
+
+### 21단계: 라디오 메인 화면 — NVS 해시, i2c_master, PCNT 엔코더
+
+20단계는 "설정을 못 읽어서 첫 부팅 마법사로 빠진다"에서 멈췄습니다. 이번 단계는
+그 원인을 **두 개의 구체적인 사실**로 확정하고, 그 뒤에 있던 두 관문(SI4732 I²C,
+엔코더)을 모델링해 **실기 펌웨어가 라디오 메인 화면을 그리는 것**까지 갔습니다.
+
+#### 1) 설정은 `nvs` 파티션이 아니라 `settings` 파티션에 있습니다
+
+```c
+// components/storage/storage.c
+nvs_flash_init();                                    // "nvs" — Wi-Fi 스택의 것
+esp_partition_find_first(DATA, NVS, "settings");     // ← 이걸 찾으면
+nvs_flash_init_partition("settings");                s_part = "settings";
+nvs_open_from_partition("settings", "miniradio", READONLY, &h);
+```
+
+20단계의 `--provision`은 `nvs` 파티션에 `setup`을 썼습니다. 그래서 앱은 빈
+`settings` 파티션을 포맷하고 `nvs_open_from_partition(...)`에서
+`ESP_ERR_NVS_NOT_FOUND`를 받았습니다. 이제 `tools/nvs-image.mjs`가 **파티션
+라벨과 무관하게** 네임스페이스 여러 개와 BLOB(스팬 엔트리)을 쓸 수 있고,
+`loadFlashSlots({ provision: true })`가 `settings` 파티션에
+"마법사를 한 번 마친 기기"의 내용을 넣습니다 — 네임스페이스 `miniradio`,
+`setup`=1(U8), `settings`=92바이트 blob.
+
+#### 2) NVS 엔트리 키는 **0x00 패딩**입니다 — 그리고 그게 해시에 들어갑니다
+
+이게 진짜 함정이었습니다. 20단계의 페이지는 네임스페이스 레코드가 **정상으로
+읽혔습니다**(`storage: NVS initialized`). 그런데 키가 있는 모든 읽기는
+실패했습니다. 이유는 `nvs_open()`은 성공했기 때문입니다:
+
+- `Storage::init()`은 네임스페이스 목록을 **키 없이 브루트포스**로 만듭니다
+  (`p.findItem(NS_INDEX, U8, nullptr, …)` → 해시 리스트를 쓰지 않음).
+- 반면 `nvs_get_u8/blob()`은 `Page::findItem()`의 **해시 리스트**를 먼저 봅니다.
+  해시는 `Item::calculateCrc32WithoutValue() & 0xFFFFFF` =
+  `crc32_le(nsIndex) → crc32_le(key[16]) → crc32_le(chunkIndex)`.
+- `Item::Item()`은 키 16바이트를 0xFF로 채운 뒤 `strncpy`하므로 **나머지는 0x00**
+  입니다. 20단계 이미지는 0xFF로 채웠습니다 → 해시가 다름 → `mHashList.find()`가
+  `SIZE_MAX`를 돌려주고 `findItem()`이 곧바로 `ESP_ERR_NVS_NOT_FOUND`.
+  네임스페이스 레코드는 브루트포스라 이 검사를 피해 갔습니다.
+
+`tests/stage21.mjs`가 두 해시를 나란히 계산해 고정합니다(0xFF 패딩은 다른 값).
+`storage: 설정 값 로드: freq=97500000 Hz band=0 mode=0 vol=40`이 그 증거입니다.
+
+BLOB은 `Page::writeItem()`의 **스팬 엔트리** 형식(1 헤더 + 32바이트 페이로드
+엔트리들, 헤더의 `varLength{dataSize, 0xFFFF, dataCrc32}`)으로 씁니다. ESP-IDF
+v5.5의 `Storage::readItem()`은 "이전 버전 인덱스 없는 blob" 경로로 이것을 그대로
+읽습니다(1.2.33이 쓰는 `BLOB_IDX`+청크 형식은 아직 재현하지 않았습니다 — 5절).
+
+#### 3) SI4732는 IDF 5.5 `i2c_master` 드라이버로 답합니다 (`_i2cExecute`)
+
+새 드라이버는 20단계의 legacy `i2c` 드라이버와 다르게 동작합니다:
+
+| 항목 | legacy `i2c` | `i2c_master` (1.2.33) | 모델 |
+|---|---|---|---|
+| 주소 | `SLAVE_ADDR(0x10)` 레지스터 | **주소 바이트를 TX FIFO에 넣고** `RESTART` 다음 `WRITE`의 `byte_num`에 포함 | SLAVE_ADDR이 쓰였으면 legacy, 아니면 주소 위상 |
+| 전송 | 명령 리스트 한 번에 | **명령 하나 + `TRANS_START`**, 완료는 인터럽트 | `TRANS_START` 쓰기 안에서 그 전송을 실행 |
+| 완료 | `INT_RAW` 폴링 | `INT_STATUS`(RAW&ENA) → 매트릭스 소스 42 | `TRANS_COMPLETE(bit7)` / `NACK(bit10)`, `INT_CLR` |
+| 데이터 | `DATA(0x1C)` | `SR(0x08)`의 `rxfifo_cnt[13:8]` 확인 후 `DATA` | RX/TX FIFO 배열 + SR 카운트 |
+
+이걸로 `i2c_master_probe()`가 "probe device timeout" 없이 ACK를 받고,
+`si4732_init()`이 `POWER_UP`/`GET_REV`/`SET_PROPERTY`를 주고받습니다. 그 결과:
+
+```
+I (2036) si4732: init ok (addr=0x11, 100000 Hz)
+I (2036) audio: init ok (volume=40)
+I (2750) main: start band=VHF mode=FM freq=97500000 Hz vol=40 patch=8840
+```
+
+`start band=…` 바로 다음 줄들이 `page_radio(); display_flush();`입니다. 패널은
+**246,500픽셀**을 받고 프레임은 FM 화면(97.50 MHz, RSSI/SNR, RDS, SIG)입니다.
+
+#### 4) PCNT 엔코더 (`src/peripherals/pcnt.js`)
+
+`components/encoder/encoder.c`는 IDF rotary encoder 예제 그대로 **PCNT**를 씁니다
+(`pcnt_unit_get_count()` = `CNT` 레지스터). 모델은 실리콘의 규칙을 따릅니다:
+
+- 채널마다 **edge 입력**(`PCNT_SIG_CHn`)과 **level 입력**(`PCNT_CTRL_CHn`)이 있고,
+  edge에서 `ch0_pos/neg_mode`(keep/increase/decrease)만큼 세고 level이 낮으면
+  `ch0_lctrl_mode`(inverse)로 부호를 뒤집습니다. A를 채널 0의 edge·B를 level,
+  B를 채널 1의 edge·A를 level로 배선하면 **디텐트당 ±4**(4X)가 됩니다.
+- `CONF0`(0x00/0x0C/0x18/0x24) · `CONF2`(상/하한) · `CNT`(0x30..) · `CTRL`(0x60,
+  2u=리셋·2u+1=일시정지) 레지스터를 그대로 둡니다.
+- GPIO는 `esp_rom_gpio_connect_in_signal()`(`gpio_matrix_in`, ROM `0x40001A94`)이
+  기록하는 **GPIO 매트릭스 입력 라우팅**으로 연결됩니다. 실기 부팅 뒤 실제 값:
+  `33->2 34->1 35->1 36->2` (= CH0 edge A2, CH1 edge B1, CTRL0/1은 서로의 선),
+  `CONF0 = 0x46490450`, 상/하한 `0x7FFF/0x8000`.
+- 디텐트 하나를 돌리면 `CNT`가 **+4**, 반대로 돌리면 0으로 돌아옵니다. 드라이버가
+  `÷4`로 정규화하므로 `encoder_get_delta()`가 ±1이 됩니다(`tests/stage21.mjs`).
+
+#### 5) 21단계 실기 `.bin` 결과 (정직한 범위)
+
+앱 + 파티션 테이블 + **프로비저닝된 `settings` 파티션**, 앱 직부팅, 엔코더 정지:
+
+- **CPU0 14,856,038 + CPU1 14,841,325 명령**(총 29.7M, 13.0 s).
+- 통과: PSRAM · LittleFS · `lua selftest ok` · `encoder EC11 init` ·
+  `LovyanGFX init ok` · `sprite 320x170` · **`storage: NVS initialized`** ·
+  **`설정 값 로드: freq=97500000 Hz band=0 mode=0 vol=40`** (마법사 건너뜀) ·
+  `battery init ok` · **`si4732: init ok`** · **`audio: init ok`** ·
+  **`start band=VHF mode=FM freq=97500000 Hz`** · **패널 246,500픽셀**(FM 메인 화면).
+- 정지: 화면을 그린 뒤 `mod: mods disabled` → `BLE_INIT: …` →
+  **`BLE_INIT: Malloc failed`** → `ILLEGAL 0x000000 @0x403829EC`(NimBLE 브링업).
+  내부 DRAM 힙이 이 코어에서 그만큼 남지 않는 것으로 보이며, **22단계의 첫 일**입니다.
+- 아직: ① 라디오 글자의 `textWidth()`가 0이라 `TC_DATUM` 텍스트가 지정한 x에서
+  시작합니다(19단계부터의 관찰, 화면 내용은 맞습니다). ② 1.2.33이 쓰는 NVS
+  `BLOB_IDX` 형식. ③ 메인 루프가 돌지 않아(위 BLE 정지) 엔코더 회전이 **화면의
+  주파수를 바꾸는 것**은 아직 관측할 수 없습니다 — PCNT 카운트·라우팅·설정은
+  실기 펌웨어가 직접 쓴 값으로 검증했습니다.
+
+검증: `tests/stage21.mjs` (54검사) — 키 0x00 패딩과 아이템 해시(0xFF와 비교),
+`settings` 파티션 이미지(헤더 CRC·상태표·스팬·페이로드 CRC·92바이트 blob),
+PCNT 4X/방향/리셋/일시정지/포화, `i2c_master` 레지스터 프로토콜(주소 위상·ACK·
+NACK·`TRANS_COMPLETE`/`INT_CLR`·`GET_REV`·`FM_TUNE_FREQ`), 그리고 이미지가 있을
+때만 도는 실기 회귀(설정 로드·SI4732·`start band`·패널·PCNT 카운트). `npm test` **0 FAIL**.
+새 도구: `tools/panel-png.mjs`(패널 → PNG, `--slots … --provision --detents N`).
+
+![라디오 메인 화면](docs/screenshot-stage21.png)
 
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
 
@@ -1237,7 +1356,7 @@ ROM 주소는 ESP-IDF `esp32s3.rom.ld`·`esp32s3.rom.libc.ld`의 실제 주소�
 - **인터럽트는 1단계(레벨1)만** — `INTENABLE`/`INTERRUPT`/`INTCLEAR`, `PS.INTLEVEL`, 벡터(`VECBASE+0x300`)·`RFE`/`RFI`를 구현했고 SYSTIMER·TIMG0 알람을 CPU 인터럽트로 올립니다. 6단계에서 `_xtos_ints_on/off`·`xthal_get/set_ccompare`·`xthal_get_ccount`·`xthal_set_intclear` ROM 스텁, CCOMPARE 코어 타이머 인터럽트, 레벨 소스 추적(`_setLevelSource`)을 연결했고, 7단계에서 **코어 간 IPI**(`SYSTEM_CPU_INTR_FROM_CPU_0..3` → 매트릭스 소스 79..82)를 넣었습니다. 다만 앱의 레벨1 벡터 슬롯이 `break 1,0`으로 끝나 실제 핸들러 설치 경로는 아직 모델링하지 못했습니다(README 7단계 참고). 다중 레벨·NMI·디버그 예외는 없습니다.
 - **외부 메모리 창은 실제와 같은 32MB** — d-bus `0x3C000000`·I-bus `0x42000000` 각 512 × 64KB, 엔트리 단위로 플래시/PSRAM 페이지가 번역됩니다. 플래시는 16MB(W25Q128) 한 벌, PSRAM은 8MB 배열입니다.
 - **윈도우는 실리콘과 같은 16×4 링** — `WINDOWBASE`/`WINDOWSTART`가 실제 레지스터이고 `WindowOverflow/Underflow` 벡터(스필/리필)가 실행됩니다(8단계).
-- **ESP-IDF 완전 부팅은 아직** — 20단계 기준 실기 `GNBD_miniradio_1.2.33_app.bin`은 `app_main` → LittleFS 마운트/포맷 → `lua selftest ok` → `encoder init` → `display_init()` → 패널 스플래시 → `esp_wifi_init()` 반환 → **`phy_init` 전체 캘리브레이션 완료(캘리브레이션 표 저장)** → **`esp_wifi_start()`의 AP 브링업(`wifi:mode : sta … + softAP`, `enable tsf`)**까지 갑니다. 남은 관문: ① **Wi-Fi AP 시작 완료** — 그 다음(`esp_netif_lwip: DHCP server started`)에서 실기 블롭이 비컨 버퍼를 할당하지 못하고(`wifi:alloc eb len=752 type=4 fail`) MAC TX/DMA 경로를 기다리는 상태로 멈춥니다. 이 경로는 이 저장소가 모델링하지 않는 부분입니다. ② 이 AP 시작은 **첫 부팅 설정 마법사**(`setup_mode()` → `wifi_start_apsta()`)의 첫 동작이라, 메인 라디오 화면은 그 뒤에 있습니다. ③ 앱의 `storage_load_settings()`가 부팅 48 ms에 `nvs open` 실패를 남깁니다(아래 20단계 4절).
+- **ESP-IDF 완전 부팅은 아직** — 21단계 기준 실기 `GNBD_miniradio_1.2.33_app.bin`은 `app_main` → LittleFS 마운트/포맷 → `lua selftest ok` → `encoder init` → `display_init()` → 패널 스플래시 → `esp_wifi_init()` 반환 → **`phy_init` 전체 캘리브레이션 완료(캘리브레이션 표 저장)** → **`esp_wifi_start()`의 AP 브링업(`wifi:mode : sta … + softAP`, `enable tsf`)**까지 갑니다(그리고 `settings` 파티션이 프로비저닝된 기기에서는) **`start band=…` + `page_radio()`(패널 246,500픽셀, FM 메인 화면)**까지 갑니다. 남은 관문: ① **NimBLE 브링업** — 화면을 그린 뒤 `BLE_INIT: Malloc failed` → `ILLEGAL 0x000000 @0x403829EC`로 멈춥니다(내부 DRAM 힙 부족으로 보입니다). 그래서 메인 루프가 돌지 않아 엔코더 회전이 화면 주파수를 바꾸는 것까지는 아직 관측하지 못합니다. ② **`textWidth()`가 0** — LGFX의 `TC_DATUM` 글자가 가운데가 아니라 지정한 x에서 시작합니다(내용은 정확). ③ 1.2.33이 쓰는 NVS `BLOB_IDX`+청크 형식(현재 프로비저닝은 v5.5가 여전히 읽는 v1 스팬 형식). ④ Wi-Fi AP 시작은 `setup=`1이 없는 **공장 초기 기기**에서만 도는 경로이고, 그 AP 브링업은 비컨 버퍼 할당(`wifi:alloc eb len=752`)에서 멈춥니다.
 - **병렬 LCD 검증 범위** — `LCD_CAM`(8080 i80) + GDMA 경로는 샘플 펌웨어와 **실기 `.bin`(19단계: 정상 스플래시)** 둘 다에서 확인했습니다. 실기 경로는 `Bus_Parallel8`의 바이트 규약(2-cycle 명령·`LCD_MISC` D/C·버스트 4바이트 헤더)과 170×320·offset 35·`MV|MY` 창 모델을 그대로 따릅니다. RGB/YUV 변환·카메라·AFIFO 백프레셔는 모델링하지 않습니다. LGFX의 `textWidth()`가 0을 돌려주는 바람에 `TC_DATUM` 글자가 가운데가 아니라 지정한 x에서 시작합니다(화면 내용은 읽을 수 있습니다).
 - **Xtensa 확장 미구현** — 단정밀도 FPU는 17단계에서 서브셋(`ADD/SUB/MUL/MADD/MSUB/…S`, `FLOAT/TRUNC`, `LSI/SSI`, 비교·조건 이동)을 구현했습니다. 그 밖의 FP(`RECIP0/SQRT0` 등)·MAC16·ESP32-S3 벡터(`ee.*`) 명령은 만나면 `Illegal instruction`으로 정지하고 PC/명령/이유를 표시합니다.
 - **Wi-Fi/BLE는 드라이버가 아님** — UI가 조작하는 가상 상태 머신이며, 펌웨어는 `0x600A0000` 가상 제어 블록으로 켜고 끌 수만 있습니다.

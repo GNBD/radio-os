@@ -2,8 +2,10 @@
 //
 //   node tests/real-firmware-boot.mjs <app.bin> [maxInsns]
 //   node tests/real-firmware-boot.mjs --slots <bootloader.bin> <partitions.bin> <app.bin> [maxInsns]
-//   ... --provision   also writes a provisioned NVS page ("setup"=1) into the
-//                     "nvs" partition before booting (tools/nvs-image.mjs)
+//   ... --provision   also writes the NVS contents a device has after its first
+//                     boot wizard: the "settings" partition gets namespace
+//                     "miniradio" with setup=1 and the settings blob
+//                     (tools/nvs-image.mjs, loadFlashSlots({provision}))
 //   REAL_FW=path/to/app.bin node tests/real-firmware-boot.mjs
 //
 // Loads a real ESP-IDF application image into the emulated ESP32-S3 and
@@ -19,8 +21,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ESP32S3, ROM_SYMBOLS } from '../src/soc/esp32s3.js';
-import { describeImage, parsePartitions } from '../src/soc/image.js';
-import { makeNvsImage } from '../tools/nvs-image.mjs';
+import { describeImage } from '../src/soc/image.js';
 
 const args = process.argv.slice(2);
 let slotPaths = null;
@@ -55,21 +56,21 @@ let report;
 if (slotPaths) {
   const rd = (p) => (p && fs.existsSync(p) ? new Uint8Array(fs.readFileSync(p)) : null);
   const slots = { bootloader: rd(slotPaths.bootloader), partitions: rd(slotPaths.partitions), app: rd(slotPaths.app) };
-  report = soc.loadFlashSlots({ ...slots, boot: (slots.bootloader && !forceApp) ? 'bootloader' : 'app' });
+  report = soc.loadFlashSlots({ ...slots, boot: (slots.bootloader && !forceApp) ? 'bootloader' : 'app', provision });
   mode = report.boot;
   console.log('  flash slots: ' + report.slots.map((s) => `${s.name}@0x${s.offset.toString(16)}(${s.size}B)`).join(' '));
   if (provision) {
-    // A device that has been through the setup wizard once: the settings live
-    // in NVS and `setup`=1 tells app_main to go straight to the radio UI.  The
-    // firmware reads this through its own nvs_flash; nothing is patched.
-    const tbl = parsePartitions(slots.partitions, 0);
-    const nvs = tbl.entries.find((e) => e.label === 'nvs');
-    if (nvs) {
-      const sectors = Math.floor(nvs.size / 4096);
-      soc.flash.set(makeNvsImage({ sectors, entries: [{ key: 'setup', type: 'U8', value: 1 }] }), nvs.offset);
-      console.log(`  provisioned: NVS page at 0x${nvs.offset.toString(16)} (${sectors} sectors), key "setup"=1`);
+    // `loadFlashSlots({ provision })` already wrote it; report what it did.  A
+    // device that has been through the setup wizard once keeps these in the
+    // **"settings"** partition (the firmware opens it with
+    // nvs_flash_init_partition("settings") / nvs_open_from_partition(...,
+    // "miniradio", ...)), never in "nvs" — that one belongs to the Wi-Fi stack.
+    if (report.provisioned) {
+      const p = report.provisioned;
+      console.log(`  provisioned: NVS "${p.partition}" at 0x${p.offset.toString(16)} (${p.sectors} sectors), `
+        + `namespace "miniradio": setup=1 + settings blob`);
     } else {
-      console.log('  provisioned: no "nvs" partition in the table, skipped');
+      console.log('  provisioned: no "settings" partition in the table, skipped');
     }
   }
 } else {
@@ -141,6 +142,10 @@ const milestones = [
   ['PLL calibration timeout', /pll_cal exceeds 2ms/],
   ['PHY full calibration completed (cal table saved)', /Saving new calibration data/],
   ['Wi-Fi AP bring-up (MAC clock domain acknowledged)', /wifi:mode : sta .* softAP/],
+  ['settings read from NVS (storage_load_settings)', /storage: .*freq=[0-9]+ Hz/],
+  ['SI4732 init (i2c_master)', /si4732: init ok \(addr=0x/],
+  ['radio tuned + page_radio (start band=…)', /main: start band=/],
+  ['BLE/NimBLE bring-up (next wall)', /BLE_INIT: Malloc failed/],
   ['firmware panic (abort)', /abort\(\) was called at PC/],
 ];
 
@@ -201,6 +206,7 @@ if (soc.resetRequested) console.log(`  reset requested: ${soc.resetRequested.fn}
 const encA = soc.pinmap.get('encoder.a');
 const encB = soc.pinmap.get('encoder.b');
 const encSW = soc.pinmap.get('encoder.btn');
+const pcntBefore = soc.pcnt ? soc.pcnt.count[0] : 0;
 const siBefore = soc.si4732.lastCommand;
 const freqBefore = soc.si4732.state().freqMHz;
 if (encA >= 0 && encB >= 0) {
@@ -219,8 +225,9 @@ if (encA >= 0 && encB >= 0) {
 const siAfter = soc.si4732.lastCommand;
 const freqAfter = soc.si4732.state().freqMHz;
 const reacted = siAfter !== siBefore || freqAfter !== freqBefore;
-console.log(`  encoder reaction after boot: ${reacted ? 'yes' : 'no'}` +
-  ` (tune ${freqBefore.toFixed(2)} -> ${freqAfter.toFixed(2)} MHz, last cmd ${siAfter})`);
+console.log(`  encoder after boot: PCNT ${pcntBefore} -> ${soc.pcnt ? soc.pcnt.count[0] : '?'} pulses ` +
+  `(4 = one detent); tune ${freqBefore.toFixed(2)} -> ${freqAfter.toFixed(2)} MHz, last cmd ${siAfter}; ` +
+  `the app ${reacted ? 'reacted' : 'was not in its main loop (stopped at BLE init)'}`);
 
 // What the run proves: the core really executes the image (entry -> flash-mapped
 // code -> ROM calls), the MMU/flash/PSRAM path is used, and the run is
