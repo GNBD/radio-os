@@ -253,6 +253,23 @@ export class LcdCam {
   _startTransfer(flags = 0) {
     const user = flags >>> 0;
     const cmdVal = this.regs[LCD_CAM.LCD_CMD_VAL >>> 2] >>> 0;
+    // On the 8-bit bus the driver sends *every* byte through LCD_CMD_VAL with
+    // LCD_CMD set, and carries the 8080 D/C level in LCD_MISC bit 30 (0 for a
+    // command byte, 1 for a data byte).  Taking LCD_CMD to mean "this is a
+    // command" turned every CASET/RASET argument and every panel-init parameter
+    // into a command byte: the real firmware's init stream went out as
+    // 13 b2 b 0b 0 33 33 ... with DC stuck low, so the panel stayed on its
+    // reset window and each row was written against x1..319.
+    const misc = this.regs[LCD_CAM.LCD_MISC >>> 2] >>> 0;
+    // LCD_MISC bits 31/30/28 (lcd_cam_reg.h): CD_IDLE_EDGE, CD_CMD_SET,
+    // CD_DATA_SET.  The 8080 D/C line is the idle level outside a phase, its
+    // inverse during a phase whose *_SET bit is set, and the idle level during
+    // a phase whose *_SET bit is clear.  The real driver programs
+    // 0xC0000000 for a command byte (idle=1, cmd=1 -> DC 0) and 0x80000000 for
+    // a data byte (DC 1), sending both through LCD_CMD_VAL with LCD_CMD set.
+    const cdIdle = (misc >>> 31) & 1;
+    const cdCmd = (misc >>> 30) & 1 ? (cdIdle ^ 1) : cdIdle;
+    const cdData = (misc >>> 28) & 1 ? (cdIdle ^ 1) : cdIdle;
     const hasCmd = (user & LCD_USER.CMD) !== 0;
     const hasDout = (user & LCD_USER.DOUT) !== 0;
     const twoCycleCmd = (user & LCD_USER.CMD_2_CYCLE_EN) !== 0;
@@ -261,18 +278,22 @@ export class LcdCam {
     this.transfers++;
     if (this.panel) {
       if (hasCmd) {
-        this.panel.setDC(0);
+        this.panel.setDC(cdCmd);
+        // With LCD_CMD_2_CYCLE_EN the 8-bit bus clocks out two bytes: the ones
+        // LovyanGFX's Bus_Parallel8 puts at LCD_CMD_VAL[7:0] and [23:16].
+        //   writeData():  val = data | data << 8      -> byte0 = d0, [23:16] = d1
+        //   writeBytes(): val = d0 | d1 << 16, then  -> d2, d3 before the DMA
+        // Both layouts agree on [7:0] + [23:16].  Sending one byte per command
+        // dropped the second CASET/RASET argument and, worse, three bytes
+        // out of every four-byte DMA header in writeBytes(), which sheared the
+        // whole frame one pixel to the left per row.
         this.panel.writeByte(cmdVal & 0xff);
-        // On an 8-bit 8080 bus LCD_CMD_2_CYCLE_EN only stretches the command
-        // phase; it is LCD_2BYTE_EN (16-bit data) that puts a second byte on
-        // the bus.  Sending the high byte for 2-cycle commands shifted every
-        // CASET/RASET argument by one byte, so the panel windows came out as
-        // 1-pixel-high strips and the frame stayed black.
-        if (twoByte) this.panel.writeByte((cmdVal >>> 8) & 0xff);
+        if (twoCycleCmd) this.panel.writeByte((cmdVal >>> 16) & 0xff);
+        else if (twoByte) this.panel.writeByte((cmdVal >>> 8) & 0xff);
         this.state.lastCmd = cmdVal & 0xff;
       }
       if (hasDout) {
-        this.panel.setDC(1);
+        this.panel.setDC(cdData);
         // A data phase always means pixels for the command just issued
         // (RAMWR/CASET-less streams); keep the panel in pixel mode.
         this.panel.ramwrActive = true;

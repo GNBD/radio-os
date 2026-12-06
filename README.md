@@ -1,4 +1,4 @@
-# ATS-Mini Web Emulator — stage 18
+# ATS-Mini Web Emulator — stage 19
 
 ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터입니다.
 순수 ES Modules + Canvas + Web Audio로만 되어 있어 **빌드 도구가 필요 없습니다.**
@@ -20,6 +20,7 @@ ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터�
 - 14단계: **Xtensa 윈도우드 ABI의 `setjmp`/`longjmp`** — `WINDOWSTART`/`WINDOWBASE`를 실제 레지스터로 만들고(read-back 포함), ROM `setjmp`(0x4000144C) HLE가 **newlib `jmp_buf` 68바이트 레이아웃**을 그대로 쓰게 했습니다. `longjmp`가 창을 모두 무효화(`wsr WINDOWSTART`)한 뒤 `RETW`→**윈도우 언더플로 벡터**로 a0..a3를 되살리는 경로가 이제 실제로 돕니다. 그 결과 **Lua 셀프테스트의 오류 경로가 끝까지 돌아 앱이 `display_init` 앞까지 진행**합니다(다음 관문: 창 겹침 레지스터 오염)
 - 17단계: **실기 펌웨어가 `display_init()`을 통과해 패널을 실제로 구동**(`LovyanGFX init ok` · `sprite 320x170 (PSRAM)` · 패널 167,991픽셀)
 - 18단계: **ROM 레이아웃 표(`ets_rom_layout_t`) 정정 → Wi-Fi `callx8 0` 돌파** · **`MOVSP`의 스필 영역 이동 구현** — 그 결과 `esp_wifi_init()`이 COEX 어댑터를 지나 `wifi_init: WiFi RX IRAM OP enabled`까지 반환하고, 스프라이트 그리기 루프의 `RETW a0=1` 트랩이 사라졌습니다. 프레임 내용(줄무늬)은 아직 남은 작업입니다
+- 19단계: **실기 펌웨어가 패널에 정상 스플래시를 그립니다** — 8080 버스 규약(2-cycle 명령의 둘째 바이트·`LCD_MISC`의 D/C·픽셀 버스트 앞 4바이트 헤더)과 이 모듈의 창/오프셋 모델(170×320·offset 35·`MV|MY`)을 바로잡아 세로 줄무늬가 사라졌습니다. **`esp_wifi_init()`의 `abort()`도 돌파**(SHA 가속기 모델·PHY ROM 함수 표·아날로그 I²C 상태·온도 센서)해 PHY 초기화까지 진행합니다. **웹 UI 전면 개선** — 키보드 전역 바인딩, OK가 더 이상 음소거를 토글하지 않음, 앱 `.bin` 자동 `0x10000` 배치, 플래시 맵 겹침 수정, 접이식 패널
 
 ![부팅 화면](docs/screenshot.png)
 
@@ -33,20 +34,29 @@ python3 -m http.server 8000
 # 브라우저에서 http://localhost:8000/index.html
 ```
 
-페이지를 열면 내장 샘플 펌웨어가 자동으로 부팅합니다. 화면 위 **BOOT SAMPLE** 버튼으로 언제든 다시 부팅할 수 있습니다.
+페이지를 열면 내장 샘플 펌웨어가 자동으로 부팅합니다. **샘플 부팅** 버튼으로 언제든 다시 부팅할 수 있습니다.
+
+화면은 한 눈에 보이는 부분과 접어 둔 부분으로 나뉩니다.
+
+- **보이는 것**: 320×170 LCD · 큰 **◀ OK ▶ LONG** 네 버튼 · **.bin 올리기** · **상태 한 줄** ·
+  **🔊 소리 / RESET / 샘플 부팅**.
+- **접힌 것** (`+` 를 눌러 펼침): 가상 플래시 멀티 슬롯 · CPU 레지스터 · UART0 콘솔 · 가상 SI4732 ·
+  가상 무선 · 핀맵 · 주변장치/로그.
 
 ### 만든 사람이 쓰는 방법
 
-1. **.bin 올리기** — 기기 아래 영역에 `.bin`을 끌어다 놓거나 `파일 선택`.
+1. **.bin 올리기** — 화면 아래 영역에 `.bin`을 끌어다 놓거나 `파일 선택`.
+   - 앱 이미지(`0xE9`로 시작)는 **오프셋을 비우면 자동으로 `0x10000`**(앱 슬롯)에 들어가 바로 부팅합니다.
+     `0x0`을 적어도 같은 뜻으로 처리합니다 — 그 자리는 부트로더 자리라 앱을 둘 수 없습니다.
    - `merged` 이미지(부트로더 `0x0` + 파티션 테이블 `0x8000` + 앱)는 자동으로 파티션 테이블을 읽어 앱 파티션(`factory`/`ota_0`)을 찾습니다.
-   - 앱 이미지만 있으면 그대로 앱 슬롯으로 들어갑니다(오프셋 지정 가능).
-2. **가상 플래시 · 멀티 슬롯** — 실기 플래셔처럼 **부트로더 / 파티션 테이블 / 앱 / 추가 데이터(StringFS·NVS 등)** 를 각각 골라 16 MB 가상 플래시에 굽고 부팅합니다.
+2. **가상 플래시 · 멀티 슬롯** (`가상 플래시 16 MB · 멀티 슬롯 플래셔` 접기) — 실기 플래셔처럼 **부트로더 / 파티션 테이블 / 앱 / 추가 데이터(StringFS·NVS 등)** 를 각각 골라 16 MB 가상 플래시에 굽고 부팅합니다.
    - `플래시 후 부팅`을 누르면 슬롯이 `0x0` · `0x8000` · (파티션 테이블 기준) 앱 오프셋에 기록되고, 플래시 맵이 비율로 표시됩니다.
    - 부팅 방식 3가지: **자동**(부트로더가 있으면 부트로더부터) · **앱 직부팅**(부트로더가 만들어 두는 MMU/세그먼트 상태를 시드하고 앱 entry로 점프) · **2차 부트로더부터**(플래시 `0x0`의 부트로더를 RAM에 적재해 실제 부트로더 코드를 실행).
-3. **◀ OK ▶ LONG** — 로터리 엔코더 대신 4버튼입니다. ◀/▶ 는 ENC_A/ENC_B 쿼드러처 1스텝, OK는 ENC_SW 90 ms, LONG은 800 ms 로우 유지입니다. 키보드 ← → Enter L 도 같은 동작입니다.
-3. **오디오 소스** — FM 방송 / CW / RTTY / SSTV / MP3 중 선택(Web Audio 합성). MP3는 로컬 파일을 고릅니다.
-4. **가상 무선** — Wi-Fi 켬/끔·스캔·연결, BLE 켬/끔·광고. 상태는 CPU와 무관한 가상 상태 머신입니다(아래 한계 참고).
-5. **커스텀 핀맵 · 블록2** — LCD/I2C/엔코더/오디오(ADC GPIO11 또는 I2S 12·13·14) 핀을 바꾸고 저장하면 가상 주변장치가 그 핀을 따라갑니다(localStorage).
+3. **◀ OK ▶ LONG** — 로터리 엔코더 대신 4버튼입니다. ◀/▶ 는 ENC_A/ENC_B 쿼드러처 1스텝, OK는 ENC_SW 90 ms, LONG은 800 ms 로우 유지입니다. 키보드 ← → Enter L 도 같은 동작이며, **어디에 포커스가 있든** 듣습니다(입력창·선택상자에 커서가 있을 때는 그쪽이 우선).
+4. **🔊 소리** — 음소거 토글. OK 버튼은 음소거를 건드리지 않습니다.
+5. **오디오 소스** — FM 방송 / CW / RTTY / SSTV / MP3 중 선택(Web Audio 합성). MP3는 로컬 파일을 고릅니다.
+6. **가상 무선** — Wi-Fi 켬/끔·스캔·연결, BLE 켬/끔·광고. 상태는 CPU와 무관한 가상 상태 머신입니다(아래 한계 참고).
+7. **커스텀 핀맵 · 블록2** — LCD/I2C/엔코더/오디오(ADC GPIO11 또는 I2S 12·13·14) 핀을 바꾸고 저장하면 가상 주변장치가 그 핀을 따라갑니다(localStorage).
 
 ## 1-1. 문서
 
@@ -64,11 +74,12 @@ python3 -m http.server 8000
 | Xtensa LX7 CPU | ✅ 정수 명령어 서브셋(24-bit + 16-bit 코드 밀도), **실제 윈도 레지스터 링(16×4)과 윈도 오버플로/언더플로 예외**, `LOOP`, MAP16(NSA/MIN/MAX), MUL32/DIV32, `S32C1I`, `L32E/S32E`(단일 레지스터), `SALTU`, `RSIL`, `RFE/RFI/RFWO/RFWU` | 202개 인코딩/디코딩 검사 + `tests/stage8.mjs` |
 | 메모리 | ✅ IRAM/DRAM(512 KiB alias), RTC slow, DROM `0x3C000000`·IROM `0x42000000` 64 KiB 페이지 MMU(**512엔트리 테이블 하나를 두 창이 공유** — 실리콘과 동일), 주변장치 MMIO | `tests/stage10.mjs` |
 | UART0 | ✅ FIFO TX/RX, STATUS, INT 레지스터 | 샘플 부팅 로그 |
-| ST7789 | ✅ SPI2 **와** 병렬(i80) 두 경로의 명령 파서, CASET/RASET/RAMWR/MADCTL/INVON 등, 320×170 RGB565 프레임버퍼 → Canvas | 54,528픽셀 렌더 |
+| ST7789 | ✅ SPI2 **와** 병렬(i80) 두 경로의 명령 파서, CASET/RASET/RAMWR/MADCTL/INVON 등, 320×170 RGB565 프레임버퍼 → Canvas. 19단계부터 **`Bus_Parallel8`의 실제 바이트 규약**(2-cycle 명령 = `CMD_VAL[7:0]`+`[23:16]`, D/C는 `LCD_MISC` 31/30/28, 버스트마다 4바이트 헤더)과 **모듈 창 모델**(170×320·offset 35·회전 3 = `MV\|MY`) | 54,528픽셀 렌더 + 실기 스플래시 320×170 |
 | SI4732 | ✅ I2C0(주소 0x11/0x63) `POWER_UP`/`GET_REV`/`SET_PROPERTY`/`FM/AM_TUNE_FREQ`/`*_STATUS`/`GET_FREQ` 응답 | 보드에서 리비전·RSSI 읽음 |
 | Mask ROM | ⚠️ 2,223개 심볼 테이블(ESP-IDF v5.2.3 `esp32s3.rom*.ld`) + 주요 함수 HLE 스텁(`ets_printf`, `uart_tx_one_char`, `Cache_*`, libc, **libgcc 64비트 연산**, **regi2c**, `esp_rom_opiflash_exec_cmd` …) | `src/chips/esp32s3/rom-table.js`, `src/soc/esp32s3.js` |
 | 병렬 LCD | ✅ `LCD_CAM` 8비트 8080(명령/데이터 위상) + `GDMA` IN 디스크립터 체인 → ST7789 프레임버퍼. GPIO 토글(bit-bang) 경로도 같은 패널로 연결 | `tests/lcd-i80-test.mjs` (16×8 스트립 0픽셀 오차) |
-| Wi-Fi / BLE | ⚠️ 가상 상태 머신(스캔·연결·광고·IP). 실제 드라이버/PHY 없음 | UI 패널 |
+| SHA 가속기 | ✅ `SHA_MODE/TEXT/START/CONTINUE/BUSY/H` — 한 블록 압축(SHA-1/224/256)을 OpenSSL 결과와 대조. SHA-384/512는 블록만 세고 상태는 계산하지 않습니다 | `tests/stage19.mjs` |
+| Wi-Fi / BLE | ⚠️ 가상 상태 머신(스캔·연결·광고·IP). 실기 블롭은 `esp_wifi_init()`까지 실제로 실행되지만 PHY 캘리브레이션은 아래 한계 참고 | UI 패널 · `tests/real-firmware-boot.mjs` |
 | 오디오 | ⚠️ 브라우저 합성음(방송/CW/RTTY/SSTV/MP3). 펌웨어가 만든 PCM이 아님 | `src/peripherals/audio.js` |
 
 ### 실제 펌웨어로 확인한 결과 (정직한 범위)
@@ -835,6 +846,99 @@ address." 실기 드라이버가 쓴 값은 `0x002EB638`이었고, 실제 디스
   힙에 들어가고, 새 값이면 안 들어감), `MOVSP`의 스필 영역 이동/상향 이동 무복사, 그리고 이미지가
   있을 때만 도는 실기 회귀(`Wi-Fi RX IRAM OP` 도달 · `a0=1` 트랩 없음). `npm test` **0 FAIL**.
 
+### 19단계: 실기 펌웨어가 정상 스플래시를 그리고, `esp_wifi_init()`이 돌아옵니다
+
+17·18단계가 남긴 두 가지 — **세로 줄무늬 화면**과 **Wi-Fi 초기화의 `abort()`** — 를 실기 `.bin`의
+실행 트레이스와 스펙 문서만으로 끝까지 좁혔습니다. 이번 단계에서 고친 것은 전부 "실기 `.bin`이 실제로
+보낸 바이트/실제로 읽은 값"이 증거입니다.
+
+#### 1) 8080 병렬 버스의 바이트 규약 세 가지 (고친 곳: `src/peripherals/lcd-cam.js`)
+
+LovyanGFX의 `Bus_Parallel8`은 8비트 버스에서도 **모든 바이트를 `LCD_CMD_VAL` + `LCD_CMD` 비트로**
+보내고, 명령/데이터 구분은 `LCD_MISC`의 D/C 레벨로 합니다. 모델이 이 셋을 다르게 알고 있어서
+`CASET`/`RASET` 인자가 명령으로 해석되고(창이 `x 1..319`) 행마다 1픽셀씩 밀렸습니다.
+
+| # | 실기 드라이버가 하는 일 (`Bus_Parallel8.cpp`) | 모델이 갖고 있던 것 | 결과 |
+|---|---|---|---|
+| 1 | `writeCommand()`: `lcd_misc = CD_IDLE_EDGE \| CD_CMD_SET` → D/C = 0, `lcd_cmd_val = b`, `LCD_USER = CMD\|UPDATE\|START` | `LCD_CMD` 비트가 있으면 무조건 명령, D/C는 항상 0 | `writeData()`의 **모든 인자 바이트가 명령**이 되어 `0xB2` 뒤의 `0x0B 0x0B 0x00 0x33 0x33`이 다섯 개의 명령으로 실행 — 패널이 리셋 창에 머물렀습니다 |
+| 2 | `writeData()`: `lcd_cmd_val = (data & 0xFF) \| (data << 8)`, `LCD_USER = CMD\|CMD_2_CYCLE_EN\|…` → 하드웨어가 **2바이트**를 내보내며 둘째 바이트는 `CMD_VAL[23:16]` | `CMD_2_CYCLE_EN`은 위상 길이만 늘고 바이트는 1개 | `CASET` 인자 4바이트 중 2바이트만 도착 (`0x2A`에 인자 `00 00`, 다음 `0x2B`로) → 창이 깨짐 |
+| 3 | `writeBytes()`(픽셀 버스트): 앞 **4바이트를 두 번의 2-cycle 명령 위상**으로 보낸 뒤 `&data[4]`부터 GDMA | 첫 1바이트만 보내고 DMA | 버스트마다 3바이트가 사라져 **행마다 1픽셀씩 왼쪽으로 밀림** (프레임당 1,728바이트 손실) |
+
+셋을 고치자 패널이 받은 스트림이 드라이버의 의도와 정확히 일치합니다:
+`C2a D00 D00 D01 D3f C2b D00 D23 D00 Dcc C36 DA0` (명령/데이터 D/C 포함), 프레임당 **108,800바이트 =
+320×170×2** 정확히.
+
+#### 2) 이 모듈의 창(window)과 오프셋 (고친 곳: `src/peripherals/st7789.js`)
+
+`components/display/display.cpp`는 패널을 **폭 170 · 오프셋 35**으로 설정하고 `setRotation(3)` —
+`MADCTL = MV|MY = 0xA0` — 으로 씁니다. `main/board.h`의 `GAP_X 0 / GAP_Y 35`와 같은 값입니다.
+그래서 실기 창은 `CASET 0..319` · `RASET 35..204`이고, 그 **35은 이 모듈이 가려 놓은 열**입니다.
+
+모델은 이제 주소 공간을 `CASET`(긴 축 320) × `RASET`(짧은 축, 35부터)로 다루고, 회전 3의 `MY`는
+이 모듈의 장착 방향이라 다시 뒤집지 않습니다(뒤집으면 스플래시가 상하 반전됩니다). 결과:
+
+- **패널에 정상 스플래시**: `UI_BG=0x0862` 배경 54,400픽셀 전체 + `GNBD testb` / 빌드번호 두 줄.
+  캡처는 `downloads/ats-mini-emulator-phase19.png` 입니다.
+- 320×170 픽셀을 한 줄씩 밀림 없이 배치(회귀 테스트: 320×170 전 픽셀 좌표 검사).
+
+#### 3) `esp_wifi_init()`의 `abort()` — 범인은 **SHA 가속기** (새 파일: `src/peripherals/sha.js`)
+
+호출 체인 `0x4207690a → 0x4208d82c → 0x420bcf14`를 따라가면, 마지막 함수가
+`SHA_H`(0x6003B040)에서 20바이트를 복사해 **다섯 워드가 모두 0이면 `abort()`** 를 부릅니다.
+바로 앞에서 드라이버는 `SHA_MODE=0`(SHA-1) · `SHA_TEXT`에 64바이트(`0x36363636`×16, HMAC 안쪽 패드) ·
+`SHA_START=1`을 쓰고 `SHA_BUSY`를 폴링합니다 — 즉 **하드웨어 SHA로 한 블록을 해시하고 결과가
+나왔는지 확인**하는 코드입니다. 모델에 SHA 블록이 없어 모든 읽기가 0이었으니 abort가 났습니다.
+
+이제 `0x6003B000`에 SHA 가속기를 모델링합니다(`hal/sha_ll.h` 규약):
+
+- `SHA_START` = IV에서 시작하는 새 블록, `SHA_CONTINUE` = `SHA_H` 상태에서 이어서, `SHA_BUSY`는 항상 0
+  (블록이 쓰기 안에서 끝납니다).
+- `SHA_TEXT` 워드는 리틀엔디언 그대로, 압축은 SHA-1/SHA-224/SHA-256을 실제로 계산합니다
+  (`tests/stage19.mjs`에서 OpenSSL 결과와 대조). SHA-384/512는 블록 수만 세고 상태는 계산하지 않습니다.
+
+#### 4) 그 다음 관문: PHY ROM 함수 표 · 아날로그 I²C · 온도 센서
+
+abort를 넘기자 곧바로 다른 "하드웨어가 없어서" 막히는 지점이 나왔고, 셋을 모델링/수정했습니다.
+
+| 증상(실측) | 원인 | 고친 곳 |
+|---|---|---|
+| `l32i a5, a5, 516; callx8 a5` → `ILLEGAL @0x0` | `phy_get_romfuncs()`(ROM 0x40005C58) 스텁이 없어 0을 돌려줌 → 앱이 PHY 함수 표를 0번지에 채우고 그 안의 포인터를 호출 | ROM 데이터(0x3FF30000)에 함수 표를 만들고 모든 슬롯을 ROM 창의 슬롯별 스텁(0x40050000+4·i)으로 채움 — 앱이 덮어쓰기 전에 호출해도 0으로 점프하지 않습니다 |
+| `pll_cal exceeds 2ms!!!` 무한 반복 (0x420E6C14) | `I2C_ANA_MST` 상태 레지스터(0x6000E050)의 비트 [26:24]를 PHY가 **7(idle)** 로 기다리는데 모델은 1을 돌려줌 | `src/soc/esp32s3.js` `_installMmio` — 이 레지스터는 항상 idle(7) |
+| `l32i a9, [0x60008850]; bbci a9, 8` 무한 루프 | `SENS_SAR_TSENS_CTRL`(0x60008850)의 `tsens_ready`(bit 8)가 서지 않음 — PHY가 다이 온도를 읽습니다 | 파워업 비트를 쓰면 즉시 ready + 8비트 코드(0x68)를 돌려줌 |
+| 부팅이 스플래시에서 `RECOVERY` 메뉴로 빠짐 | 에뮬레이터의 엔코더 스위치 입력이 **0(눌림)** 이라 앱이 복구 메뉴를 엽니다 | 테스트/UI가 부팅 전에 A·B·SW를 1로 올립니다(`tests/real-firmware-boot.mjs`) |
+
+#### 5) 19단계 실기 `.bin` 결과 (정직한 범위)
+
+앱 + 실제 파티션 테이블, **코어당 26,500,000 명령** 예산, 앱 직부팅, 엔코더 정지 상태:
+
+- **CPU0 26,497,815 + CPU1 26,483,092 명령**(총 53.0M, 22.6 s), UART **5,023 B**.
+- 통과: PSRAM · LittleFS · `lua selftest` · `encoder: EC11 init` · `LovyanGFX init ok (320x170)` ·
+  `sprite 320x170` · **패널에 320×170 전체 프레임**(비0 54,400px, 배경 `0x0862`) ·
+  **`esp_wifi_init()` 전체 반환** (`wifi_init: WiFi RX IRAM OP enabled`) ·
+  **`phy_init: phy_version 712, …`** · `failed to load RF calibration data (0x1102)` → 전체 캘리브레이션.
+- 정지: PHY 전체 캘리브레이션 안에서 **FE 블록 레지스터(0x60006174)의 비트 16**을 기다리는
+  루프(`0x420E8027`)에 머뭅니다. 이 비트는 RF 프런트엔드 하드웨어가 세우는 값이라, 지금 모델에는
+  그 블록이 없습니다 — 다음 단계의 관문입니다(라디오 메인 화면은 아직 이 뒤에 있습니다).
+- SHA: 모드 0 블록 **16,388개**(HMAC/PBKDF2 계열), 마지막 다이제스트 `52fde8a0 9fc26efa …`.
+- PHY ROM 표 슬롯 호출: `#101×522 #106×481 #73×388 #102×311 #38×189 …` (스텁은 0을 반환).
+
+#### 6) 웹 UI·조작 (고친 곳: `index.html`, `styles.css`, `src/main.js`)
+
+| 항목 | 이전 | 지금 |
+|---|---|---|
+| `OK` 버튼 | 누를 때마다 `toggleMute()`까지 호출 → 음소거가 같이 토글 | 엔코더 스위치 90 ms만. 음소거는 별도 **소리** 버튼 |
+| 키보드 | `#controls`가 포커스를 가질 때만 ←/→/Enter/L | **window 전역**. 단 `input`/`select`/`textarea`에 커서가 있으면 그대로 입력 |
+| 앱 `.bin` 드롭 | 오프셋 기본 `0x0`이면 0번지(부트로더 자리)에 기록될 수 있음 | 빈 값·`0x0`이면 **자동으로 `0x10000`** (앱 슬롯), 안내 문구 표시 |
+| 플래시 맵 | flex 아이템에 `margin-left`+`width`를 함께 줘서 세그먼트가 겹침 | 앞쪽은 **gap 스페이서**, 세그먼트는 `width`만 — 16 MB 비율 그대로 |
+| 레이아웃 | `.device`가 `position: sticky`라 짧은 창에서 아래가 잘림 | sticky 제거. 메인은 **LCD + 큰 ◀ OK ▶ LONG + .bin 드롭 + 상태 한 줄 + 소리/RESET/샘플** |
+| 나머지 패널 | 전부 펼쳐져 처음 열면 산만 | 멀티 슬롯 플래셔·CPU/레지스터·UART·가상 무선·핀맵·로그는 `<details>` 접이식 |
+| 실행 루프 | `soc.cpu.step()`만 — CPU1이 첫 프레임 뒤로 멈춤 | `soc.run()`으로 두 코어 인터리브 |
+| 상단 표기 | `stage 1` | `stage 19` |
+
+검증: `tests/stage19.mjs` (35검사) — 버스 바이트 스트림·2-cycle·DMA 헤더·창/오프셋/무밀림,
+SHA-1/256/연속 블록 vs OpenSSL, PHY ROM 표·아날로그 I²C idle·온도 센서, 그리고 이미지가 있을 때만
+도는 실기 회귀(전체 프레임·`esp_wifi_init` 반환·`phy_init` 시작). `npm test` **0 FAIL**.
+
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
 
 `bm/ats-mini-bootloader-v4.bin`(20,000 B, entry `0x403C88B8`)을 `0x0`, 파티션 테이블을 `0x8000`, 앱을 `0x10000`에 굽고 **2차 부트로더부터** 부팅하면 실제 부트로더 코드가 실행됩니다.
@@ -941,11 +1045,12 @@ node tests/stage8.mjs                 # 8단계 회귀: RFE/RFI/RFWO/RFWU · 레
 node tests/stage9.mjs                 # 9단계 회귀: RSIL 부작용 원자성 · CPU1의 PS.WOE/코어별 스택
 node tests/multi-slot.mjs [app.bin] [partitions.bin] [bootloader.bin]
                                       # 멀티 슬롯 플래시 배치·부팅 경로·머지 이미지 자동 인식
-node tests/ui-smoke.mjs               # DOM 셰임으로 index.html UI 배선 검사(◀ OK ▶ LONG 포함)
+node tests/stage19.mjs                 # 19단계 회귀: 8080 버스 바이트 규약 · 창/오프셋 · SHA · PHY 표
+node tests/ui-smoke.mjs               # DOM 셰임으로 index.html UI 배선 검사(전역 키 · OK 음소거 없음 · 앱 .bin 0x10000)
 node tests/real-firmware-boot.mjs path/to/app.bin [maxInsns]
                                       # 실기 .bin 실행 트레이스(도달 범위·정지 지점·UART·ROM 호출)
-node tests/real-firmware-boot.mjs --slots bootloader.bin partitions.bin app.bin [maxInsns]
-                                      # 슬롯 3개를 구워 2차 부트로더부터 실행
+node tests/real-firmware-boot.mjs --slots bootloader.bin partitions.bin app.bin [--app] [maxInsns]
+                                      # 슬롯 3개를 굽고 부트로더 또는 앱부터 실행 (--app = 앱 직부팅)
 ```
 
 `boot-test`가 확인하는 것:
@@ -976,7 +1081,8 @@ src/peripherals/lcd-cam.js   LCD_CAM 8비트 8080 + GDMA 디스크립터 체인 
 src/soc/image.js             ESP32-S3 이미지/파티션 파서
 src/soc/md5.js               ROM MD5Init/MD5Update/MD5Final (파티션 테이블 검증)
 src/soc/sha.js               ROM ets_sha_* (SHA-1/224/256, 앱 이미지 검증)
-src/peripherals/st7789.js    ST7789 명령 파서 + 프레임버퍼
+src/peripherals/st7789.js    ST7789 명령 파서 + 프레임버퍼(모듈 창/오프셋·MADCTL)
+src/peripherals/sha.js       SHA 가속기(0x6003B000): SHA-1/224/256 한 블록 압축, START/CONTINUE
 src/peripherals/si4732.js    SI4732 I2C 슬레이브 모델
 src/peripherals/wireless.js  가상 Wi-Fi / BLE 상태 머신
 src/peripherals/pinmap.js    V3/V4 프리셋 + 커스텀 핀맵(블록2)
@@ -1003,7 +1109,9 @@ tools/frame-dump.mjs         프레임버퍼 → PPM
 | `0x600C_2000` | 인터럽트 매트릭스 | 31개 주변장치 → CPU 인터럽트 번호 매핑 (`0xC8` TG0_T0, `0xE4` SYSTIMER0 …) |
 | `0x600C_4000` | EXTMEM(캐시) | CACHE_STATE(항상 idle), MMU fault 레지스터 |
 | `0x600C_5000` | MMU 테이블 | 1024×4B: D-bus 0–511, I-bus 512–1023 (bit14=invalid, bit15=PSRAM) |
-| `0x6004_1000` | LCD_CAM | LCD_CLOCK(0x00)/LCD_CMD(0x04)/LCD_CTRL(0x08)/LCD_USER(0x18: START=bit24)/MISC(0x1C)/AFIFO(0x20)/LCD_MEM(0x60)/DMA INT(0x64–0x70) |
+| `0x6004_1000` | LCD_CAM | LCD_CLOCK(0x00)/LCD_CMD_VAL(0x28)/**LCD_USER(0x14: START=bit27, DOUT=24, CMD=26, CMD_2_CYCLE=31)**/**LCD_MISC(0x18: CD_IDLE_EDGE=31, CD_CMD_SET=30, CD_DATA_SET=28)**/DMA INT(0x64–0x70) |
+| `0x6003_B000` | SHA | MODE(0x00)/TEXT(0x80..0xFC)/H(0x40..0x7C)/START(0x10)/CONTINUE(0x14)/BUSY(0x18) — 한 블록씩 압축 |
+| `0x6000_E050` | I2C_ANA_MST | 상태 비트 [26:24] = 7(항상 idle). PHY가 아날로그 거래 뒤 이 값을 기다립니다 |
 | `0x6003_F000` | GDMA | IN 채널 n(0x60 간격): CONF0(0x00), INT_RAW/ENA/CLR(0x08/0x10/0x14), **IN_LINK(0x20)**. DMADESC=size[11:0]·length[23:12]·err_eof[28], buf addr, next |
 
 ROM 주소는 ESP-IDF `esp32s3.rom.ld`·`esp32s3.rom.libc.ld`의 실제 주소를 사용합니다.
@@ -1019,8 +1127,8 @@ ROM 주소는 ESP-IDF `esp32s3.rom.ld`·`esp32s3.rom.libc.ld`의 실제 주소�
 - **인터럽트는 1단계(레벨1)만** — `INTENABLE`/`INTERRUPT`/`INTCLEAR`, `PS.INTLEVEL`, 벡터(`VECBASE+0x300`)·`RFE`/`RFI`를 구현했고 SYSTIMER·TIMG0 알람을 CPU 인터럽트로 올립니다. 6단계에서 `_xtos_ints_on/off`·`xthal_get/set_ccompare`·`xthal_get_ccount`·`xthal_set_intclear` ROM 스텁, CCOMPARE 코어 타이머 인터럽트, 레벨 소스 추적(`_setLevelSource`)을 연결했고, 7단계에서 **코어 간 IPI**(`SYSTEM_CPU_INTR_FROM_CPU_0..3` → 매트릭스 소스 79..82)를 넣었습니다. 다만 앱의 레벨1 벡터 슬롯이 `break 1,0`으로 끝나 실제 핸들러 설치 경로는 아직 모델링하지 못했습니다(README 7단계 참고). 다중 레벨·NMI·디버그 예외는 없습니다.
 - **외부 메모리 창은 실제와 같은 32MB** — d-bus `0x3C000000`·I-bus `0x42000000` 각 512 × 64KB, 엔트리 단위로 플래시/PSRAM 페이지가 번역됩니다. 플래시는 16MB(W25Q128) 한 벌, PSRAM은 8MB 배열입니다.
 - **윈도우는 실리콘과 같은 16×4 링** — `WINDOWBASE`/`WINDOWSTART`가 실제 레지스터이고 `WindowOverflow/Underflow` 벡터(스필/리필)가 실행됩니다(8단계).
-- **ESP-IDF 완전 부팅은 아직** — 17단계 기준 실기 `GNBD_miniradio_1.2.33_app.bin`은 `app_main` → LittleFS 마운트/포맷 → `lua selftest ok` → `encoder init` → **`display_init()`(LovyanGFX 320×170, PSRAM 스프라이트) 통과** → LCD_CAM/GDMA로 **패널에 167,991픽셀**(창 `x1..319,y0..169`)까지 갑니다. 남은 관문: ① 프레임 내용이 앱의 스플래시가 아니라 줄무늬 — 창/스트라이드 좌표가 아직 앱의 의도와 다릅니다. ② NVS 초기화 실패(LittleFS와 별개, 알려진 미구현). ③ Wi-Fi 드라이버 초기화에서 `callx8 0`(가상 제어 블록만 있고 실제 드라이버 경로는 없음)으로 정지.
-- **병렬 LCD 검증 범위** — `LCD_CAM`(8080 i80) + GDMA 경로는 샘플 펌웨어와 **실기 `.bin`(17단계)** 둘 다에서 데이터가 흐르는 것까지 확인했습니다. 다만 실기 프레임의 창 좌표/픽셀 배치는 아직 검증되지 않았고, RGB/YUV 변환·카메라·AFIFO 백프레셔·`LCD_CD` 같은 부가 신호는 모델링하지 않습니다.
+- **ESP-IDF 완전 부팅은 아직** — 19단계 기준 실기 `GNBD_miniradio_1.2.33_app.bin`은 `app_main` → LittleFS 마운트/포맷 → `lua selftest ok` → `encoder init` → `display_init()` → **패널에 정상 스플래시(320×170 전체 프레임, `UI_BG 0x0862`)** → **`esp_wifi_init()` 반환** → `phy_init`까지 갑니다. 남은 관문: ① **PHY 전체 캘리브레이션** — RF 프런트엔드(FE) 블록 레지스터 `0x60006174`를 기다리는 루프에 머뭅니다. FE/BB 레지스터와 PLL 락을 모델링해야 라디오 메인 화면으로 넘어갑니다. ② NVS 초기화 실패(LittleFS와 별개, 알려진 미구현). ③ Wi-Fi/BLE는 여전히 가상 상태 머신입니다(실기 블롭은 초기화까지만 실행).
+- **병렬 LCD 검증 범위** — `LCD_CAM`(8080 i80) + GDMA 경로는 샘플 펌웨어와 **실기 `.bin`(19단계: 정상 스플래시)** 둘 다에서 확인했습니다. 실기 경로는 `Bus_Parallel8`의 바이트 규약(2-cycle 명령·`LCD_MISC` D/C·버스트 4바이트 헤더)과 170×320·offset 35·`MV|MY` 창 모델을 그대로 따릅니다. RGB/YUV 변환·카메라·AFIFO 백프레셔는 모델링하지 않습니다. LGFX의 `textWidth()`가 0을 돌려주는 바람에 `TC_DATUM` 글자가 가운데가 아니라 지정한 x에서 시작합니다(화면 내용은 읽을 수 있습니다).
 - **Xtensa 확장 미구현** — 단정밀도 FPU는 17단계에서 서브셋(`ADD/SUB/MUL/MADD/MSUB/…S`, `FLOAT/TRUNC`, `LSI/SSI`, 비교·조건 이동)을 구현했습니다. 그 밖의 FP(`RECIP0/SQRT0` 등)·MAC16·ESP32-S3 벡터(`ee.*`) 명령은 만나면 `Illegal instruction`으로 정지하고 PC/명령/이유를 표시합니다.
 - **Wi-Fi/BLE는 드라이버가 아님** — UI가 조작하는 가상 상태 머신이며, 펌웨어는 `0x600A0000` 가상 제어 블록으로 켜고 끌 수만 있습니다.
 - **오디오는 합성음** — SI4732/DAC에서 나온 실제 PCM이 아닙니다.

@@ -92,5 +92,10 @@ export default {
   — 마일스톤 표(PSRAM → 듀얼코어 → heap_init → app_main)와 UART, PC, 마지막 명령을 봅니다.
 - 특정 PC에서 레지스터를 보려면 새 스크립트에서 `cpu.step`을 감싸 `cpu.pc === 0x…`일 때
   `cpu.ar(n)`을 출력하면 됩니다.
-- 디코드가 의심되면 `xtensa-esp32s3-elf-objdump -D -b binary -m xtensa --adjust-vma=0x…`
-  로 **함수 시작 주소**에서부터 비교하세요(중간 주소부터 뜨면 정렬이 어긋납니다).
+- 디코드가 의심되면 `/workspace/tools/xtensa/bin/xtensa-esp-elf-objdump -D -b binary -m xtensa
+  --adjust-vma=0x…` 로 **함수 시작 주소**에서부터 비교하세요(중간 주소부터 뜨면 정렬이 어긋납니다).
+  세그먼트는 `parseImage()`의 `segments[i].data`를 파일로 떨궈 주소를 맞춥니다.
+- **"하드웨어 비트를 기다리는" 무한 루프**는 `cpu.trace`가 가장 빠릅니다. `beforeStep`을 감싸
+  `cpu.insns === N`에서 `cpu.trace = []`를 켜고, 트랩/예산 뒤 같은 PC가 반복되는지 보세요.
+  어떤 레지스터를 폴링하는지는 그 직전 `l32r`의 리터럴(예: `0x6000E050`)과 그 주소의 현재 값으로
+  판별합니다. 19단계의 아날로그 I²C 상태·온도 센서가 이 방법으로 나왔습니다.

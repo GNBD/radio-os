@@ -8,6 +8,11 @@ export class ST7789 {
   constructor(opts = {}) {
     this.width = opts.width || 320;
     this.height = opts.height || 170;
+    // ST7789 die memory is 240x320; the module's visible window is 170 wide at
+    // a fixed 35-column offset (see display.cpp: LCD_PANEL_WIDTH/OFFSET_X).
+    this.memWidth = opts.memWidth || 240;
+    this.memHeight = opts.memHeight || 320;
+    this.panelOffset = opts.panelOffset === undefined ? 35 : opts.panelOffset;
     this.fb = new Uint16Array(this.width * this.height);
     this.dc = 0; // 0 = command, 1 = data
     this.cs = 1;
@@ -99,17 +104,37 @@ export class ST7789 {
     }
   }
 
+  /**
+   * Address -> visible pixel.
+   *
+   * The ATS-Mini panel is a 170x320 ST7789 module mounted landscape
+   * (display.cpp: panel_width = 170, offset_x = 35; board.h: GAP_X 0, GAP_Y 35)
+   * and the app drives it in rotation 3, MADCTL = MV|MY (0xA0).  In that
+   * orientation the driver addresses the long axis with CASET (0..319) and the
+   * short one with RASET (35..204): the 35 columns the module hides are the
+   * RASET offset.  So the address space is 320 x 240 and the picture starts at
+   * address row 35.
+   *
+   * MY in that MADCTL is the module's own mounting mirror — rotation 3 is the
+   * calibrated orientation (getMadCtl() in display.cpp), so applying it again
+   * would turn the picture upside down (the splash came out bottom-up until
+   * this was left alone).  MX is applied because only rotations 1 and 2 use it.
+   */
   mapXY(x, y) {
     const mv = this.madctl & 0x20;
     const mx = this.madctl & 0x40;
     const my = this.madctl & 0x80;
-    let px = x, py = y;
     if (mv) {
-      const w = this.width;
-      px = y;
-      py = w - 1 - x;
-      // swapped axes: only valid for square-ish handling; ATS-Mini uses MV=0
+      let px = x;
+      const py = y - this.panelOffset;
+      if (mx) px = this.width - 1 - px;
+      return { x: px, y: py };
     }
+    // MV=0 is the orientation the built-in sample firmware and the LCD tests
+    // use: they address the visible 320x170 area directly (CASET 0..319,
+    // RASET 0..169), so the address *is* the pixel and MX/MY mirror it.
+    let px = x;
+    let py = y;
     if (mx) px = this.width - 1 - px;
     if (my) py = this.height - 1 - py;
     return { x: px, y: py };
@@ -134,13 +159,13 @@ export class ST7789 {
       case 0x2a: // CASET
         this.x0 = ((args[0] << 8) | args[1]) & 0xffff;
         this.x1 = ((args[2] << 8) | args[3]) & 0xffff;
-        if (this.x1 >= this.width) this.x1 = this.width - 1;
+        if (this.x1 >= this.memHeight) this.x1 = this.memHeight - 1;
         this.cx = this.x0;
         break;
       case 0x2b: // RASET
         this.y0 = ((args[0] << 8) | args[1]) & 0xffff;
         this.y1 = ((args[2] << 8) | args[3]) & 0xffff;
-        if (this.y1 >= this.height) this.y1 = this.height - 1;
+        if (this.y1 >= this.memHeight) this.y1 = this.memHeight - 1;
         this.cy = this.y0;
         break;
       case 0x2c: // RAMWR

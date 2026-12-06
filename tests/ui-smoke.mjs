@@ -32,13 +32,15 @@ class El {
     this.innerHTML = '';
     this.files = [];
     this.listeners = new Map();
+    this.attrs = {};
     this.scrollTop = 0;
     this.scrollHeight = 100;
   }
   addEventListener(t, f) { this.listeners.set(t, f); }
   removeEventListener(t) { this.listeners.delete(t); }
   appendChild(c) { this.children.push(c); return c; }
-  setAttribute() {}
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? null; }
   setPointerCapture() {}
   querySelector(sel) {
     const m = /\[data-reg="(\w+)"\]/.exec(sel);
@@ -77,7 +79,11 @@ globalThis.document = {
 const rafQueue = [];
 globalThis.requestAnimationFrame = (fn) => { rafQueue.push(fn); return rafQueue.length; };
 globalThis.cancelAnimationFrame = () => {};
-globalThis.window = { AudioContext: undefined, webkitAudioContext: undefined };
+const windowKeyHandlers = [];
+globalThis.window = {
+  AudioContext: undefined, webkitAudioContext: undefined,
+  addEventListener: (type, fn) => { if (type === 'keydown') windowKeyHandlers.push(fn); },
+};
 globalThis.localStorage = {
   store: new Map(),
   getItem(k) { return this.store.get(k) ?? null; },
@@ -157,17 +163,27 @@ ok(els.get('si-freq').textContent !== freqBefore, '▶ key rotates the encoder',
 els.get('btn-left').onclick();
 ok(/9[0-9]\.\d|10[0-9]\.\d/.test(els.get('si-freq').textContent), '◀ key rotates back', els.get('si-freq').textContent);
 
-// keyboard binding lives on the controls container
-const controls = els.get('controls');
-ok(!!(controls.listeners.get('keydown')), 'controls element owns the keyboard handler');
-controls.listeners.get('keydown')({ key: 'ArrowRight', preventDefault() {} });
+// keyboard binding is global: #controls no longer has to hold focus
+ok(windowKeyHandlers.length > 0, 'window owns the keyboard handler');
+const pressKey = (key, target = { tagName: 'BODY' }) => windowKeyHandlers.forEach((fn) => fn({ key, target, preventDefault() {} }));
+pressKey('ArrowRight');
 ok(/9[0-9]\.\d|10[0-9]\.\d/.test(els.get('si-freq').textContent), '← → binding retunes', els.get('si-freq').textContent);
+const freqTyping = els.get('si-freq').textContent;
+pressKey('ArrowRight', { tagName: 'INPUT' });
+ok(els.get('si-freq').textContent === freqTyping, 'a focused text field keeps its arrow keys', freqTyping);
+pressKey('ArrowRight', { tagName: 'SELECT' });
+ok(els.get('si-freq').textContent === freqTyping, 'a focused <select> keeps its arrow keys', freqTyping);
 
 // OK and LONG drive ENC_SW low (the firmware sees a short / long press)
 const swPin = els.get('btn-ok') && true;
 ok(swPin, 'OK button wired');
+els.get('btn-mute').onclick();                       // mute on
+const mutedNow = els.get('btn-mute').getAttribute('aria-pressed');
+ok(mutedNow === 'true', 'mute button reports the muted state', String(mutedNow));
 els.get('btn-ok').onclick();
 ok(/OK/.test(els.get('audio-note').textContent), 'OK key reports a short press', els.get('audio-note').textContent);
+ok(els.get('btn-mute').getAttribute('aria-pressed') === mutedNow, 'OK no longer toggles mute');
+els.get('btn-mute').onclick();                       // mute off again
 els.get('btn-long').onclick();
 ok(/LONG/.test(els.get('audio-note').textContent), 'LONG key reports a long press', els.get('audio-note').textContent);
 
@@ -188,6 +204,27 @@ ok(/부팅: 앱 직부팅|부팅: 2차/.test(els.get('flash-status').textContent
 ok(/factory \(merged\) 0x0/.test(els.get('flash-status').textContent), 'merged shows its flash offset');
 ok(/0x10000/.test(els.get('slot-app-offset-label').textContent), 'app offset came from the partition table',
   els.get('slot-app-offset-label').textContent);
+
+// ---- stage 19: a single application image needs no offset -----------------
+// A release .bin starts with 0xE9 and belongs at the app slot.  With the offset
+// field left at 0x0 (the old default) the loader used to program it at 0x0, on
+// top of the bootloader, and the boot died at the first instruction.
+const appImage = globalThis.__fwgen.buildSampleFirmware().image;
+nextFileBytes = appImage;
+els.get('offset').value = '0x0';
+fileInput.files = [{ name: 'GNBD_miniradio_1.2.33_app.bin', size: appImage.length }];
+fileInput.onchange();
+ok(/앱 이미지/.test(els.get('load-status').textContent), 'single app .bin is recognised',
+  els.get('load-status').textContent);
+ok(/자동/.test(els.get('load-status').textContent), 'and the auto placement is explained',
+  els.get('load-status').textContent);
+ok(/앱 0x10000/.test(els.get('flash-status').textContent),
+  'offset 0x0 is moved to the app slot 0x10000', els.get('flash-status').textContent);
+
+// the flash map is a proportional bar made of a gap + segments (no margins)
+const mapHtml = els.get('flash-map').innerHTML;
+ok(/class="gap"/.test(mapHtml) && /class="seg"/.test(mapHtml), 'flash map draws gap + segments');
+ok(!/margin-left/.test(mapHtml), 'flash map no longer uses margin-left (segments cannot overlap)');
 
 console.log(failures ? `\n${failures} FAILED` : '\nALL PASSED');
 process.exit(failures ? 1 : 0);

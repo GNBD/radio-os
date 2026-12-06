@@ -10,6 +10,7 @@ import { XtensaCPU, CpuTrap, SREG, PS_EXCM, PS_WOE } from '../cpu/xtensa.js';
 import { ST7789 } from '../peripherals/st7789.js';
 import { LcdCam } from '../peripherals/lcd-cam.js';
 import { SI4732 } from '../peripherals/si4732.js';
+import { ShaAccel } from '../peripherals/sha.js';
 import { VirtualWifi, VirtualBle } from '../peripherals/wireless.js';
 import { PinMap } from '../peripherals/pinmap.js';
 import { parseImage, parsePartitions, findAppPartition, classify } from './image.js';
@@ -20,6 +21,13 @@ import { Md5Context } from './md5.js';
 import { makeSha } from './sha.js';
 
 export { ESP32S3_MAP };
+
+/** Address of the PHY ROM function table inside the ROM data area. */
+export const PHY_ROMFUNCS = 0x3ff30000;
+/** Number of words the app touches (the trace reaches offset 652 = entry 163). */
+export const PHY_ROMFUNC_SLOTS = 256;
+/** Stub address of table entry i: unused top of the ROM window, one per slot. */
+export const PHY_ROMFUNC_STUB = (i) => 0x40050000 + i * 4;
 const P = ESP32S3_PERIPHERALS;
 
 /**
@@ -65,6 +73,7 @@ export class ESP32S3 {
     this.display = parts.display;
     this.st7789 = parts.display; // kept: the UI and tests name the panel
     this.si4732 = parts.radio;
+    this.sha = new ShaAccel();
     this.wifi = parts.wifi;
     this.ble = parts.ble;
     this.lcdCam = this._makeLcdCam();
@@ -597,6 +606,18 @@ export class ESP32S3 {
     ];
     chip.forEach((v, i) => put(chipAddr + i * 4, v >>> 0));
     this.romFlashChipAddr = chipAddr;
+
+    // ---- PHY ROM function table ----------------------------------------
+    // phy_get_romfuncs() hands out a table of ROM function pointers that the
+    // app's PHY layer completes with its own functions and calls back through
+    // (`l32i a4, a4, 152; callx8 a4` while it brings the radio up).  On silicon
+    // every slot holds a ROM function; here each slot points at its own
+    // address in the unused top of the ROM window, so a call is a no-op that
+    // returns 0 and a trace names the exact slot that was used
+    // (this.phyRomCalls).  The app overwrites the slots it needs before calling
+    // them, so the table starts as a valid-but-empty table rather than zeros:
+    // a zero slot is what turned the PHY init into `callx8 0`.
+    for (let i = 0; i < PHY_ROMFUNC_SLOTS; i++) put(PHY_ROMFUNCS + i * 4, PHY_ROMFUNC_STUB(i));
   }
 
   reset() {
@@ -677,6 +698,9 @@ export class ESP32S3 {
     if (addr >= M.DBUS_BASE && addr < M.DBUS_BASE + M.DBUS_SIZE) { this._extWrite(addr, 0, v); return; }
     if (addr >= M.IBUS_BASE && addr < M.IBUS_BASE + M.IBUS_SIZE) { this._extWrite(addr, 1, v); return; }
     if (addr >= M.RTC_SLOW && addr < M.RTC_SLOW + M.RTC_SLOW_SIZE) { this.rtcSlow[addr - M.RTC_SLOW] = v; return; }
+    // ROM data area: the Mask ROM keeps its .data/.bss here, and the PHY ROM
+    // function table that phy_get_romfuncs() hands out is written by the app.
+    if (addr >= M.ROM_DATA && addr < M.ROM_DATA + M.ROM_DATA_SIZE) { this.romData[addr - M.ROM_DATA] = v; return; }
     // Byte writes land in the addressed lane of the 32-bit register (mask is
     // the byte mask, so blocks that ignore it still see a value with only that
     // lane set).
@@ -909,6 +933,14 @@ export class ESP32S3 {
       read: (o) => {
         const v = this.anaRegs[(o >>> 2) & 0xff] >>> 0;
         if (o === 0x000) return ((v & ~(1 << 25)) | (1 << 26)) >>> 0;
+        if (o === 0x050) {
+          // I2C_MST_STATUS: bits [26:24] are the analog bus state machine's
+          // state and the PHY waits for 7 (idle) after every calibration
+          // transaction other than the one that started it.  Nothing moves on
+          // this bus here, so it is always idle; without this the full PHY
+          // calibration spins at 0x420e6c14 printing "pll_cal exceeds 2ms".
+          return (((v & ~0x07000000) | 0x07000000) | (1 << 24)) >>> 0;
+        }
         return (v | (1 << 24)) >>> 0; // done/ready bits stay asserted
       },
       write: (o, v) => { this.anaRegs[(o >>> 2) & 0xff] = v >>> 0; },
@@ -954,6 +986,13 @@ export class ESP32S3 {
       },
       write: (o, v) => { this.rngRegs[o >>> 2] = v >>> 0; },
     });
+    // SHA accelerator (0x6003B000).  esp_wifi_init() runs an HMAC inner-pad
+    // block through it and aborts when every digest word reads 0 (see
+    // src/peripherals/sha.js for the register map and the trace).
+    this.mmio.set(P.SHA >>> 12, {
+      read: (o) => this.sha.read(o),
+      write: (o, v) => this.sha.write(o, v),
+    });
     // TIMG0: timer group with the RTC calibration block the clock init polls.
     this.mmio.set(P.TIMG0 >>> 12, {
       read: (o) => this._timgRead(o),
@@ -994,6 +1033,15 @@ export class ESP32S3 {
     if ((o === 0x0c || o === 0x30) && (v & (1 << 17))) {
       const sample = 0x800; // mid-scale 12-bit sample
       this.sensRegs[i] = (((v | (1 << 16)) & 0xffff0000) | sample) >>> 0;
+    }
+    if (o === 0x50 && (v & (1 << 22))) {
+      // SENS_SAR_TSENS_CTRL: bit 22 tsens_power_up, bit 23 power_up_force,
+      // bit 24 tsens_dump_out start a conversion; bit 8 tsens_ready says the
+      // 8-bit tsens_out code is valid.  The PHY reads the die temperature
+      // while it builds its calibration table and spins at 0x420709c2 until
+      // tsens_ready; here the sensor is instant and reports a mid-range code
+      // (0x68, i.e. room temperature on this chip's curve).
+      this.sensRegs[i] = (((v | (1 << 8)) & ~0xff) | 0x68) >>> 0;
     }
   }
 
@@ -2048,6 +2096,21 @@ export class ESP32S3 {
       for (const ch of out) this.uartTx(ch.charCodeAt(0) & 0xff);
       return out.length;
     });
+    // phy_get_romfuncs(): the PHY ROM function table.  The app-phy layer calls
+    // this, then writes its own function pointers into the table (offsets up to
+    // 652 in the trace) and calls one of them back: `l32i a5, a5, 516; callx8 a5`.
+    // A stub that returned 0 left the caller dereferencing address 0x204 and
+    // jumping to 0.  The table lives in ROM data (RAM on the chip too, which is
+    // why the app can fill it) and the model starts it zeroed: every entry the
+    // boot path uses is written by the app before it is called.
+    this.romStubs.set(0x40005c58, () => PHY_ROMFUNCS); // phy_get_romfuncs
+    this.phyRomCalls = new Map();
+    for (let i = 0; i < PHY_ROMFUNC_SLOTS; i++) {
+      this.romStubs.set(PHY_ROMFUNC_STUB(i), () => {
+        this.phyRomCalls.set(i, (this.phyRomCalls.get(i) || 0) + 1);
+        return 0;
+      });
+    }
     this.romStubs.set(0x40000648, (cpu) => { this.uartTx(cpu.ar(2) & 0xff); return 0; }); // uart_tx_one_char
     this.romStubs.set(0x40000654, (cpu) => { this.uartTx(cpu.ar(2) & 0xff); return 0; }); // uart_tx_one_char2
     this.romStubs.set(0x40000660, () => 0); // uart_rx_one_char

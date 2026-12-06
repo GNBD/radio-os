@@ -16,6 +16,7 @@ let lastRender = -1;
 let rafId = null;
 let sampleBuilt = null;
 let audioMode = 'off';
+let appSource = '샘플 펌웨어';
 
 // ------------------------------- render -------------------------------
 function renderLCD() {
@@ -26,15 +27,16 @@ function renderLCD() {
 }
 
 // ------------------------------- run loop -----------------------------
+// Both cores are stepped through soc.run(): the real firmware boots CPU1 and
+// runs its Wi-Fi task there, and stepping only CPU0 (the old loop) left CPU1
+// frozen at whatever it had executed by the first animation frame.
 function tick() {
   if (!running) return;
   const t0 = performance.now();
-  let steps = 0;
   try {
-    while (performance.now() - t0 < 8 && steps < 400000) {
-      soc.cpu.step();
-      steps++;
-      if (soc.cpu.halted) break;
+    while (performance.now() - t0 < 8) {
+      const n = soc.run(200000);
+      if (!n || soc.cpu.halted) break;
     }
   } catch (e) {
     running = false;
@@ -64,16 +66,22 @@ function stop() {
 
 function showHalt(msg) {
   const el = $('halt');
-  el.classList.remove('hidden');
-  el.textContent = `CPU 정지: ${msg}`;
-  $('led-run').classList.remove('on');
-  $('led-run').classList.add('warn');
+  if (el) {
+    el.classList.remove('hidden');
+    el.textContent = `CPU 정지: ${msg}`;
+  }
+  const led = $('led-run');
+  if (led) { led.classList.remove('on'); led.classList.add('warn'); }
+  const sl = $('statusline');
+  if (sl) { sl.classList.add('warn'); sl.textContent = `CPU 정지: ${msg}`; }
 }
 
 function hideHalt() {
   $('halt').classList.add('hidden');
-  $('led-run').classList.add('on');
-  $('led-run').classList.remove('warn');
+  const led = $('led-run');
+  if (led) { led.classList.add('on'); led.classList.remove('warn'); }
+  const sl = $('statusline');
+  if (sl) sl.classList.remove('warn');
 }
 
 // ------------------------------- boot ---------------------------------
@@ -81,8 +89,9 @@ function bootSample() {
   stop();
   sampleBuilt = sampleBuilt || buildSampleFirmware();
   soc.loadBinary(sampleBuilt.image, { mode: 'app' });
+  appSource = '샘플 펌웨어';
   $('load-status').textContent =
-    `샘플 이미지 ${sampleBuilt.image.length} B (code ${sampleBuilt.codeSize} B, data ${sampleBuilt.dataSize} B) · entry 0x40380000`;
+    `샘플 이미지 ${sampleBuilt.image.length} B (code ${sampleBuilt.codeSize} B, data ${sampleBuilt.dataSize} B)`;
   lastRender = -1;
   start();
   setTimeout(() => { $('uart').scrollTop = $('uart').scrollHeight; }, 300);
@@ -97,7 +106,6 @@ for (const r of REG_NAMES) {
   regsEl.appendChild(s);
 }
 
-let uiClock = 0;
 function updatePanels() {
   const st = soc.cpu;
   $('cpu-pc').textContent = '0x' + st.pc.toString(16).padStart(8, '0');
@@ -135,8 +143,8 @@ function updatePanels() {
   $('spi-count').textContent = soc.spiLog.length + '+';
   $('mmio-count').textContent = soc.stats.mmioWrites.toLocaleString();
 
-  $('led-lcd').classList.toggle('on', soc.st7789.displayOn);
-  $('led-i2c').classList.toggle('on', s.powered);
+  const ledLcd = $('led-lcd');
+  if (ledLcd) ledLcd.classList.toggle('on', soc.st7789.displayOn);
 
   const log = $('log');
   const lines = soc.events.slice(-12).map((e) => `[${new Date(e.t).toLocaleTimeString()}] ${e.text}`);
@@ -145,6 +153,30 @@ function updatePanels() {
     log.dataset.last = html;
     log.innerHTML = lines.map((l) => `<li>${escapeHtml(l)}</li>`).join('');
   }
+
+  updateStatusLine();
+}
+
+/**
+ * One line that always answers "what is this thing doing right now?" — the
+ * boot stage from the UART, the instruction count and the panel state.
+ */
+function updateStatusLine() {
+  const el = $('statusline');
+  if (!el || soc.cpu.halted) return;
+  const uart = soc.uartText();
+  const lastLine = uart.trim().split('\n').filter(Boolean).pop() || '';
+  const lcd = soc.st7789;
+  const si = soc.si4732.state();
+  const bits = [
+    running ? '실행 중' : '정지',
+    `${(soc.cpu.insns + soc.cpu1.insns).toLocaleString()} 명령`,
+    `${lcd.pixelsWritten.toLocaleString()} px`,
+    si.powered ? `SI4732 ${si.freqMHz.toFixed(2)} MHz` : 'SI4732 off',
+    appSource,
+  ];
+  const tail = lastLine ? ` · ${lastLine.replace(/^[IWE] \(\d+\) /, '')}` : '';
+  el.textContent = bits.join(' · ') + tail;
 }
 
 setInterval(() => {
@@ -157,11 +189,10 @@ function escapeHtml(s) {
 }
 
 // ------------------------------- encoder keys -------------------------
-// The user asked for four keys instead of a rotary dial: ◀ / OK / ▶ / LONG.
-// Each key drives the real encoder pins of the board profile — ◀ and ▶ emit a
-// quadrature cycle on ENC_A/ENC_B (the firmware's decoder sees one detent),
-// OK pulls ENC_SW low for a short press and LONG holds it past the firmware's
-// long-press threshold.  Keyboard ← → Enter L are bound to the same actions.
+// Four keys instead of a rotary dial: ◀ / OK / ▶ / LONG.  Each key drives the
+// real encoder pins of the board profile — ◀ and ▶ emit one quadrature cycle on
+// ENC_A/ENC_B, OK pulls ENC_SW low for a short press, LONG holds it past the
+// firmware's long-press threshold.
 let tune = 98.9;
 let quad = 0; // current (A<<1 | B)
 
@@ -191,7 +222,7 @@ function rotate(dir) {
     setTimeout(step, 2);
   };
   step();
-  // sample firmware keeps a simple tune register the UI can show
+  // the sample firmware keeps a simple tune register the UI can show
   tune = Math.max(87.5, Math.min(108, +(tune + dir * 0.1).toFixed(1)));
   soc.si4732.setFrequency(tune);
   soc.si4732.updateSignal();
@@ -207,8 +238,9 @@ function pressEncoderSwitch(ms, label) {
   setTimeout(() => soc.setGpioInput(sw, 1), ms);
 }
 
+// OK is a short press of the encoder switch — nothing else.  It used to also
+// toggle mute, so every press of OK silenced (or un-silenced) the audio.
 function shortPress() {
-  toggleMute();
   pressEncoderSwitch(90, 'OK · 짧게 누름 (SW low 90 ms)');
 }
 
@@ -221,22 +253,35 @@ $('btn-right').onclick = () => rotate(1);
 $('btn-ok').onclick = shortPress;
 $('btn-long').onclick = longPress;
 
-const controls = $('controls');
-if (controls) {
-  controls.addEventListener('keydown', (e) => {
-    if (e.key === 'ArrowUp' || e.key === 'ArrowRight') { e.preventDefault(); rotate(1); }
-    if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') { e.preventDefault(); rotate(-1); }
-    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); shortPress(); }
-    if (e.key === 'l' || e.key === 'L') { e.preventDefault(); longPress(); }
-  });
+// The keys only work when #controls has focus, which is easy to lose (any click
+// on the page took it away).  Bind on window instead and leave typing alone:
+// a focused input/select/textarea keeps its keys.
+function isTypingTarget(el) {
+  if (!el || !el.tagName) return false;
+  const t = el.tagName.toUpperCase();
+  return t === 'INPUT' || t === 'SELECT' || t === 'TEXTAREA' || el.isContentEditable === true;
 }
 
-let muted = false;
-function toggleMute() {
-  muted = !muted;
-  if (audio.master) audio.master.gain.value = muted ? 0 : audio.volume;
-  $('audio-note').textContent = muted ? '음소거 (OK 버튼으로 해제)' : '오디오 켜짐';
+function onGlobalKey(e) {
+  if (isTypingTarget(e.target)) return;
+  if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); rotate(1); }
+  else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); rotate(-1); }
+  else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); shortPress(); }
+  else if (e.key === 'l' || e.key === 'L') { e.preventDefault(); longPress(); }
 }
+if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('keydown', onGlobalKey);
+// keep the container focusable for keyboard users and let a click restore it
+if ($('controls')) $('controls').addEventListener('click', () => $('controls').focus && $('controls').focus());
+
+let muted = false;
+function setMuted(on) {
+  muted = on;
+  if (audio.master) audio.master.gain.value = muted ? 0 : audio.volume;
+  const b = $('btn-mute');
+  if (b) { b.setAttribute('aria-pressed', String(muted)); b.textContent = muted ? '🔇 음소거' : '🔊 소리'; }
+  $('audio-note').textContent = muted ? '음소거 (소리 버튼으로 해제)' : '오디오 켜짐';
+}
+$('btn-mute').onclick = () => setMuted(!muted);
 
 function reset() {
   stop();
@@ -244,6 +289,11 @@ function reset() {
 }
 
 // ------------------------------- file drop ----------------------------
+// A single application .bin (starts with 0xE9) goes to the app slot.  The app
+// offset field is optional: left empty (or 0x0) it is placed at 0x10000, which
+// is where every ESP-IDF partition table puts `factory`, so a real app image
+// dropped straight from the release page boots with no further input.
+const APP_DEFAULT_OFFSET = 0x10000;
 const drop = $('drop');
 const fileInput = $('file');
 $('btn-file').onclick = () => fileInput.click();
@@ -256,33 +306,53 @@ drop.addEventListener('drop', (e) => {
   const f = e.dataTransfer.files[0];
   if (f) readFile(f);
 });
+
 function readFile(file) {
   const reader = new FileReader();
   reader.onload = () => {
     const bytes = new Uint8Array(reader.result);
-    const offset = parseOffset($('offset').value) ?? 0;
     const isMerged = bytes.length > 0x8200 && bytes[0x8000] === 0xaa && bytes[0x8001] === 0x50;
+    let note = '';
     if (!isMerged && bytes[0] === 0xe9) {
-      // a single application image: keep it in the app slot at the given offset
       slotBytes.app = bytes;
       mergedBytes = null;
-      if (offset) $('slot-app-offset').value = '0x' + offset.toString(16);
+      const asked = parseOffset($('offset').value);
+      if (asked !== null && asked !== 0 && asked !== APP_DEFAULT_OFFSET) {
+        $('slot-app-offset').value = '0x' + asked.toString(16);
+        note = ` · 앱 0x${asked.toString(16)}`;
+      } else {
+        // empty / 0x0 / already the default: the app slot's own default applies
+        $('slot-app-offset').value = '';
+        note = ` · 앱 이미지 → 0x${APP_DEFAULT_OFFSET.toString(16)} (자동)`;
+        $('offset').value = '';
+        $('offset').placeholder = `자동 (0x${APP_DEFAULT_OFFSET.toString(16)})`;
+      }
     } else {
       mergedBytes = bytes;
       slotBytes.app = null;
+      note = '';
     }
+    appSource = filesummary(file.name, bytes.length, isMerged);
     $('load-status').textContent =
-      `${file.name} · ${bytes.length} B · ${isMerged ? 'merged (부트로더+파티션+앱)' : '앱 이미지'}`;
+      `${file.name} · ${fmtBytes(bytes.length)} · ${isMerged ? 'merged (부트로더+파티션+앱)' : '앱 이미지'}${note}`;
     flashAndBoot();
   };
   reader.readAsArrayBuffer(file);
 }
 
+function fmtBytes(n) {
+  if (n >= 1024 * 1024) return `${(n / 1048576).toFixed(2)} MB`;
+  return `${(n / 1024).toFixed(1)} KB`;
+}
+
+function filesummary(name, size, merged) {
+  return `${name} (${merged ? 'merged' : 'app'}, ${fmtBytes(size)})`;
+}
+
 // ------------------------------- flash slots --------------------------
-// Stage 5: the three images a real flash tool writes (bootloader 0x0,
-// partition table 0x8000, application at its partition offset) can be dropped
-// in separately, and the 16 MB chip is programmed the same way esptool does.
-// A merged factory image still works: it lands in the same slots.
+// The three images a real flash tool writes (bootloader 0x0, partition table
+// 0x8000, application at its partition offset) can be dropped in separately,
+// and the 16 MB chip is programmed the same way esptool does.
 let mergedBytes = null;
 const slotBytes = { bootloader: null, partitions: null, app: null, extra: null };
 
@@ -293,11 +363,6 @@ function parseOffset(text) {
   return Number.isFinite(v) ? v : null;
 }
 
-function slotFile(which) {
-  if (which === 'merged') return $('file');
-  return $('slot-' + which);
-}
-
 function readSlot(which, file) {
   const reader = new FileReader();
   reader.onload = () => {
@@ -305,8 +370,7 @@ function readSlot(which, file) {
     const label = $('slot-' + which + '-name');
     if (label) label.textContent = `${file.name} · ${(file.size / 1024).toFixed(1)} KB`;
     if (which === 'app' && !parseOffset($('slot-app-offset').value)) {
-      // show where the table will place it (updated after flashing)
-      $('slot-app-offset-label').textContent = '파티션 테이블 기준';
+      $('slot-app-offset-label').textContent = `0x${APP_DEFAULT_OFFSET.toString(16)} (자동)`;
     }
     $('flash-status').textContent = `${which} 슬롯: ${file.name}`;
   };
@@ -325,31 +389,52 @@ document.querySelectorAll('[data-pick]').forEach((b) => {
   b.onclick = () => { const t = $(b.dataset.pick); if (t) t.click(); };
 });
 
+/**
+ * Proportional flash map.
+ *
+ * Each segment is `flex: 0 0 <width>` with a `gap` spacer in front, so the bar
+ * is exactly 100% wide and nothing overlaps.  (The old markup put a
+ * `margin-left` percentage *and* a width on a flex item: margins took space
+ * out of the row, the items shrank, and adjacent segments covered each other.)
+ */
 function renderFlashMap(report) {
   const map = $('flash-map');
   if (!map) return;
   const total = 16 * 1024 * 1024;
   const colors = ['#ffb340', '#6fd3a0', '#7aa2ff', '#c98bff', '#ff8f8f'];
-  map.innerHTML = report.slots.map((s, i) => {
-    const left = (s.offset / total) * 100;
-    const width = Math.max((s.size / total) * 100, 0.4);
-    return `<div class="seg" style="margin-left:${left}%;width:${width}%;background:${colors[i % colors.length]}"` +
-      ` title="${s.name} 0x${s.offset.toString(16)} · ${s.size} B">${s.name}</div>`;
-    // (segments are laid out with margins so the map stays proportional)
-  }).join('');
+  let cursor = 0;
+  const parts = [];
+  report.slots
+    .slice()
+    .sort((a, b) => a.offset - b.offset)
+    .forEach((s, i) => {
+      const gap = Math.max(0, s.offset - cursor);
+      if (gap) parts.push(`<div class="gap" style="width:${(gap / total) * 100}%"></div>`);
+      const width = Math.max((s.size / total) * 100, 0.35);
+      parts.push(`<div class="seg" style="width:${width}%;background:${colors[i % colors.length]}"` +
+        ` title="${escapeHtml(s.name)} 0x${s.offset.toString(16)} · ${s.size} B">${escapeHtml(s.name)}</div>`);
+      cursor = s.offset + s.size;
+    });
+  const rest = Math.max(0, total - cursor);
+  if (rest) parts.push(`<div class="gap" style="width:${(rest / total) * 100}%"></div>`);
+  map.innerHTML = parts.join('');
 }
 
 function flashAndBoot() {
   stop();
   try {
-    const appOffset = parseOffset($('slot-app-offset').value);
+    const asked = parseOffset($('slot-app-offset').value);
+    // 0x0 and "empty" both mean "let the loader choose" for a single app image:
+    // app images belong at the partition table's offset (0x10000 in every IDF
+    // layout this project uses), never at 0 — that is where the bootloader lives.
+    const appOffset = (asked === null || asked === 0) ? undefined : asked;
     const extraOffset = parseOffset($('slot-extra-offset').value) ?? 0x290000;
     const report = soc.loadFlashSlots({
       merged: mergedBytes,
       bootloader: slotBytes.bootloader,
       partitions: slotBytes.partitions,
       app: slotBytes.app,
-      appOffset: appOffset ?? undefined,
+      appOffset,
       extra: slotBytes.extra ? [{ name: '데이터', offset: extraOffset, bytes: slotBytes.extra }] : [],
       boot: $('boot-mode').value,
     });
@@ -384,7 +469,12 @@ $('btn-flash-clear').onclick = () => {
 
 $('btn-reset').onclick = reset;
 $('btn-boot').onclick = bootSample;
-$('btn-clear').onclick = () => { soc.uart.bytes.length = 0; $('uart').textContent = ''; };
+// the button sits inside <summary>, so keep the click from toggling the panel
+$('btn-clear').onclick = (e) => {
+  if (e && e.stopPropagation) e.stopPropagation();
+  soc.uart.bytes.length = 0;
+  $('uart').textContent = '';
+};
 
 // ------------------------------- audio --------------------------------
 document.querySelectorAll('[data-audio]').forEach((btn) => {

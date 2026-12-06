@@ -383,6 +383,39 @@ PS를 건드리지 않음), `CALL0`/`CALLX0`는 비윈도 호출입니다. ESP-I
 | 5 | GDMA 디스크립터가 `dw0=buf=next=0` | `IN_LINK`는 주소의 **하위 20비트**만 저장(`0x2EB638` → 실제 `0x3FCEB638`) | `peripherals/lcd-cam.js` |
 | 6 | `ledc_channel_config: gpio_num argument is invalid` → `display_init: backlight` | libgcc `__lshrdi3/__ashldi3` 스텁이 `BigInt >> Number`로 예외, ROM 래퍼가 삼켜서 모든 64비트 시프트가 0 (`mask & (1ULL<<38)`) | `soc/esp32s3.js` |
 
+### 19단계가 고친 것: 8080 버스의 바이트 규약과 창 모델
+
+LovyanGFX의 `Bus_Parallel8`(components/lovyan_gfx …/platforms/esp32s3/Bus_Parallel8.cpp)은
+8비트 버스에서도 **모든 바이트를 `LCD_CMD_VAL` + `LCD_CMD` 비트**로 내보내고, 명령/데이터 구분은
+`LCD_MISC`의 D/C 레벨 필드로 합니다. 레지스터 필드(`lcd_cam_reg.h`):
+
+| 필드 | 비트 | 의미 |
+|---|---|---|
+| `LCD_CD_IDLE_EDGE` | 31 | 위상 밖의 기본 D/C 레벨 (이 드라이버는 1 = 데이터) |
+| `LCD_CD_CMD_SET` | 30 | 1이면 CMD 위상에서 D/C = !IDLE (그래서 명령은 0) |
+| `LCD_CD_DATA_SET` | 28 | 1이면 DOUT 위상에서 D/C = !IDLE |
+| `LCD_CMD_2_CYCLE_EN` | 31 (LCD_USER) | 명령 위상에서 **2바이트**를 내보냄 |
+
+2-cycle 명령의 두 바이트는 `LCD_CMD_VAL[7:0]`과 `[23:16]`입니다. `writeData()`는
+`(data & 0xFF) | (data << 8)`을, `writeBytes()`는 버스트마다 `d0 | d1<<16` / `d2 | d3<<16`을 쓰는데,
+두 배치가 모두 이 규칙과 맞습니다. 이것을 1바이트로 처리하면 `CASET`/`RASET` 인자가 명령으로 흘러
+창이 `x 1..319`가 되고, 픽셀 버스트마다 3바이트가 사라져 행마다 1픽셀씩 밀립니다.
+
+패널 쪽은 `components/display/display.cpp`가 `panel_width=170`, `offset_x=35`,
+`setRotation(3)`(`MADCTL = MV|MY = 0xA0`)을 쓰고 `main/board.h`가 `GAP_X 0 / GAP_Y 35`를 줍니다.
+따라서 실기 창은 `CASET 0..319`(긴 축) · `RASET 35..204`(짧은 축, 35은 모듈이 가린 열)이고,
+`MY`는 이 모듈의 장착 방향이라 다시 뒤집지 않습니다. 회귀는 `tests/stage19.mjs`가
+드라이버와 같은 바이트 시퀀스로 320×170 전체를 채워 좌표를 검사합니다.
+
+### SHA 가속기 (0x6003B000) — `esp_wifi_init()` abort의 정체
+
+Wi-Fi 블롭은 `esp_wifi_init()` 안에서 SHA로 64바이트 한 블록(HMAC 안쪽 패드 `0x36363636`×16)을
+해시하고 `SHA_H`에서 다이제스트를 읽어 **모든 워드가 0이면 `abort()`** 합니다. 레지스터는
+`soc/hwcrypto_reg.h`: `MODE 0x00`, `START 0x10`, `CONTINUE 0x14`, `BUSY 0x18`, `H 0x40..`, `TEXT 0x80..`.
+`hal/sha_ll.h`의 규약대로 `START`는 IV에서 시작하고 `CONTINUE`는 `H` 상태에서 이어가며, 블록은
+쓰기 안에서 끝나므로 `BUSY`는 늘 0입니다. 모델은 SHA-1/224/256 압축을 실제로 계산합니다
+(`src/peripherals/sha.js`, OpenSSL과 대조). 384/512는 블록 수만 셉니다.
+
 ### LCD_CAM 레지스터 맵 (IDF v5.5, `lcd_cam_reg.h`)
 
 카메라 레지스터가 앞에 있어 LCD 쪽이 한 칸 내려갑니다. `LCD_USER`의 `LCD_START`는 **bit27**,
@@ -452,21 +485,15 @@ if (newSp < oldSp) {
 }
 ```
 
-### 남은 관문 (18단계 기준)
+### 남은 관문 (19단계 기준)
 
-1. **프레임 내용이 앱의 스플래시가 아님(세로 줄무늬)** — 원인 후보를 좁혔습니다.
-   - 앱은 `display_fill_screen(UI_BG)`(=`0x0862`)로 칠하는데 스프라이트 메모리에는 `08 62`로 저장됩니다.
-     LGFX는 16비트 스프라이트를 `uint16_t`로 다루므로 이 바이트 순서는 에뮬레이터의 PSRAM 16비트
-     저장 경로(또는 LGFX의 색 변환)에서 한 번 더 확인해야 합니다.
-   - 드라이버는 행마다 **320픽셀**을 보내지만 창은 `x 1..319`(319칸)입니다 → 행마다 1픽셀씩 밀리고
-     홀수 바이트가 다음 행으로 넘어가 **바이트 짝이 행마다 뒤집힙니다**(관측: 행당 638/637 B 교대).
-     `CASET` 인자 4바이트 중 하나가 어디서 소비되는지(명령 인자 카운트) 확인이 다음 단계입니다.
-   - `LCD_MISC.CD`(bit30)를 DC 레벨로 쓰는 구현은 이 펌웨어에서 CASET 인자까지 데이터로 만들어
-     창 설정을 깨뜨렸습니다(되돌림). 드라이버가 명령/인자를 구분하는 실제 경로를 다시 봐야 합니다.
-2. **Wi-Fi 초기화 내부 abort** — `wifi_init: WiFi RX IRAM OP enabled` 뒤 Wi-Fi 블롭이
-   `abort() was called at PC 0x420bcf3e`로 패닉합니다. `callx8 0`은 해결됐고, 그 다음 함수
-   (`0x420bcf14`, `a2=0` 크기 클래스)가 5워드 범위를 복사한 뒤 자체 검사에 걸립니다.
-3. **NVS 초기화 실패** — LittleFS와 무관하게 `settings init`이 UNKNOWN ERROR로 끝납니다.
+1. **PHY 전체 캘리브레이션** — `GUI` 쪽: `esp_phy_init`이 NVS에 캘리브레이션 데이터가 없어
+   (0x1102 = NVS_NOT_FOUND) 전체 캘리브레이션으로 내려가고, RF 프런트엔드(FE, 0x60006000)의
+   `0x60006174` 비트 16을 기다리는 `0x420E8027` 루프에 머뭅니다. FE/BB 레지스터와 PLL 락을
+   모델링해야 라디오 메인 화면으로 넘어갑니다.
+2. **NVS 초기화 실패** — LittleFS와 무관하게 `settings init`이 UNKNOWN ERROR로 끝납니다.
+3. **`textWidth()`가 0** — LGFX의 `TC_DATUM` 정렬이 지정한 x에서 시작합니다(가운데 정렬 안 됨).
+   화면 내용은 정상이라 그리는 경로가 아니라 폰트 메트릭 경로를 봐야 합니다.
 
 ## 6. 어디를 고치면 무엇이 바뀌나
 

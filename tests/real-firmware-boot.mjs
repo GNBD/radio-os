@@ -58,6 +58,15 @@ if (slotPaths) {
 }
 const img = report.images[report.images.length - 1] || null;
 
+// The board's encoder sits at rest: A and B pulled up, the switch open.  Left
+// floating (0) the app reads the switch as held at boot and opens the splash
+// RECOVERY menu instead of continuing into radio init — which is a real path,
+// just not the one this probe reports on.
+for (const role of ['encoder.btn', 'encoder.a', 'encoder.b']) {
+  const pin = soc.pinmap.get(role);
+  if (pin >= 0) soc.setGpioInput(pin, 1);
+}
+
 const romCalls = [];
 const origBefore = soc.beforeStep.bind(soc);
 soc.beforeStep = (cpu) => {
@@ -106,6 +115,9 @@ const milestones = [
   ['Wi-Fi init (esp_wifi_init)', /wifi_init: rx ba win/],
   ['Wi-Fi buffers initialised', /wifi:Init dynamic rx buffer num/],
   ['Wi-Fi RX IRAM OP enabled (esp_wifi_init returns)', /WiFi RX IRAM OP enabled/],
+  ['PHY init (phy_version)', /phy_init: phy_version/],
+  ['RF calibration fallback (no cal data in NVS)', /falling back to full calibration/],
+  ['PLL calibration timeout', /pll_cal exceeds 2ms/],
   ['firmware panic (abort)', /abort\(\) was called at PC/],
 ];
 
@@ -142,6 +154,18 @@ for (const [name, re] of milestones) {
 }
 console.log(`  panel: ${soc.st7789.pixelsWritten.toLocaleString()} pixels written by the firmware` +
   `${soc.st7789.displayOn ? ' (display on)' : ''}`);
+{
+  let nz = 0;
+  for (const v of soc.st7789.fb) if (v !== 0) nz++;
+  console.log(`  panel framebuffer: ${nz.toLocaleString()} non-zero pixels, ` +
+    `bg 0x${(soc.st7789.fb[0] >>> 0).toString(16)}, madctl 0x${soc.st7789.madctl.toString(16)}, ` +
+    `window ${soc.st7789.x0}..${soc.st7789.x1} x ${soc.st7789.y0}..${soc.st7789.y1}`);
+}
+if (soc.sha) console.log(`  SHA: ${JSON.stringify(soc.sha.stateJSON())}`);
+if (soc.phyRomCalls) {
+  const used = [...soc.phyRomCalls.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
+  console.log(`  PHY ROM table slots called: ${used.map(([i, c]) => `#${i}×${c}`).join(' ') || 'none'}`);
+}
 console.log(`  encoder: ${encoderReads} GPIO reads, ${soc.encoderPulses || 0} pulses generated`);
 
 // Encoder reaction probe: turn the knob one detent (A/B quadrature) and press
