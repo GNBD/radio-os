@@ -126,3 +126,9 @@ export const CORPUS = [
 export const DECODE_ONLY = [
   ['l32r a2, 0x4000', [0x01, 0x22, 0x00]],
 ];
+
+// Traps: decoded but never return (the round-trip test expects a CpuTrap).
+export const TRAPS = [
+  ['break 1, 2', [0x20, 0x41, 0x00]],
+  ['break.n 5', [0x2d, 0xf5]],
+];

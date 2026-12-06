@@ -2,7 +2,7 @@
 // the same bytes back to the same mnemonic.
 //
 //   node tests/unit-encoding.mjs
-import { CORPUS, DECODE_ONLY } from './encoding-corpus.mjs';
+import { CORPUS, DECODE_ONLY, TRAPS } from './encoding-corpus.mjs';
 import { Asm } from '../src/tools/asm.js';
 import { XtensaCPU } from '../src/cpu/xtensa.js';
 
@@ -156,6 +156,22 @@ for (const [text, bytes] of [...CORPUS, ...DECODE_ONLY]) {
   const mn = splitAsm(text).name;
   if (!cpu.lastInsn.startsWith(mn)) failures.push(`${text}: decoded as "${cpu.lastInsn}"`);
   else pass++;
+}
+
+// Trap instructions: decoding must reach the trap with the right mnemonic.
+for (const [text, bytes] of TRAPS) {
+  const bus = new TinyBus();
+  bus.mem.set(bytes, 0x100);
+  const cpu = new XtensaCPU(bus);
+  cpu.reset(0x100);
+  try {
+    cpu.step();
+    failures.push(`${text}: did not trap`);
+  } catch (e) {
+    const mn = splitAsm(text).name;
+    if (!String(e.message).startsWith(mn)) failures.push(`${text}: trapped as "${e.message}"`);
+    else pass++;
+  }
 }
 
 console.log(`encoding/decoding checks: ${pass} passed, ${failures.length} failed`);

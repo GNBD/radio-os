@@ -351,9 +351,9 @@ export class XtensaCPU {
             return 1;
           }
           if (sub === 6) return this.illegal(W | (0x60000), pc); // ILL.N
-          if (sub === 1) { // BREAK.N
-            this.lastInsn = 'break.n';
-            throw new CpuTrap('halt', `break.n @0x${pc.toString(16)}`, { pc, insn: W });
+          if (sub === 2) { // BREAK.N imm (r=0xF, t=2, s=imm)
+            this.lastInsn = `break.n ${s}`;
+            throw new CpuTrap('halt', `break.n ${s} @0x${pc.toString(16)}`, { pc, insn: W });
           }
         }
         this.illegal(W | (0xd0000), pc);
@@ -549,6 +549,10 @@ export class XtensaCPU {
           this.call(inc, sv, (pc + 3) >>> 0);
           return 3;
         }
+      }
+      if (r === 4 && op1 === 0 && op2 === 0) { // BREAK s, t
+        this.lastInsn = `break ${s}, ${t}`;
+        throw new CpuTrap('halt', `break ${s},${t} @0x${pc.toString(16)}`, { pc, insn: W });
       }
       if (r === 1 && op1 === 0 && op2 === 0) { // MOVSP t, s
         this.setAr(t, this.ar(s));
