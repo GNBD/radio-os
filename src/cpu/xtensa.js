@@ -845,9 +845,16 @@ export class XtensaCPU {
         return 1;
       }
       if (r === 6 && op1 === 0 && op2 === 0) { // RSIL t, level
+        // The register write comes first: writing a register that lives in a
+        // block owned by a live window raises WindowOverflow before the
+        // instruction takes effect, and the core restarts it after RFWO.  If
+        // PS.INTLEVEL were updated first, that side effect would survive the
+        // restart — the spilled-and-reloaded rsil then saved the already
+        // raised level as its "old PS", pinning INTLEVEL at 3 for the rest of
+        // the task and making every later printf look like an ISR call.
         const old = this.sregs[SREG.PS] >>> 0;
-        this.sregs[SREG.PS] = (old & ~PS_INTLEVEL) | (s & PS_INTLEVEL);
         this.setAr(t, old);
+        this.sregs[SREG.PS] = (old & ~PS_INTLEVEL) | (s & PS_INTLEVEL);
         this.lastInsn = `rsil a${t}, ${s}`;
         return 1;
       }

@@ -1,4 +1,4 @@
-# ATS-Mini Web Emulator — stage 8
+# ATS-Mini Web Emulator — stage 9
 
 ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터입니다.
 순수 ES Modules + Canvas + Web Audio로만 되어 있어 **빌드 도구가 필요 없습니다.**
@@ -13,7 +13,8 @@ ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터�
 - 5단계: **멀티 슬롯 플래셔(부트로더 `0x0`·파티션 `0x8000`·앱 자동 오프셋·추가 데이터) + 2차 부트로더/앱 직부팅 선택 · ◀ OK ▶ LONG 4버튼 조작부 · `SSAI` 즉치 디코드 수정 · `SYSTIMER` UNIT_OP 핸드셰이크와 VALUE_LO/HI 순서 · `SALT`(op2=7) 인코딩 · SPI_MEM USR 플래시 읽기 엔진 — 그 결과 `heap_caps_init`을 완전히 통과**
 - 6단계: **PSRAM 힙 TLSF 막힘의 진짜 원인인 `SSL/SSR` 시프트 레지스터 규약과 `SLL/SRL` 수정 · `SEXT` · `RUR/WUR`(THREADPTR) · SPI_MEM 수신 레지스터 `W0` 오프셋(0x58) + SFDP/상태 레지스터 모델 → **`esp_flash_init` 통과** · SENS(SAR ADC) 변환 완료 비트 → ADC 폴링 통과 · XTOS/`xthal` 인터럽트 ROM 스텁 + CCOMPARE·TIMG0 레벨 인터럽트 — 그 결과 `heap_init` 이후 `spi_flash`·`efuse`·`sleep_gpio`·`coexist`까지 실행**
 - 7단계: **외부 메모리 창을 실제 32MB d-bus/I-bus(512 × 64KB 엔트리)로 재구성 · `SYSTEM_CPU_INTR_FROM_CPU_0..3` 크로스코어 IPI · `rom_spiflash_legacy_data`(칩 크기 16MB)·SFDP 밀도 정정 · ROM `MD5Init/Update/Final`·`ets_sha_*`·`esp_rom_spiflash_read/write/erase` 구현 — 그 결과 2차 부트로더의 `mismatch chip ID`가 사라지고 파티션 테이블 검증·OTA 슬롯 스캔까지 진행**
-- 8단계(이번 작업): **레벨1 인터럽트 벡터 규칙(`PS.UM=1 → VECBASE+0x340`, `EXCCAUSE=4`) · `RFE`/`RFI`/`RFWO`/`RFWU` 의미와 디코딩 · `CALLn`/`RETW`의 상위 2비트 호출 크기 규약 · `L32E`/`S32E` 단일 레지스터 · 실제 윈도 레지스터 링(16×4, `rotw` mod 16)과 윈도 오버플로/언더플로 예외 · 앱 진입 `PS.WOE=1` — 그 결과 첫 레벨1 인터럽트가 user vector로 전달되어 ISR·컨텍스트 저장/복원이 실제로 실행**
+- 8단계: **레벨1 인터럽트 벡터 규칙(`PS.UM=1 → VECBASE+0x340`, `EXCCAUSE=4`) · `RFE`/`RFI`/`RFWO`/`RFWU` 의미와 디코딩 · `CALLn`/`RETW`의 상위 2비트 호출 크기 규약 · `L32E`/`S32E` 단일 레지스터 · 실제 윈도 레지스터 링(16×4, `rotw` mod 16)과 윈도 오버플로/언더플로 예외 · 앱 진입 `PS.WOE=1` — 그 결과 첫 레벨1 인터럽트가 user vector로 전달되어 ISR·컨텍스트 저장/복원이 실제로 실행**
+- 9단계(이번 작업): **IRQ 복귀 경로 장애물 제거(`RSIL`의 부작용 커밋 순서 → 하드웨어처럼 페널티 없이 재실행) · 코어1 시작 상태(`PS.WOE=1`)와 **코어별 부트 스택** — 그 결과 실기 앱이 `main_task: Started on CPU0` · `Calling app_main()`까지 진행하고, 앱 자체 초기화(eibi · NVS · LittleFS)를 실행**
 
 ![부팅 화면](docs/screenshot.png)
 
@@ -67,10 +68,10 @@ python3 -m http.server 8000
 
 ### 실제 펌웨어로 확인한 결과 (정직한 범위)
 
-| 이미지 | 2단계 | 3단계 | 4단계 | 6단계 | 7단계 | 8단계 |
-|---|---|---|---|---|---|
+| 이미지 | 2단계 | 3단계 | 4단계 | 6단계 | 7단계 | 8단계 | 9단계 |
+|---|---|---|---|---|---|---|
 | `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령 | 13,184 명령 | **20,530 명령**(CPU1 포함), UART 출력 전 abort — 이 이미지는 PSRAM 없이 빌드되어 부팅 경로가 다릅니다 | — | — |
-| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령 | 13,615 명령 | **CPU0 4,219,853 + CPU1 4,205,504 명령**, UART **1,398 B** | **CPU0 15,007,199 + CPU1 14,992,896 명령**(30M 예산), UART **3,507 B / 62줄**, `coexist`까지 통과 | **CPU0 4,804,446 + CPU1 4,790,080 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트에서 `break 1,0`(아래 참고) | **CPU0 4,820,676 + CPU1 4,802,345 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트가 user vector로 전달되어 ISR 수행 후 `ILLEGAL @0x403829EC` |
+| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령 | 13,615 명령 | **CPU0 4,219,853 + CPU1 4,205,504 명령**, UART **1,398 B** | **CPU0 15,007,199 + CPU1 14,992,896 명령**(30M 예산), UART **3,507 B / 62줄**, `coexist`까지 통과 | **CPU0 4,804,446 + CPU1 4,790,080 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트에서 `break 1,0`(아래 참고) | **CPU0 4,820,676 + CPU1 4,802,345 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트가 user vector로 전달되어 ISR 수행 후 `ILLEGAL @0x403829EC` | **CPU0 15,007,470 + CPU1 14,992,832 명령**(30M 예산), UART **4,608 B / 50줄**, `main_task: Started on CPU0` → `Calling app_main()` → 앱 초기화(`eibi`)까지. 패널 0픽셀 |
 
 ### 5단계: 멀티 슬롯 플래싱과 `heap_init` 돌파
 
@@ -178,6 +179,54 @@ I (29) coexist: coexist rom version 0
 - CPU1은 `0x4037D380`에서 `illegal instruction 0x3fceffc0`로 정지합니다(코어1 시작 경로의 남은 흠).
 - 남은 것: IRQ 복귀/컨텍스트 복원 후 PC·스택 정합성(위 정지 지점), `gpio_sleep_set_pull_mode(968)` 오류(수면 GPIO 모델), `esp_rom` 타이밍(`ets_delay_us`)과 부트로더 `0x60035000` 블록.
 
+### 9단계: IRQ 복귀 · `app_main` · 코어1 시작 상태
+
+8단계가 남긴 `ILLEGAL @0x403829EC`는 **패닉 경로로 들어간 것**이었습니다(`0x403829DC`는 `ill`로 끝나는 abort 스텁). 추적 결과 원인은 IRQ 복귀 자체가 아니라 **`RSIL`의 부작용 커밋 순서**였고, 그 뒤로 코어1의 시작 상태가 드러났습니다.
+
+| # | 고친 것 | 왜 부팅을 막았나 | 고친 곳 |
+|---|---|---|---|
+| 1 | **`RSIL`은 레지스터 쓰기를 먼저 하고 PS.INTLEVEL을 나중에 커밋** — `rsil a_t, level`의 목적지 레지스터가 **살아 있는 다른 윈도의 블록**에 있으면 윈도 오버플로가 나고 코어는 명령을 재실행합니다. 이전 구현은 PS를 먼저 바꾸다 예외가 나서, 재실행된 `rsil`이 **이미 올라간 INTLEVEL=3을 "이전 PS"로 저장**했습니다. 그 뒤 태스크는 영원히 INTLEVEL=3으로 돌았고, printf가 `xPortCanYield()=false`(ISR)로 보여 newlib이 재귀 뮤텍스에서 `abort()`했습니다 | 인터럽트/예외는 명령을 **원자적으로** 재실행한다는 Xtensa 규칙 | `src/cpu/xtensa.js` (`RSIL`) |
+| 2 | **CPU1을 `PS.WOE=1`로 시작** — `WOE=0`이면 윈도 검사가 전부 꺼져, 살아 있는 윈도로의 `CALL8`이 반환 주소(`a8`)를 **제자리에서 덮어쓰고**, 이어지는 `ENTRY`가 이미 망가진 a0를 스필/재실행해 결국 `RETW`가 쓰레기 a0로 점프했습니다(8단계의 `0x4037D380` 정지) | Xtensa ISA: `PS.WOE=1`일 때만 윈도 오버플로가 발생 | `src/soc/esp32s3.js` (`startCpu1`) |
+| 3 | **코어별 부트 스택** — CPU1도 CPU0과 같은 `0x3FCF0000`에서 스택을 키우고 있어 두 코어의 프레임이 서로를 밟았습니다. CPU1의 스필이 DRAM `.data`(스핀락)에 값을 써서 `assert failed: spinlock.h:106 (lock->count > 0 && lock->count < 0xFF)`로 죽었습니다. CPU1에 별도 스택(`0x3FCE8000`, 정적 힙 영역 사이의 예약 구간)을 줬습니다 | 코어는 각자 스택을 가져야 함(실기 ROM도 코어별 SP를 준다) | `src/soc/esp32s3.js` (`startCpu1`) |
+
+#### 9단계 실기 `.bin` 결과 (정직한 범위)
+
+**앱 직부팅** `GNBD_miniradio_1.2.33_app.bin`(30,000,000 명령 예산):
+
+- **CPU0 15,007,470 + CPU1 14,992,832 명령**, 예산 소진까지 **trap 없음**(8단계는 4.8M에서 정지).
+- UART **4,608 B / 50줄**. 8단계의 62줄에서 30줄이 더 나오며, 끝부분이 실제로 앱 코드입니다:
+
+```
+I (29) sleep_gpio: Enable automatic switching of GPIO sleep configuration
+I (29) coexist: coex firmware version: 6f3d08c
+I (29) coexist: coexist rom version 0
+I (30) main_task: Started on CPU0
+I (30) esp_psram: Reserving pool of 32K of internal memory for DMA/internal allocations
+I (30) main_task: Calling app_main()
+E (30) gpio: gpio_set_level(247): GPIO output gpio_num error   ← 보드 GPIO 모델 흠
+I (30) main: reset reason=1 (POWERON) wakeup=0
+E (30) partition: No MD5 found in partition table            ← 파티션 테이블 없이 앱만 올림
+W (30) storage: settings ... nvs ...
+W (30) main: NVS init failed
+E (30) esp_littlefs: partition "littlefs" could not be found
+W (30) eibi: LittleFS mount failed: UNKNOWN ERROR              ← 여기서 UI 초기화 루프
+```
+
+- 지금 멈춘 곳: CPU0 `0x42063D6E` — `app_main` 이후 앱의 UI/저장소 초기화 루프(약 520만 명령 지점부터 같은 함수 6개를 반복). 패널 **0픽셀**, 엔코더 0회 → **`downloads/ats-mini-emulator-phase9.png`는 만들지 않았습니다**(그린 픽셀이 없음).
+- 남은 것: ① NVS/LittleFS가 살아나도록 **파티션 테이블과 함께 부팅**(2차 부트로더 경로 또는 `--slots`) ② `gpio_set_level`/`gpio_sleep_set_pull_mode`가 거부하는 GPIO 번호(보드 핀맵에 없는 백라이트/LCD 핀) ③ 앱 루프가 기다리는 타이머/큐 — `ets_delay_us`·CCOUNT 가상 시간 연동 ④ `LCD_CAM`+GDMA까지 도달하면 화면.
+
+**2차 부트로더** 경로도 9단계에서 더 진행합니다: 8단계의 `VECBASE=0` 회귀(6,000명령 부근 정지)는 사라지고, 부트로더가 **파티션 테이블을 읽어 MD5를 검증하는 지점**까지 갑니다.
+
+```
+E (0) flash_parts: Incorrect MD5 checksum
+E (0) boot: Failed to verify partition table
+E (0) boot: load partition table error!
+```
+
+배포된 `ats-mini-partitions-v4.bin`의 MD5 항목(`0x140`, `7b200265…`)은 **파일 앞 0x140바이트의 MD5와 일치**하고 우리 `Md5Context`도 그 값을 정확히 냅니다. 즉 남은 문제는 MD5 계산이 아니라 **부트로더가 호출한 ROM 주소(0x40001C5C/0x40001C68/0x40001C74)의 심볼 매핑**입니다(그 표의 주변 항목에 BLE LL 훅이 섞여 있어 신뢰도가 낮습니다). 다음 단계는 이 세 주소를 부트로더가 실제로 쓰는 `MD5Init/Update/Final`로 확정하는 것입니다.
+
+검증: `tests/stage9.mjs` — 부작용 없는 `RSIL`(윈도 오버플로가 나도 INTLEVEL 불변, 재실행 후에만 적용), 코어1의 `PS.WOE`·코어별 스택·`PRID`.
+
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
 
 `bm/ats-mini-bootloader-v4.bin`(20,000 B, entry `0x403C88B8`)을 `0x0`, 파티션 테이블을 `0x8000`, 앱을 `0x10000`에 굽고 **2차 부트로더부터** 부팅하면 실제 부트로더 코드가 실행됩니다.
@@ -201,11 +250,11 @@ E (0) boot: OTA app partition slot 1 is not bootable
 폴링하는 루프에 들어가 멈춥니다(위 "7단계에서 아직 막힌 것" 2번).
 
 참고: 위 출력은 7단계까지의 결과입니다. **8단계에서 윈도 레지스터 링을 실제로 만들면서 이 경로는
-6,000명령 부근에서 다시 막힙니다**(아래 참고). 원인: 2차 부트로더는 자기 벡터 테이블을
-`wsr.vecbase`로 쓰기 전에 윈도 오버플로를 만나는데, 그 시점의 `VECBASE`가 0이라 벡터(0x080)로
-점프해 버립니다. 다음 단계는 ① ROM/부트로더가 남기는 `VECBASE`·`PS.WOE` 초기값을 확정하고
-② ROM 벡터 테이블의 윈도 스필/리필 핸들러를 HLE로 채우는 것입니다. (앱 직부팅 경로에는
-이 문제가 없습니다 — 앱은 진입 직후 스스로 `vecbase`를 씁니다.)
+6,000명령 부근에서 다시 막혔고(그 시점 `VECBASE=0`으로 벡터(0x080)로 점프), 9단계에서 코어1 시작
+상태(`PS.WOE`)와 스택을 바로잡은 뒤 그 회귀는 사라졌습니다.** 지금은 부트로더가 파티션 테이블을
+읽어 MD5를 검증하는 지점까지 진행합니다(9단계 절의 `flash_parts: Incorrect MD5 checksum`).
+다음 단계는 ① 부트로더가 호출하는 ROM MD5 주소 확정 ② ROM 벡터 테이블의 윈도 스필/리필 핸들러
+HLE입니다. (앱 직부팅 경로는 이 문제가 없습니다 — 앱은 진입 직후 스스로 `vecbase`를 씁니다.)
 
 4단계에서 실기 `GNBD_miniradio_1.2.33_app.bin`(ESP-IDF **v5.5.5**, miniradio `testb`)이 실제로 도달한 곳:
 
@@ -280,6 +329,8 @@ node tests/unit-cpu-extras.mjs        # 6단계 회귀: SSL/SSR+SLL/SRL · SEXT 
 node tests/boot-test.mjs              # 내장 샘플 부팅 (이미지→UART→LCD→SI4732)
 node tests/lcd-i80-test.mjs           # LCD_CAM + GDMA 8비트 병렬 LCD (샘플 스트립)
 node tests/stage7.mjs                 # 7단계 회귀: MD5/SHA 벡터, 32MB d-bus 창, 코어 간 IPI, SFDP/flashchip
+node tests/stage8.mjs                 # 8단계 회귀: RFE/RFI/RFWO/RFWU · 레벨1 벡터 · 윈도 링/오버플로
+node tests/stage9.mjs                 # 9단계 회귀: RSIL 부작용 원자성 · CPU1의 PS.WOE/코어별 스택
 node tests/multi-slot.mjs [app.bin] [partitions.bin] [bootloader.bin]
                                       # 멀티 슬롯 플래시 배치·부팅 경로·머지 이미지 자동 인식
 node tests/ui-smoke.mjs               # DOM 셰임으로 index.html UI 배선 검사(◀ OK ▶ LONG 포함)

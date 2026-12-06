@@ -6,7 +6,7 @@
 // registers it does not model so that init code does not wedge.  Interrupts,
 // timers, DMA and the RF PHY are not modelled (see README).
 
-import { XtensaCPU, CpuTrap, SREG, PS_EXCM } from '../cpu/xtensa.js';
+import { XtensaCPU, CpuTrap, SREG, PS_EXCM, PS_WOE } from '../cpu/xtensa.js';
 import { ST7789 } from '../peripherals/st7789.js';
 import { LcdCam } from '../peripherals/lcd-cam.js';
 import { SI4732 } from '../peripherals/si4732.js';
@@ -510,12 +510,23 @@ export class ESP32S3 {
 
   /**
    * Start (or restart) CPU1 at the address the firmware installed through the
-   * ROM boot-address call.  Silicon jumps there with a clean register file and
-   * interrupts disabled; the entry code in the firmware raises its own stack.
+   * ROM boot-address call.  Silicon jumps there with a clean register file,
+   * PS.WOE already set (the windowed-register override the ROM enables before
+   * it hands control to the application CPU entry code) and interrupts
+   * disabled; the entry code in the firmware raises its own stack.
    */
-  startCpu1(addr, stackTop = 0x3fcf0000) {
+  startCpu1(addr, stackTop = 0x3fce8000) {
     this.cpu1.reset(addr >>> 0);
     this.cpu1.sregs[SREG.PRID] = 0x2000;
+    // Without PS.WOE the core treats every windowed-register access as
+    // untracked: no WindowOverflow is raised on a CALL into a live window, the
+    // caller's a8 is overwritten in place, and the ENTRY that follows spills an
+    // already-clobbered return address.  CPU1 then RETWs through a garbage a0.
+    this.cpu1.sregs[SREG.PS] = PS_WOE;
+    // Each core needs its own boot stack.  CPU0's boot stack sits at the top of
+    // DRAM (0x3FCF0000) and its frames were being overwritten by CPU1's, which
+    // spilled into .data and tripped a spinlock assert.  0x3FCE8000 is inside
+    // the reserved DRAM gap between the static heap regions, below CPU0's.
     this.cpu1.setAr(1, stackTop >>> 0);
     this.cpu1.halted = false;
     this.cpu1Started = true;

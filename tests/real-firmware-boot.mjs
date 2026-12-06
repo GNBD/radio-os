@@ -88,7 +88,8 @@ const milestones = [
   ['app description (app_init)', /app_init: Project name/],
   ['heap_caps_init', /heap_init: Initializing/],
   ['heap regions registered', /heap_init: At [0-9A-F]+ len/],
-  ['app_main', /(app_main|main_task)/],
+  ['main_task started', /main_task: Started on CPU/],
+  ['app_main', /(Calling app_main|app_main)/],
 ];
 
 const title = slotPaths ? (slotPaths.app || '(slots)') : fwPath;
