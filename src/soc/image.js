@@ -70,8 +70,13 @@ export function parseImage(bytes, fileOff = 0) {
 
 const PART_TYPE = { 0: 'app', 1: 'data' };
 const PART_SUBTYPE = {
+  // App subtypes first (they are what an app partition uses), then the data
+  // subtypes from ESP-IDF's esp_partition_subtype_t: OTA 0x00, PHY 0x01,
+  // NVS 0x02, coredump 0x03, nvs_keys 0x04.  The ATS-Mini V4 table's "nvs" and
+  // "settings" entries are subtype 0x02 — NVS — which is what nvs_flash_init()
+  // and the firmware's own partition lookup expect.
   0x00: 'factory', 0x10: 'ota_0', 0x11: 'ota_1', 0x20: 'test',
-  0x01: 'nvs', 0x02: 'phy', 0x03: 'coredump', 0x04: 'nvs_keys',
+  0x01: 'phy', 0x02: 'nvs', 0x03: 'coredump', 0x04: 'nvs_keys',
   0x81: 'fat', 0x82: 'spiffs', 0x83: 'littlefs',
 };
 
