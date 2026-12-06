@@ -53,7 +53,7 @@ const ms = Date.now() - t0;
 
 console.log(`== ${path.basename(fwPath)} (${bytes.length} bytes, ${mode}) ==`);
 console.log('  ' + JSON.stringify(describeImage(img)));
-console.log(`  executed ${steps} instructions in ${ms} ms`);
+console.log(`  executed ${soc.cpu.insns} instructions in ${ms} ms (${soc.cpu.cycles} cycles)`);
 console.log(`  stopped: ${stop}`);
 console.log(`  pc=0x${soc.cpu.pc.toString(16)} insn="${soc.cpu.lastInsn}"`);
 console.log(`  ROM calls: ${romCalls.length} (${[...new Set(romCalls.map((r) => r.name))].slice(0, 12).join(', ')})`);
