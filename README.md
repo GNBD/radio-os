@@ -346,15 +346,16 @@ E (30) esp_littlefs: Failed to format filesystem
 NOR AND 쓰기, USR `0x02`/`0x20`, WRSR 2바이트→QE, JEDEC ID, 그리고 **정식 littlefs 슈퍼블록 64B의
 쓰기→읽기 왕복 + CRC 재검증**.
 
-### 12단계: MMIO 바이트 레인 버그 — `Corrupted dir pair`·`NVS init failed`의 진짜 원인
+### 12단계: MMIO 바이트 레인 버그 — `Corrupted dir pair`의 진짜 원인
 
 11단계는 플래시 **배열**과 그 쓰기 경로를 바이트 단위로 검증해 놓고도 LittleFS 마운트가 계속 실패해서
 “littlefs의 파싱 쪽 문제”로 남겨 두었습니다. 실제 원인은 플래시도 littlefs도 아니고 **MMIO 레지스터의 바이트 읽기**였습니다.
+(같은 경로를 쓰는 NVS도 이 버그의 혜택을 받지만, NVS 초기화는 아래처럼 별개로 아직 실패합니다.)
 
 #### 원인: 32비트 레지스터의 바이트 레인을 구분하지 않았습니다
 
 ESP-IDF의 플래시 읽기 경로는 마지막에 `spimem_flash_ll_get_buffer_data()`로 SPI_MEM `W0..W15`에서
-받은 바이트를 꺼냅니다. 이 함수는 **바이트 단위 `memcpy()`** 입니다(`hal/esp32s3/include/hal/spimem_flash_ll.h`).
+받은 바이트를 꺼냅니다. 이 함수는 **바이트 단위 `memcpy()`** 입니다(`components/hal/esp32s3/include/hal/spimem_flash_ll.h`).
 
 에뮬레이터의 `read8()`은 MMIO 주소에서 `_mmioRead(addr) & 0xff`를 돌려주고 있었습니다. 즉
 `0x60002058`, `+1`, `+2`, `+3`이 **모두 같은 워드의 하위 바이트**를 돌려줬습니다. 그래서 64바이트 읽기가
