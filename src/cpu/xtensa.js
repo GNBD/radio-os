@@ -258,6 +258,22 @@ export class XtensaCPU {
     else this.extraSregs.set(n, v);
   }
 
+  /**
+   * WSR.PS, with the ISA rule that the interrupt level can only be *raised*:
+   * a lower PS.INTLEVEL is ignored and the level falls only through RFE/RFI.
+   * Without it an interrupt can be taken in the window between the `wsr.ps`
+   * and `rfe` that end an ISR while the frame already belongs to the incoming
+   * task; the entry then re-saves PS over that frame with INTLEVEL=1 and
+   * CALLINC=0, and the task's first ENTRY rotates by zero blocks, so a2
+   * arrives as 0 instead of its argument (ipc1 started as cpuid 0 and tripped
+   * `assert(cpuid == xPortGetCoreID())` in esp_ipc.c:56).
+   */
+  writePs(v) {
+    v >>>= 0;
+    const cur = this.sregs[SREG.PS] & PS_INTLEVEL;
+    this.sregs[SREG.PS] = ((v & ~PS_INTLEVEL) | Math.max(v & PS_INTLEVEL, cur)) >>> 0;
+  }
+
   get ps() { return this.sregs[SREG.PS] >>> 0; }
   get callinc() { return (this.sregs[SREG.PS] >>> PS_CALLINC_SHIFT) & 3; }
 
@@ -513,8 +529,11 @@ export class XtensaCPU {
    * break, not a vector-table problem).
    */
   returnFromException() {
+    // RFE drops the exception and returns to interrupt level 0; that (with
+    // RFI) is the only way PS.INTLEVEL is allowed to fall, which is why the
+    // `wsr.ps` before it may carry a level-1 PS captured by the handler.
     this.pc = this.getSreg(SREG.EPC1) >>> 0;
-    this.sregs[SREG.PS] = (this.sregs[SREG.PS] & ~PS_EXCM) >>> 0;
+    this.sregs[SREG.PS] = (this.sregs[SREG.PS] & ~PS_EXCM & ~PS_INTLEVEL) >>> 0;
   }
 
   /** RFI n: return from a higher-level interrupt, restoring PS from EPS[n+1]. */
@@ -926,7 +945,8 @@ export class XtensaCPU {
         this.lastInsn = `rsr a${t}, ${SREG_NAMES[sr] || sr}`;
         return 1;
       }
-      this.setSreg(sr, this.ar(t)); // WSR
+      if (sr === SREG.PS) this.writePs(this.ar(t));
+      else this.setSreg(sr, this.ar(t)); // WSR
       this.lastInsn = `wsr a${t}, ${SREG_NAMES[sr] || sr}`;
       return 1;
     }

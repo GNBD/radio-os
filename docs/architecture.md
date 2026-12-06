@@ -324,6 +324,46 @@ AR24(=창 5의 a4)가 스필 전에 `0x404`로 바뀌었습니다.
 - 남은 병목은 틱/스핀락 계층입니다: 알람 타깃(0x1C/0x20)이 0으로 무장되고, 발화해도 ISR이
   `PS.INTLEVEL=3` · owner `0x2000` 스핀락에서 두 코어가 서로를 기다립니다(README 15단계 4절).
 
+## 5-16. SYSTIMER = FreeRTOS SYSTICK (16단계)
+
+실기 펌웨어는 `CONFIG_FREERTOS_SYSTICK_USES_SYSTIMER`로 빌드되어 있어, 1 ms 틱이 CCOMPARE가 아니라
+**SYSTIMER 알람 0·1**에서 옵니다(`components/freertos/.../port_systick.c`). 그 포트가 요구하는
+동작만 정확히 모델링하면 틱이 돕니다:
+
+| 레지스터 | 하드웨어 동작 | 모델 |
+|---|---|---|
+| `UNITn_LOAD`(0x0C–0x18) + `UNITn_LOAD`apply(0x5C/0x60) | 카운터를 그 값에서 다시 시작 | `load` + `baseCycles`(적용 시점) → `load + (cycles-base)/div`, div = `cpuFreq/16` |
+| `UNITn_OP` bit30 UPDATE / bit29 VALUE_VALID | 카운터를 `UNITn_VALUE`로 래치, VALID는 sticky | 래치 + RMW(bit30과 함께 온 bit29)는 VALID를 지우지 않음 |
+| `UNITn_VALUE`(0x40..0x4C) | **HI가 0x40/0x48, LO가 0x44/0x4C** | 같은 순서(15단계까지 반대였음) |
+| `TARGETn`(0x1C–0x30) / `COMPn_LOAD`(0x50–0x58) | COMP_LOAD가 TARGET을 REAL_TARGET으로 복사·무장 | `target[]` → `realTarget[]`, `armed[]` |
+| `TARGETn_CONF`(0x34–0x3C) | bit31 unit, bit30 주기 모드, [25:0] period | 같음. 모드 변경도 비교기를 다시 무장 |
+| 발화 | `counter >= REAL_TARGET`, 주기 모드면 `REAL_TARGET += period` 한 번 | 같음(건너뛰기 없음) |
+| `INT_RAW`/`INT_ENA`/`INT_CLR` | 라인 = RAW & ENA의 상승 에지 | 같음(enable을 늦게 켜도 에지 발생) |
+
+SYSTICK은 카운터를 0으로 만들고 **TARGET을 쓰지 않은 채** target 0 + 주기 모드로 무장합니다.
+카운터가 0이므로 첫 비교가 곧바로 참 → 발화 → `REAL_TARGET = 16000` → 1 ms 간격. 따라서 "TARGET0에
+쓰기가 없다"는 것은 결함이 아닙니다. 15단계가 본 "두 코어가 `PS.INTLEVEL=3`에서 서로를 기다림"은
+카운터가 0으로 되돌아가지 않아 ISR의 따라잡기(`counter/period`)가 수백만 틱을 돌던 결과였습니다.
+
+### 같이 고친 ISA 규칙
+
+- `WSR.PS`는 `PS.INTLEVEL`을 올리기만 합니다(내리는 것은 `RFE`/`RFI`). 이 규칙이 없으면 ISR 종료의
+  `wsr.ps`~`rfe` 사이에 인터럽트가 끼어들어 **다음 태스크의 프레임**에 PS(INTLEVEL=1, CALLINC=0)를
+  덮어쓰고, 그 태스크의 첫 `ENTRY`가 창을 회전하지 못합니다.
+- `RFE`는 `PS.INTLEVEL`을 0으로 되돌립니다.
+
+### 남은 관문 (16단계 기준)
+
+CPU1이 처음 태스크를 시작할 때 `assert failed: ipc_task esp_ipc.c:56 (cpuid == xPortGetCoreID())`로
+멈춥니다. ipc1 TCB의 초기 프레임은 `a6 = 1`(call4 규약)인데, 첫 컨텍스트 복원 뒤 `entry a1, 48`이
+창을 회전하지 못해 `a2 = 0`이 됩니다. 즉 **CPU1 태스크 첫 실행의 PS.CALLINC/프레임 처리**가 다음
+병목입니다(README 16단계 5절).
+
+### `run()` 인터리브 (16단계)
+
+호출 예산에 따라 코어 인터리브가 달라지면 안 됩니다. 이제 매 반복에서 두 코어에 같은 퀀텀(64)을
+주고, `maxInsns`는 **코어당** 예산입니다. 남은 퀀텀은 `_runDebt`로 다음 호출에 넘깁니다.
+
 ## 6. 어디를 고치면 무엇이 바뀌나
 
 | 증상 | 보는 곳 |
@@ -339,5 +379,8 @@ AR24(=창 5의 a4)가 스필 전에 `0x404`로 바뀌었습니다.
 | ADC 폴링에서 멈춤 | `_sensWrite`(`DONE_SAR` bit16)와 SENS 페이지 분배 |
 | `setjmp`/`longjmp`가 엉뚱한 곳으로 튐 | `wsr WINDOWSTART`가 `ws`를 갱신하는지, ROM `setjmp` HLE의 jmp_buf 오프셋(b+4/b+48/b+64) — 14단계 |
 | 레지스터 값이 함수 호출 사이에 바뀜 | 창 겹침: 접근 차단이 `i>>2 > freeWindows`(자유 창 런)인지 — 15단계, `tests/stage15.mjs` |
+| 1 ms 틱이 안 돌거나 ISR이 안 끝남 | SYSTIMER 카운터 load/apply, `UNITn_VALUE` HI/LO, `REAL_TARGET` 주기 — 16단계, `tests/stage16.mjs` |
+| 태스크 첫 실행에서 인자가 0으로 보임 | `WSR.PS`의 INTLEVEL 규칙과 `RFE` — 16단계(`tests/stage16.mjs`), 다음: CPU1 첫 컨텍스트 복원 |
+| 같은 이미지가 호출 방식에 따라 다르게 부팅 | `run()` 인터리브가 예산에 의존하지 않는지 — 16단계 |
 | 화면이 안 나옴 | `pixelsWritten`, `lcdCam`/`st7789` 모델, 핀맵 `lcd.*` |
 | 엔코더가 안 먹음 | `pinmap.encoder.*`, `setGpioInput` 경로, 펌웨어의 디바운스/인터럽트 설정 |

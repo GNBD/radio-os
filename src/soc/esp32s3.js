@@ -119,8 +119,12 @@ export class ESP32S3 {
     this.pending = [0, 0]; // asserted CPU interrupt numbers, per core (bit mask)
     this.levelSrc = new Uint8Array(128); // last level of each matrix source
     this.systimer = {
-      target: [0n, 0n, 0n], conf: [0, 0, 0], confReg: 0, intEna: 0, intRaw: 0,
-      unit0Load: 0n, unit1Load: 0n, baseCycles: 0,
+      target: [0n, 0n, 0n],   // TARGETn: the value the firmware programs
+      realTarget: [0n, 0n, 0n], // REAL_TARGET: what the comparator actually uses
+      armed: [false, false, false],
+      conf: [0, 0, 0], confReg: 0, intEna: 0, intRaw: 0,
+      load: [0n, 0n], baseCycles: [0, 0], unitOp: [0, 0],
+      value: [0n, 0n], valueValid: [false, false], line: [false, false, false],
     };
     this.rtcRegs = new Uint32Array(0x1000 / 4);
     // Bootloader hand-off.  A real ESP-IDF 2nd stage bootloader leaves the XTAL
@@ -1555,27 +1559,52 @@ export class ESP32S3 {
   }
 
   // =====================  SYSTIMER  =====================================
-  /** 64-bit system timer count, 16 MHz for both units. */
+  // Register map (SOC_SYSTIMER, ESP32-S3 TRM / systimer_struct.h):
+  //   0x00 CONF, 0x04/0x08 UNITn_OP, 0x0C..0x18 UNITn_LOAD, 0x1C..0x30 TARGETn,
+  //   0x34..0x3C TARGETn_CONF, 0x40..0x4C UNITn_VALUE, 0x50..0x58 COMPn_LOAD,
+  //   0x5C/0x60 UNITn_LOAD(apply), 0x64 INT_ENA, 0x68 INT_RAW, 0x6C INT_CLR, 0x70 INT_ST.
+  //
+  // The S3 divides the APB clock by a fixed 5, so both counters tick at 16 MHz
+  // whatever the CPU runs at (SOC_SYSTIMER_FIXED_DIVIDER).  A counter is *loaded*
+  // by writing UNITn_LOAD and *applied* by writing UNITn_LOAD(apply)=1; the
+  // hardware then free-runs from that value.  The previous model added
+  // clockCycles/5 to the load value, so a load could never move the counter back
+  // -- FreeRTOS's SYSTICK (port_systick.c) zeroes the counter on core 0 and
+  // expects the first tick one period later; instead the counter came back as
+  // hundreds of millions of ticks, SysTickIsrHandler's catch-up loop
+  // (counter / period) ran for hundreds of thousands of iterations and both
+  // cores were stuck in tick handling forever.
+  systimerDiv() {
+    return Math.max(1, Math.round(this.cpuFreqMHz() / 16));
+  }
+
+  /** 64-bit system timer count for unit 0/1, free-running from its last load. */
   systimerCount(unit) {
     const st = this.systimer;
-    const base = unit === 0 ? st.unit0Load : st.unit1Load;
-    const ticks = BigInt(Math.floor(this.clockCycles / 5)); // ~16 MHz at 80 MHz
-    return (base + ticks) & 0xffffffffffffn;
+    const elapsed = Math.floor((this.clockCycles - st.baseCycles[unit]) / this.systimerDiv());
+    return (st.load[unit] + BigInt(elapsed > 0 ? elapsed : 0)) & 0xffffffffffffn;
+  }
+
+  /** UNITn_VALUE holds the snapshot taken by UNITn_OP.UPDATE (else the live count). */
+  _systimerValue(unit) {
+    const st = this.systimer;
+    return st.valueValid[unit] ? st.value[unit] : this.systimerCount(unit);
   }
 
   _systimerRead(o) {
     const st = this.systimer;
     const lo = (n) => Number(n & 0xffffffffn) >>> 0;
     const hi = (n) => Number((n >> 32n) & 0xfffffn) >>> 0;
-    const c0 = this.systimerCount(0), c1 = this.systimerCount(1);
     switch (o) {
       case 0x00: return st.confReg >>> 0; // CONF reads back (the LL does RMW on it)
-      case 0x04: return (st.unitOp ? st.unitOp[0] : 0) >>> 0;
-      case 0x08: return (st.unitOp ? st.unitOp[1] : 0) >>> 0;
-      case 0x0c: return hi(st.unit0Load);
-      case 0x10: return lo(st.unit0Load);
-      case 0x14: return hi(st.unit1Load);
-      case 0x18: return lo(st.unit1Load);
+      case 0x04: case 0x08: { // UNITn_OP: UPDATE is write-only, VALUE_VALID is sticky
+        const u = (o - 0x04) >> 2;
+        return ((st.valueValid[u] ? (1 << 29) : 0) | (st.unitOp[u] & 0x1fffffff)) >>> 0;
+      }
+      case 0x0c: return hi(st.load[0]);
+      case 0x10: return lo(st.load[0]);
+      case 0x14: return hi(st.load[1]);
+      case 0x18: return lo(st.load[1]);
       case 0x1c: return hi(st.target[0]);
       case 0x20: return lo(st.target[0]);
       case 0x24: return hi(st.target[1]);
@@ -1583,10 +1612,15 @@ export class ESP32S3 {
       case 0x2c: return hi(st.target[2]);
       case 0x30: return lo(st.target[2]);
       case 0x34: case 0x38: case 0x3c: return st.conf[(o - 0x34) >> 2] >>> 0;
-      case 0x40: return lo(c0);
-      case 0x44: return hi(c0);
-      case 0x48: return lo(c1);
-      case 0x4c: return hi(c1);
+      // UNITn_VALUE is HI then LO in the register file (systimer_struct.h):
+      // 0x40/0x44 = unit 0 hi/lo, 0x48/0x4c = unit 1 hi/lo.  The opposite order
+      // made systimer_hal_get_counter_value() assemble {hi = counter low word,
+      // lo = offset} for the next load, which teleported the counter to ~1.76e11
+      // ticks and put SysTickIsrHandler's catch-up loop into millions of ticks.
+      case 0x40: return hi(this._systimerValue(0));
+      case 0x44: return lo(this._systimerValue(0));
+      case 0x48: return hi(this._systimerValue(1));
+      case 0x4c: return lo(this._systimerValue(1));
       case 0x64: return st.intEna >>> 0;
       case 0x68: return st.intRaw >>> 0;
       case 0x70: return (st.intRaw & st.intEna) >>> 0;
@@ -1597,42 +1631,60 @@ export class ESP32S3 {
   _systimerWrite(o, v) {
     const st = this.systimer;
     v >>>= 0;
-    const hiLoValue = (h, l) => (BigInt(h) << 32n) | BigInt(l);
     if (!st.misc) st.misc = new Uint32Array(0x1000 / 4);
     switch (o) {
-      case 0x04: case 0x08: {
-        // UNITn_OP: writing UNITn_UPDATE (bit 30) loads the counter from
-        // UNITn_LOAD and the hardware answers with UNITn_VALUE_VALID (bit 29,
-        // sticky).  The boot code spins on that bit after every load.
-        if (!st.unitOp) st.unitOp = [0, 0];
-        const u = o === 0x04 ? 0 : 1;
-        let v2 = st.unitOp[u] >>> 0;
+      case 0x04: case 0x08: { // UNITn_OP: bit30 UPDATE = snapshot, bit29 W1C VALUE_VALID
+        const u = (o - 0x04) >> 2;
+        // UPDATE wins over the W1C VALUE_VALID bit: the LL sets bit 30 with a
+        // read-modify-write, so the value it read back (bit 29 already set) is
+        // written together with it.  Clearing valid there would make the
+        // poll-for-VALUE_VALID loop in systimer_hal_get_counter_value spin
+        // forever -- the snapshot itself is what makes the value valid.
         if (v & 0x40000000) {
-          const load = u === 0 ? st.unit0Load : st.unit1Load;
-          if (u === 0) st.unit0Load = load; else st.unit1Load = load;
-          v2 |= 0x20000000; // VALUE_VALID
+          st.value[u] = this.systimerCount(u);
+          st.valueValid[u] = true;
+        } else if (v & 0x20000000) {
+          st.valueValid[u] = false;
         }
-        if (v & 0x20000000) v2 |= 0x20000000;
-        st.unitOp[u] = v2 >>> 0;
+        st.unitOp[u] = v & 0x1fffffff;
         break;
       }
-      case 0x0c: st.unit0Load = (st.unit0Load & 0xffffffffn) | (BigInt(v & 0xfffff) << 32n); break;
-      case 0x10: st.unit0Load = (st.unit0Load & 0xffffffff00000000n) | BigInt(v); break;
-      case 0x14: st.unit1Load = (st.unit1Load & 0xffffffffn) | (BigInt(v & 0xfffff) << 32n); break;
-      case 0x18: st.unit1Load = (st.unit1Load & 0xffffffff00000000n) | BigInt(v); break;
+      case 0x0c: st.load[0] = (st.load[0] & 0xffffffffn) | (BigInt(v & 0xfffff) << 32n); break;
+      case 0x10: st.load[0] = (st.load[0] & 0xffffffff00000000n) | BigInt(v); break;
+      case 0x14: st.load[1] = (st.load[1] & 0xffffffffn) | (BigInt(v & 0xfffff) << 32n); break;
+      case 0x18: st.load[1] = (st.load[1] & 0xffffffff00000000n) | BigInt(v); break;
       case 0x1c: st.target[0] = (st.target[0] & 0xffffffffn) | (BigInt(v & 0xfffff) << 32n); break;
       case 0x20: st.target[0] = (st.target[0] & 0xffffffff00000000n) | BigInt(v); break;
       case 0x24: st.target[1] = (st.target[1] & 0xffffffffn) | (BigInt(v & 0xfffff) << 32n); break;
       case 0x28: st.target[1] = (st.target[1] & 0xffffffff00000000n) | BigInt(v); break;
       case 0x2c: st.target[2] = (st.target[2] & 0xffffffffn) | (BigInt(v & 0xfffff) << 32n); break;
       case 0x30: st.target[2] = (st.target[2] & 0xffffffff00000000n) | BigInt(v); break;
-      case 0x34: case 0x38: case 0x3c: st.conf[(o - 0x34) >> 2] = v; break;
-      case 0x00: st.confReg = v; break; // CONFn: alarm work enables in bits 24..22
-      case 0x64: st.intEna = v; break;
-      case 0x6c: st.intRaw &= ~v; break;
+      case 0x34: case 0x38: case 0x3c: {
+        const i = (o - 0x34) >> 2;
+        st.conf[i] = v;
+        // Changing the mode (one-shot <-> period) re-arms the comparator, which
+        // is what port_systick.c relies on: it arms the alarm in one-shot mode
+        // while setting the period, then selects period mode afterwards.
+        if (st.confReg & (1 << (24 - i))) st.armed[i] = true;
+        break;
+      }
+      case 0x50: case 0x54: case 0x58: { // COMPn_LOAD: apply TARGETn into REAL_TARGET and arm
+        const i = (o - 0x50) >> 2;
+        if (v & 1) { st.realTarget[i] = st.target[i]; st.armed[i] = true; }
+        break;
+      }
+      case 0x5c: case 0x60: { // UNITn_LOAD: the counter takes the programmed value
+        const u = (o - 0x5c) >> 2;
+        if (v & 1) { st.baseCycles[u] = this.clockCycles; st.valueValid[u] = false; }
+        break;
+      }
+      case 0x00: st.confReg = v; break; // CONF: work enables in bits 24..22, counter enables 30/29
+      case 0x64: st.intEna = v; this._refreshInterrupts(); break;
+      case 0x68: st.intRaw &= ~v; break; // INT_RAW is W1C
+      case 0x6c: st.intRaw &= ~v; break; // INT_CLR
       default: st.misc[o >>> 2] = v;
     }
-    if (o === 0x6c) this._refreshInterrupts();
+    if (o === 0x6c || o === 0x68) this._refreshInterrupts();
   }
 
   // =====================  interrupt controller  =========================
@@ -1655,37 +1707,44 @@ export class ESP32S3 {
   }
 
   _refreshInterrupts() {
-    // systimer comparators.  Only a comparator whose alarm work enable is set
-    // (SYSTIMER_CONFn bit 24-i, systimer_ll_enable_alarm) may fire, and a
-    // periodic comparator (CONF bit 30) re-arms from its period field.
-    // Known gap, reported honestly in README 15단계: this firmware arms its 1 ms
-    // tick (CONF = 0xC0003E80: unit 1, period mode, 16000 ticks) without ever
-    // writing the TARGET0 value register, so TARGET0 stays 0 and is skipped
-    // here.  Firing it at 0 instead wedges both cores in a FreeRTOS spinlock at
-    // PS.INTLEVEL=3, so the timer/interrupt layer -- not the window model -- is
-    // what still keeps display_init() out of reach.
+    // SYSTIMER comparators, modeled the way the silicon works and the way
+    // FreeRTOS's SYSTICK port uses them (port_systick.c, CONFIG_FREERTOS_SYSTICK_USES_SYSTIMER):
+    //   * CONF bit (24-i) is the alarm's work enable (systimer_ll_enable_alarm),
+    //   * COMPn_LOAD=1 copies TARGETn into REAL_TARGET and arms the comparator,
+    //   * the alarm fires when the counter reaches REAL_TARGET,
+    //   * in period mode REAL_TARGET advances by exactly one period per fire
+    //     (the hardware does not skip ahead); one-shot comparators disarm until
+    //     the next COMPn_LOAD.
+    // The firmware never writes TARGET0/TARGET1 for the 1 ms SYSTICK: after the
+    // counter is zeroed it arms period mode with target 0, so the first compare
+    // is immediately true and the period then carries it forward -- that is
+    // exactly what port_systick.c expects (it computes the tick count from the
+    // counter, not from the target).
     const st = this.systimer;
     for (let i = 0; i < 3; i++) {
-      const conf = st.conf[i] >>> 0;
-      // SYSTIMER_CONFn bit (24 - i) is the alarm's work enable
-      // (systimer_ll_enable_alarm); a comparator that was never started must
-      // not fire even though its period field is already programmed.
-      if (((st.confReg >>> (24 - i)) & 1) === 0) continue;
-      const periodic = (conf & 0x40000000) !== 0;
-      let t = st.target[i];
-      if (t === 0n) continue;
-      const c = this.systimerCount(conf & 0x80000000 ? 1 : 0);
-      if (c >= t) {
-        st.intRaw |= (1 << i);
-        if (periodic) {
-          const period = BigInt((conf & 0x03ffffff) || 0x03ffffff);
-          // next multiple of the period strictly past the current count
-          st.target[i] = t + period * ((c - t) / period + 1n);
+      if (((st.confReg >>> (24 - i)) & 1) !== 0 && st.armed[i]) {
+        const conf = st.conf[i] >>> 0;
+        const c = this.systimerCount((conf & 0x80000000) ? 1 : 0);
+        if (c >= st.realTarget[i]) {
+          st.intRaw |= (1 << i);
+          const period = BigInt(conf & 0x03ffffff);
+          if (period > 0n && (conf & 0x40000000) !== 0) {
+            st.realTarget[i] = (st.realTarget[i] + period) & 0xffffffffffffn;
+          } else if (period > 0n) {
+            // Armed one-shot with a period: the hardware still moves the target
+            // on by one period; it stays armed and fires once per period.
+            st.realTarget[i] = (st.realTarget[i] + period) & 0xffffffffffffn;
+          } else {
+            st.armed[i] = false; // absolute one-shot: fires once until re-armed
+          }
         }
-        this.raisePeripheral(0xe4 + i * 4);
       }
+      // The interrupt line is (INT_RAW & INT_ENA): an edge is produced when it
+      // rises, including when INT_ENA is enabled with a raw bit already set.
+      const line = ((st.intRaw >>> i) & 1) === 1 && ((st.intEna >>> i) & 1) === 1;
+      if (line && !st.line[i]) this.raisePeripheral(0xe4 + i * 4);
+      st.line[i] = line;
     }
-    st.intRaw &= st.intEna | 7; // keep asserted while enabled
 
     // TIMG0 alarms are level interrupts and drive the FreeRTOS tick, so their
     // level has to follow the peripheral: assert while the raw status bit and
@@ -2838,25 +2897,31 @@ export class ESP32S3 {
   }
 
   /**
-   * Run both cores interleaved.  CPU1 only exists once the firmware released
-   * it; until then this is CPU0 alone.  A trap on CPU1 is recorded (it is a gap
-   * in the model, not a reason to abort CPU0's boot) — CPU0's traps still throw.
+   * Run both cores interleaved.  Each iteration retires one quantum on CPU0 and
+   * one on CPU1, so `maxInsns` counts instructions *per core* and the
+   * interleaving is identical whatever budget the caller asks for.  (Before
+   * stage 16 CPU1's slice was `min(quantum, maxInsns - done)`, so a caller that
+   * asked for 64 at a time never ran CPU1 at all -- the same image reached
+   * 3,545 B of UART with 64K calls and 731 B with 64-instruction calls.)
+   * A partial quantum left over between calls is carried in `_runDebt`, so
+   * `run(32); run(32);` and `run(64)` execute the same thing.
    */
   run(maxInsns = 1_000_000) {
     const c0 = this.cpu;
     const c1 = this.cpu1;
     if (!c1) return c0.run(maxInsns);
-    let done = 0;
     const quantum = 64;
+    let target = (this._runDebt || 0) + maxInsns;
+    let done = 0;
     let idleCpu0 = 0;
-    while (done < maxInsns) {
-      const slice = Math.min(quantum, maxInsns - done);
-      const a = c0.halted ? 0 : c0.run(slice);
-      done += a;
+    while (done < target) {
+      const q = Math.min(quantum, target - done);
+      const a = c0.halted ? 0 : c0.run(q);
       if (c0.halted) idleCpu0 = 1;
+      let b = 0;
       if (!c1.halted) {
         try {
-          done += c1.run(Math.min(quantum, maxInsns - done));
+          b = c1.run(q);
         } catch (e) {
           c1.halted = true;
           this.cpu1Trap = e.message || String(e);
@@ -2865,7 +2930,9 @@ export class ESP32S3 {
       } else if (idleCpu0) {
         break;
       }
+      done += Math.max(a, b);
     }
+    this._runDebt = Math.max(0, done - target);
     return done;
   }
 
