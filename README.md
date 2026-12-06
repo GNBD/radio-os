@@ -618,7 +618,7 @@ setAr(i) → (i>>2) > freeWindows 이면 WindowOverflow → 가장 가까운 살
   `PS.INTLEVEL=3` · 스핀락 owner `0x2000`(CPU1) 상태로 두 코어가 서로를 기다립니다. 즉
   **FreeRTOS 틱/스핀락 계층의 정합성**이 다음 관문입니다.
 
-검증: `tests/stage15.mjs` (24검사) + 기존 14단계까지의 검사 전부(`npm test` 251 PASS).
+검증: `tests/stage15.mjs` (24검사) + 기존 14단계까지의 검사 전부 — `npm test` **0 FAIL**.
 
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
 
