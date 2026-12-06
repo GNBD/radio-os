@@ -263,7 +263,12 @@ export class LcdCam {
       if (hasCmd) {
         this.panel.setDC(0);
         this.panel.writeByte(cmdVal & 0xff);
-        if (twoCycleCmd || twoByte) this.panel.writeByte((cmdVal >>> 8) & 0xff);
+        // On an 8-bit 8080 bus LCD_CMD_2_CYCLE_EN only stretches the command
+        // phase; it is LCD_2BYTE_EN (16-bit data) that puts a second byte on
+        // the bus.  Sending the high byte for 2-cycle commands shifted every
+        // CASET/RASET argument by one byte, so the panel windows came out as
+        // 1-pixel-high strips and the frame stayed black.
+        if (twoByte) this.panel.writeByte((cmdVal >>> 8) & 0xff);
         this.state.lastCmd = cmdVal & 0xff;
       }
       if (hasDout) {

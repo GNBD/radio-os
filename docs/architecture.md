@@ -398,9 +398,9 @@ LGFX가 패널 클럭을 계산할 때 `ufloat.s`/`trunc.s`/`mul.s`를 실제로
 
 ### 남은 관문 (17단계 기준)
 
-1. **최종 프레임이 거의 검정** — 패널에 144,762픽셀이 들어가지만 dirty rect 창이 `x 0..257, y 0..0`
-   같은 1픽셀 높이로 잡힙니다. `setAddrWindow`/CASET·RASET 좌표와 스프라이트 스트라이드 계산을
-   따라가야 합니다.
+1. **프레임 내용이 앱의 스플래시가 아님** — 패널에 167,991픽셀, 창 `x 1..319, y 0..169`까지
+   들어가지만 화면은 세로 줄무늬입니다. 첫 CASET이 `x 0..0`(1픽셀 폭)으로 잡히는 등
+   `setAddrWindow`/CASET·RASET 좌표와 스프라이트 스트라이드 계산을 더 따라가야 합니다.
 2. **NVS 초기화 실패** — LittleFS와 무관하게 `settings init`이 UNKNOWN ERROR로 끝납니다.
 3. **Wi-Fi 드라이버** — `wifi:Init dynamic rx buffer` 다음 `callx8 0`. 이 저장소는 Wi-Fi를 가상 제어
    블록으로만 모델링하므로 실제 드라이버 경로는 멈춥니다.

@@ -172,6 +172,15 @@ console.log('== LCD_CAM register map (LCD_USER 0x14, INT_ST 0x6c) ==');
     'LC_DMA_INT_ST (0x6c) bit 1 reports TRANS_DONE — the bit the driver polls');
   ok((cam.read(LCD_CAM.LCD_USER) & LCD_USER.START) === 0, 'LCD_START self-clears');
   ok(cam.state.lastCmd === 0x2c, 'the command phase carried RAMWR');
+
+  // LCD_CMD_2_CYCLE_EN must not put a second byte on an 8-bit bus: the extra
+  // 0x00 shifted every CASET/RASET argument by one byte and the panel windows
+  // became 1-pixel strips.
+  const before = cam.transfers;
+  cam.write(LCD_CAM.LCD_CMD_VAL, 0x2a);
+  cam.write(LCD_CAM.LCD_USER, LCD_USER.START | LCD_USER.CMD | (1 << 31));
+  ok(cam.state.lastCmd === 0x2a, 'a 2-cycle command sends one command byte');
+  ok(cam.transfers === before + 1, 'and still counts as one transfer');
 }
 
 // ---------------------------------------------------------------- shifts

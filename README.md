@@ -74,7 +74,7 @@ python3 -m http.server 8000
 | 이미지 | 2단계 | 3단계 | 4단계 | 6단계 | 7단계 | 8단계 | 9단계 | 10단계 | 11단계 | 12단계 | 13단계 | 14단계 | 15단계 | 16단계 | 17단계 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령 | 13,184 명령 | **20,530 명령**(CPU1 포함), UART 출력 전 abort — 이 이미지는 PSRAM 없이 빌드되어 부팅 경로가 다릅니다 | — | — | — | — | — | — | — | — | — | — | — |
-| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령 | 13,615 명령 | **CPU0 4,219,853 + CPU1 4,205,504 명령**, UART **1,398 B** | **CPU0 15,007,199 + CPU1 14,992,896 명령**(30M 예산), UART **3,507 B / 62줄**, `coexist`까지 통과 | **CPU0 4,804,446 + CPU1 4,790,080 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트에서 `break 1,0`(아래 참고) | **CPU0 4,820,676 + CPU1 4,802,345 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트가 user vector로 전달되어 ISR 수행 후 `ILLEGAL @0x403829EC` | **CPU0 15,007,470 + CPU1 14,992,832 명령**(30M 예산), UART **4,608 B / 50줄**, `main_task: Started on CPU0` → `Calling app_main()` → 앱 초기화(`eibi`)까지. 패널 0픽셀 | **CPU0 15,007,470 + CPU1 14,992,832 명령**(파티션 테이블과 함께, 30M 예산), `esp_partition_mmap` 통과 → LittleFS 마운트/포맷 시도 후 `err 263`, `eibi` 실패 뒤 정지. 패널 0픽셀 | **CPU0 20,007,470 + CPU1 19,992,832 명령**(40M 예산), UART **4,410 B**, `err 263` 소멸 → 디렉터리 커밋(`0x0A00000`, 64B×2)이 **CRC 유효**하게 기록됨. LittleFS 마운트는 여전히 `Corrupted dir pair`(`eibi` 실패) 뒤 `0x42063D71` 루프. 패널 0픽셀 | **CPU0 30,007,470 + CPU1 29,992,832 명령**(60M 예산), LittleFS **마운트/포맷 성공**(`LittleFS mounted`, `total=5853184 used=8192`) → `Corrupted dir pair`/`NVS init failed`의 원인이던 MMIO 바이트 레인 버그를 고침. `NVS init failed`는 남음, 화면 전 `select` 대기 루프에서 예산 소진. 패널 0픽셀  **CPU0 5,886,302 + CPU1 5,871,424 명령**, LittleFS 마운트 후 `lua_port_new()`(Lua 상태+라이브러리) 성공 → 셀프테스트 청크에서 `LUA_ERRSYNTAX`. 원인: RRI8 unsigned 오프셋·`LOOP` 백엣지 ISA 버그 2건 수정. 남은 트랩: ROM `setjmp` HLE 부재로 `longjmp`가 `a0=0x18` 복원 → `ILLEGAL @0x420fd097`. 패널 0픽셀 | **CPU0 6,304,045 + CPU1 6,289,152 명령**(60M 예산), UART **5,365 B**, `setjmp`×8 → 오류 경로가 실제 `longjmp`(0x420FD018)로 되돌아와 **Lua 셀프테스트 블록을 통과**하고 `I main: lua selftest E_SYNTAX: selftest:1: malformed number near '(null)'`를 로그로 남긴 뒤 `encoder: EC11 init (A=2, B=1)`까지 진행. `display_init` 직전에 함수 포인터 호출이 데이터 영역(`0x40380004`)으로 가 `ILLEGAL`. 패널 0픽셀 | — | **CPU0 20,007,597 + CPU1 19,992,704 명령**(40M 예산), UART **5,249 B**, `Lua selftest`·`encoder: EC11 init (A=2, B=1)`까지 통과. 창 접근 규칙 수정(`free run`)으로 `movi a12`의 스필 전 덮어쓰기가 사라졌고, `ILLEGAL 0x007000`은 오염이 아니라 `waiti 0`(유휴 태스크)이었음을 확인·구현. 1 ms 틱(알람 타깃 0)이 전달되지 않아 `display_init` 앞 태스크가 `PS.INTLEVEL=3` 스핀락에서 대기 — 패널 0픽셀 | **CPU0 20,000,064 + CPU1 4,812,587 명령**(코어당 20M 예산), UART **3,903 B**, `main_task` → `app_main()` → `pm` 설정까지. 틱은 1 kHz로 236회 이상 발화(두 코어가 port 스핀락에 갇히던 15단계 문제 소멸). CPU1이 첫 태스크를 시작하는 순간 `assert failed: ipc_task esp_ipc.c:56 (cpuid == xPortGetCoreID())`로 정지 — CPU1 첫 컨텍스트 복원에서 태스크 인자가 a2로 오지 않습니다(16단계 4절). 패널 0픽셀 | **CPU0 23,149,492 + CPU1 23,134,967 명령**(코어당 30M 예산), UART **4,264 B**, 20.3 s. `lua selftest ok`·`encoder: EC11 init`·**`display: LovyanGFX init ok (320x170)`**·`sprite 320x170 (PSRAM)` 통과, **패널 144,762픽셀**(LCD_CAM 전송 5,034·GDMA 디스크립터 2,472·534,112 B). 최종 프레임은 거의 검정(비0 108px)이라 스크린샷은 내세우지 않음. Wi-Fi 초기화에서 `callx8 0`으로 정지 |
+| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령 | 13,615 명령 | **CPU0 4,219,853 + CPU1 4,205,504 명령**, UART **1,398 B** | **CPU0 15,007,199 + CPU1 14,992,896 명령**(30M 예산), UART **3,507 B / 62줄**, `coexist`까지 통과 | **CPU0 4,804,446 + CPU1 4,790,080 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트에서 `break 1,0`(아래 참고) | **CPU0 4,820,676 + CPU1 4,802,345 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트가 user vector로 전달되어 ISR 수행 후 `ILLEGAL @0x403829EC` | **CPU0 15,007,470 + CPU1 14,992,832 명령**(30M 예산), UART **4,608 B / 50줄**, `main_task: Started on CPU0` → `Calling app_main()` → 앱 초기화(`eibi`)까지. 패널 0픽셀 | **CPU0 15,007,470 + CPU1 14,992,832 명령**(파티션 테이블과 함께, 30M 예산), `esp_partition_mmap` 통과 → LittleFS 마운트/포맷 시도 후 `err 263`, `eibi` 실패 뒤 정지. 패널 0픽셀 | **CPU0 20,007,470 + CPU1 19,992,832 명령**(40M 예산), UART **4,410 B**, `err 263` 소멸 → 디렉터리 커밋(`0x0A00000`, 64B×2)이 **CRC 유효**하게 기록됨. LittleFS 마운트는 여전히 `Corrupted dir pair`(`eibi` 실패) 뒤 `0x42063D71` 루프. 패널 0픽셀 | **CPU0 30,007,470 + CPU1 29,992,832 명령**(60M 예산), LittleFS **마운트/포맷 성공**(`LittleFS mounted`, `total=5853184 used=8192`) → `Corrupted dir pair`/`NVS init failed`의 원인이던 MMIO 바이트 레인 버그를 고침. `NVS init failed`는 남음, 화면 전 `select` 대기 루프에서 예산 소진. 패널 0픽셀  **CPU0 5,886,302 + CPU1 5,871,424 명령**, LittleFS 마운트 후 `lua_port_new()`(Lua 상태+라이브러리) 성공 → 셀프테스트 청크에서 `LUA_ERRSYNTAX`. 원인: RRI8 unsigned 오프셋·`LOOP` 백엣지 ISA 버그 2건 수정. 남은 트랩: ROM `setjmp` HLE 부재로 `longjmp`가 `a0=0x18` 복원 → `ILLEGAL @0x420fd097`. 패널 0픽셀 | **CPU0 6,304,045 + CPU1 6,289,152 명령**(60M 예산), UART **5,365 B**, `setjmp`×8 → 오류 경로가 실제 `longjmp`(0x420FD018)로 되돌아와 **Lua 셀프테스트 블록을 통과**하고 `I main: lua selftest E_SYNTAX: selftest:1: malformed number near '(null)'`를 로그로 남긴 뒤 `encoder: EC11 init (A=2, B=1)`까지 진행. `display_init` 직전에 함수 포인터 호출이 데이터 영역(`0x40380004`)으로 가 `ILLEGAL`. 패널 0픽셀 | — | **CPU0 20,007,597 + CPU1 19,992,704 명령**(40M 예산), UART **5,249 B**, `Lua selftest`·`encoder: EC11 init (A=2, B=1)`까지 통과. 창 접근 규칙 수정(`free run`)으로 `movi a12`의 스필 전 덮어쓰기가 사라졌고, `ILLEGAL 0x007000`은 오염이 아니라 `waiti 0`(유휴 태스크)이었음을 확인·구현. 1 ms 틱(알람 타깃 0)이 전달되지 않아 `display_init` 앞 태스크가 `PS.INTLEVEL=3` 스핀락에서 대기 — 패널 0픽셀 | **CPU0 20,000,064 + CPU1 4,812,587 명령**(코어당 20M 예산), UART **3,903 B**, `main_task` → `app_main()` → `pm` 설정까지. 틱은 1 kHz로 236회 이상 발화(두 코어가 port 스핀락에 갇히던 15단계 문제 소멸). CPU1이 첫 태스크를 시작하는 순간 `assert failed: ipc_task esp_ipc.c:56 (cpuid == xPortGetCoreID())`로 정지 — CPU1 첫 컨텍스트 복원에서 태스크 인자가 a2로 오지 않습니다(16단계 4절). 패널 0픽셀 | **CPU0 23,149,492 + CPU1 23,134,967 명령**(코어당 30M 예산), UART **4,264 B**, 20.3 s. `lua selftest ok`·`encoder: EC11 init`·**`display: LovyanGFX init ok (320x170)`**·`sprite 320x170 (PSRAM)` 통과, **패널 167,991픽셀**(LCD_CAM 전송 5,034·GDMA 디스크립터 2,472), 창 `x1..319,y0..169`. 프레임은 줄무늬(비0 28,900px)로 스플래시 글씨는 아직 아님. Wi-Fi 초기화에서 `callx8 0`으로 정지 |
 
 ### 5단계: 멀티 슬롯 플래싱과 `heap_init` 돌파
 
@@ -749,7 +749,9 @@ ISA 정의는 `AR[r] ← (AR[s] << n) − AR[t]`입니다(Cadence ISA Summary, L
 실기 드라이버는 `0x14`에 `LCD_START`를 쓰고 `0x6c`(`INT_ST`)의 `TRANS_DONE`(bit1)을 폴링합니다.
 모델이 `0x14`를 RGB_YUV로, `0x6c`을 RAW로 알고 있어서 **전송은 시작되지 않고 인터럽트도 오지 않는
 루프**에 갇혔습니다. 지금은 `LCD_CMD_VAL`(0x28)의 값을 `LCD_CMD` 비트에 따라 명령 위상으로 보내고,
-`LCD_DOUT` 비트에서 GDMA 체인을 패널로 흘려보낸 뒤 `TRANS_DONE`을 세웁니다.
+`LCD_DOUT` 비트에서 GDMA 체인을 패널로 흘려보낸 뒤 `TRANS_DONE`을 세웁니다. 8비트 버스에서는
+`LCD_CMD_2_CYCLE_EN`(bit31)이 명령 위상 길이만 늘릴 뿐 두 번째 바이트를 보내지 않습니다 — 그 상위
+바이트를 함께 보내면 CASET/RASET 인자가 한 바이트씩 밀려 창이 1픽셀 폭/높이 스트립이 됩니다.
 
 #### 5) GDMA `IN_LINK`는 주소의 하위 20비트만 담습니다 (고친 곳: `src/peripherals/lcd-cam.js`)
 
@@ -786,17 +788,17 @@ address." 실기 드라이버가 쓴 값은 `0x002EB638`이었고, 실제 디스
   `encoder: EC11 init (A=2, B=1)` → **`display: LovyanGFX init ok (320x170, panel 0x000000 unknown,
   pclk 20 MHz)`** → **`display: sprite 320x170 (106 KB, PSRAM)`**.
 - **패널에 실제 픽셀이 들어갑니다**: `LCD_CAM` 전송 5,034회, GDMA 디스크립터 2,472개,
-  `bytesSent 534,112`, **`pixels written 144,762`**(320×170의 약 2.7배).
-- **아직 남은 것(정직하게)**: 프레임버퍼의 최종 내용은 **거의 검은 화면**입니다(비0 픽셀 108개).
-  스플래시가 `UI_BG`(검정) 위에 작은 글씨만 그리는 화면이라 0은 아니지만, 창(dirty rect)이
-  `x 0..257, y 0..0` 같은 1픽셀 높이 스트립으로 잡히는 등 **주소 창 계산에 아직 문제가 있습니다**.
-  따라서 `downloads/ats-mini-emulator-phase17.png`는 "부팅 화면"이라고 부를 수 있는 그림이
-  아니며, 이번 단계 산출물로 내세우지 않습니다.
+  **`pixels written 167,991`**(320×170의 약 3.1배), 창은 `x 1..319, y 0..169`.
+- **아직 남은 것(정직하게)**: 프레임버퍼에는 이제 실제 내용이 들어 있습니다(비0 픽셀 **28,900**개,
+  `downloads/ats-mini-emulator-phase17.png`). 다만 그 내용은 앱의 스플래시(`GNBD <버전>` 두 줄)가
+  아니라 **세로 줄무늬 패턴**이고, 첫 창이 `x 0..0`(1픽셀 폭)으로 잡히는 등 **창/스트라이드 계산이
+  아직 앱의 의도와 다릅니다**. "부팅 화면이 나왔다"고 부를 수 있는 단계는 아니며, 그림은 증거로만
+  붙입니다.
 - **Wi-Fi 초기화에서 정지**: `wifi:Init dynamic rx buffer num: 32` 다음에 `callx8`이 0으로 가
   `ILLEGAL @0x0`. Wi-Fi 드라이버는 이 저장소가 모델링하지 않는 부분(가상 제어 블록만 있음)이라,
   앱이 실제 드라이버 경로로 들어가면 멈춥니다. 디스플레이 초기화는 그 **이전**에 끝납니다.
 
-검증: `tests/stage17.mjs` (32검사) — CALL0/CALLX0의 CALLINC 보존, SUBX 피연산자, LSI/SSI 5비트
+검증: `tests/stage17.mjs` (34검사) — CALL0/CALLX0의 CALLINC 보존, SUBX 피연산자, LSI/SSI 5비트
 변위, FPU 서브셋, LCD_CAM 레지스터 맵·TRANS_DONE·START 자기소거, GDMA INLink 20비트 복원,
 64비트 시프트 스텁, RNG. `npm test` **0 FAIL**.
 
@@ -984,7 +986,7 @@ ROM 주소는 ESP-IDF `esp32s3.rom.ld`·`esp32s3.rom.libc.ld`의 실제 주소�
 - **인터럽트는 1단계(레벨1)만** — `INTENABLE`/`INTERRUPT`/`INTCLEAR`, `PS.INTLEVEL`, 벡터(`VECBASE+0x300`)·`RFE`/`RFI`를 구현했고 SYSTIMER·TIMG0 알람을 CPU 인터럽트로 올립니다. 6단계에서 `_xtos_ints_on/off`·`xthal_get/set_ccompare`·`xthal_get_ccount`·`xthal_set_intclear` ROM 스텁, CCOMPARE 코어 타이머 인터럽트, 레벨 소스 추적(`_setLevelSource`)을 연결했고, 7단계에서 **코어 간 IPI**(`SYSTEM_CPU_INTR_FROM_CPU_0..3` → 매트릭스 소스 79..82)를 넣었습니다. 다만 앱의 레벨1 벡터 슬롯이 `break 1,0`으로 끝나 실제 핸들러 설치 경로는 아직 모델링하지 못했습니다(README 7단계 참고). 다중 레벨·NMI·디버그 예외는 없습니다.
 - **외부 메모리 창은 실제와 같은 32MB** — d-bus `0x3C000000`·I-bus `0x42000000` 각 512 × 64KB, 엔트리 단위로 플래시/PSRAM 페이지가 번역됩니다. 플래시는 16MB(W25Q128) 한 벌, PSRAM은 8MB 배열입니다.
 - **윈도우는 실리콘과 같은 16×4 링** — `WINDOWBASE`/`WINDOWSTART`가 실제 레지스터이고 `WindowOverflow/Underflow` 벡터(스필/리필)가 실행됩니다(8단계).
-- **ESP-IDF 완전 부팅은 아직** — 17단계 기준 실기 `GNBD_miniradio_1.2.33_app.bin`은 `app_main` → LittleFS 마운트/포맷 → `lua selftest ok` → `encoder init` → **`display_init()`(LovyanGFX 320×170, PSRAM 스프라이트) 통과** → LCD_CAM/GDMA로 **패널에 144,762픽셀**까지 갑니다. 남은 관문: ① 최종 프레임이 거의 검정 — 창(dirty rect) 좌표가 1픽셀 높이 스트립으로 잡히는 등 패널 주소 창 계산이 아직 틀립니다. ② NVS 초기화 실패(LittleFS와 별개, 알려진 미구현). ③ Wi-Fi 드라이버 초기화에서 `callx8 0`(가상 제어 블록만 있고 실제 드라이버 경로는 없음)으로 정지.
+- **ESP-IDF 완전 부팅은 아직** — 17단계 기준 실기 `GNBD_miniradio_1.2.33_app.bin`은 `app_main` → LittleFS 마운트/포맷 → `lua selftest ok` → `encoder init` → **`display_init()`(LovyanGFX 320×170, PSRAM 스프라이트) 통과** → LCD_CAM/GDMA로 **패널에 167,991픽셀**(창 `x1..319,y0..169`)까지 갑니다. 남은 관문: ① 프레임 내용이 앱의 스플래시가 아니라 줄무늬 — 창/스트라이드 좌표가 아직 앱의 의도와 다릅니다. ② NVS 초기화 실패(LittleFS와 별개, 알려진 미구현). ③ Wi-Fi 드라이버 초기화에서 `callx8 0`(가상 제어 블록만 있고 실제 드라이버 경로는 없음)으로 정지.
 - **병렬 LCD 검증 범위** — `LCD_CAM`(8080 i80) + GDMA 경로는 샘플 펌웨어와 **실기 `.bin`(17단계)** 둘 다에서 데이터가 흐르는 것까지 확인했습니다. 다만 실기 프레임의 창 좌표/픽셀 배치는 아직 검증되지 않았고, RGB/YUV 변환·카메라·AFIFO 백프레셔·`LCD_CD` 같은 부가 신호는 모델링하지 않습니다.
 - **Xtensa 확장 미구현** — 단정밀도 FPU는 17단계에서 서브셋(`ADD/SUB/MUL/MADD/MSUB/…S`, `FLOAT/TRUNC`, `LSI/SSI`, 비교·조건 이동)을 구현했습니다. 그 밖의 FP(`RECIP0/SQRT0` 등)·MAC16·ESP32-S3 벡터(`ee.*`) 명령은 만나면 `Illegal instruction`으로 정지하고 PC/명령/이유를 표시합니다.
 - **Wi-Fi/BLE는 드라이버가 아님** — UI가 조작하는 가상 상태 머신이며, 펌웨어는 `0x600A0000` 가상 제어 블록으로 켜고 끌 수만 있습니다.
