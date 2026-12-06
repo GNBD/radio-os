@@ -255,9 +255,16 @@ console.log('== a 20-frame recursion wraps the ring and keeps every register =='
   cpu.pc = labels.get('start');
 
   let steps = 0;
+  let invariantBreaks = 0;
   const DONE = labels.get('done');
   try {
-    while (steps++ < 200000 && cpu.pc !== DONE) cpu.step();
+    while (steps++ < 200000 && cpu.pc !== DONE) {
+      cpu.step();
+      // Outside an exception handler the window the core executes in is always
+      // live.  The underflow handlers are the one legitimate exception: they run
+      // at the rotated base whose bit is still 0 until RFWU sets it.
+      if ((cpu.ps & 0x10) === 0 && ((cpu.ws >>> cpu.wb) & 1) === 0) invariantBreaks++;
+    }
   } catch (e) { console.log('   (stopped: ' + e.message + ')'); }
   ok(bus.read32(RES) === 210, 'sum(20) through 41 windows = 210',
     `${bus.read32(RES)}`);
@@ -266,6 +273,8 @@ console.log('== a 20-frame recursion wraps the ring and keeps every register =='
   ok(cpu.wb === 0 && cpu.ws === 0x1, 'the ring is balanced again (wb=0, ws=0x1)',
     `wb=${cpu.wb} ws=0x${cpu.ws.toString(16)}`);
   ok(cpu.insns < 200000, 'the run terminated on its own', `${cpu.insns} instructions`);
+  ok(invariantBreaks === 0, 'WindowStart marks the executing window live (outside the refill handler)',
+    `${invariantBreaks} breaks`);
 }
 
 console.log(fails.length ? `\n${fails.length} FAILED` : `\nstage 15: ${pass} passed`);
