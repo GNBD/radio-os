@@ -203,12 +203,54 @@ ADC는 `SAR_MEASn_CTRL2`에 `START_SAR`(bit17)를 쓰면 곧바로 `DONE_SAR`(bi
   `total=5853184 used=8192`), 정식 littlefs 이미지도 `Corrupted dir pair` 없이 마운트합니다.
 - 아직 없음: NVS 초기화(파티션에 아무것도 쓰지 않고 실패), 화면 전 `select`/타임아웃 재시도 루프.
 
+### 5-4. 명령어 인코딩 두 곳: RRI8 오프셋과 제로오버헤드 `LOOP` (13단계)
+
+두 버그 모두 “부팅이 특정 루프에서 멈춘다”로 나타났고, 실제 펌웨어를 돌리며 **실행된 명령**을
+보고 찾았습니다. 원인은 SoC도 플래시도 아니라 **CPU 해석기**였습니다.
+
+**1. RRI8 로드/스토어 오프셋은 unsigned입니다.**
+
+`L8UI/L16UI/L32I/L16SI/L32AI/S8I/S16I/S32I/S32RI/S32C1I`의 imm8 필드는 **0..255(스케일 적용 시
+최대 1020)** 이고, 부호확장되는 것은 ALU 계열 `ADDI`/`ADDMI`뿐입니다. GCC는 구조체 필드가
+128바이트를 넘어도 한 명령으로 닿습니다 — 이 펌웨어의 `lua_newstate`에는
+`s8i a4, a10, 196`(`g->currentwhite`), `s8i …, 197`(`g->gcstate`), `s32i a6, a10, 0x354`(852)가
+그대로 들어 있습니다.
+
+기존 해석기는 `const off = s8(imm8)` 하나를 모든 RRI8 형식에 썼기 때문에 이 명령들이 목적지보다
+256~1020바이트 **앞**에 썼습니다. 결과: `global_State`의 `gcstate`가 PSRAM 테스트 패턴(`0xa8`)으로
+남고, `singlestep()`의 `switch (g->gcstate)`가 `default:`로 떨어져 `luaC_step()`의
+`do { work = singlestep(L); debt -= work; } while (debt > -stepsize && g->gcstate != GCSpause);`
+가 영원히 돌았습니다. 12단계에서 “`0x4205c098` 타임아웃/재시도 루프”로 보였던 것이
+실은 **`luaC_step`**, 그 안에서 호출되던 `0x4205bbf4`가 **`singlestep`** 입니다.
+
+**2. 제로오버헤드 `LOOP`의 백엣지.**
+
+ISA의 “Loopback semantics”는 `if LCOUNT ≠ 0 and nextPC = LEND then LCOUNT ← LCOUNT − 1; nextPC ← LBEG`
+이고, `LOOP`은 `LCOUNT = aS − 1`로 무장합니다. 즉 바디(`LBEG..LEND−1`)가 정확히 **aS회** 돌고,
+LEND에 있는 명령(= gcc가 붙이는 루프 **다음** 코드)은 마지막 한 번만 실행됩니다. 또 **분기로** LEND에
+도착하면 루프로 되돌아가지 않습니다(early exit).
+
+기존 구현은 (a) `LOOP` 진입 시 곧바로 LEND로 점프해 카운트를 한 번 소모하고, (b) 감소 후 0이면
+점프하지 않아 바디가 **N−1회**만 돌았습니다. 그래서 `luaH_resize()`의 노드 초기화 루프가 7개 중
+6개만 초기화 → 빈 노드가 `LUA_VEMPTY`가 아닌 쓰레기로 남아 `luaH_newkey()`의
+`while (othern + gnext(othern) != mp)`가 무한 루프였습니다.
+
+검증: `tests/stage13.mjs` — imm8 0xc4/0x96/0xd5가 base+196/+300/+852에 정확히 닿는지,
+base 앞쪽에 아무것도 쓰이지 않는지, `ADDI`/`ADDMI`는 여전히 signed인지, `LOOP` 바디가 aS회·
+LEND가 1회인지, `LOOPNEZ aS=0`이 바디를 건너뛰는지, LEND로 가는 분기가 루프를 빠져나가는지.
+
+> 디버깅 메모: 두 수정을 찾는 데 쓴 관찰법은 “실행된 명령 추적(`cpu.trace`) + 특정 주소 쓰기 추적”
+> 입니다. 정적 디스어셈블리(objdump)는 16/24비트가 섞인 구간에서 정렬이 틀어지므로, 명령 경계는
+> `src/cpu/xtensa.js`가 실제로 실행한 `lastPc`/`lastInsn`을 기준으로 봐야 합니다.
+
 ## 6. 어디를 고치면 무엇이 바뀌나
 
 | 증상 | 보는 곳 |
 |---|---|
 | 부팅이 특정 폴링에서 멈춤 | `_systimerWrite`, `_rtcCntlWrite`, SPI USR, `plainRegs` 읽기 값 |
 | `ILLEGAL 0x…` | `src/cpu/xtensa.js`의 해당 op0/op1/op2 분기, `tests/unit-encoding.mjs`에 케이스 추가 |
+| 구조체 필드가 128바이트를 넘는 순간 값이 어긋남 | RRI8 오프셋이 **unsigned**인지(`_ls`/`case 0x2`), `ADDI`/`ADDMI`만 signed인지 — 13단계 |
+| `LOOP` 루프가 N−1회만 돌거나 LEND 명령이 이상하게 실행됨 | 백엣지(`LCOUNT` 감소 후 무조건 `LBEG`)와 “분기로 LEND에 오면 탈출” — 13단계 |
 | 힙/TLSF가 이상하게 동작 | 먼저 `SSAI`, `SSL/SSR→SAR`, `SLL/SRL`, `SEXT`, `SALT` 디코드 확인 — 산술이 틀리면 힙이 먼저 깨집니다(`tests/unit-cpu-extras.mjs`) |
 | `memspi: no response` / 플래시 인식 실패 | `_spiFlashCommand`의 명령·`W0(0x58)`·`MISO_DLEN`, `_sfdpTable` |
 | `failed to erase … err 263`(TIMEOUT) | `_spiFlashCmdRegister`(CMD 비트), `W*` 바이트 순서, `_flashStatus`(WEL) |

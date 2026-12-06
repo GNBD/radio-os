@@ -184,9 +184,12 @@ export class Asm {
   }
 
   // ---- 24-bit: memory --------------------------------------------------
-  _ls(t, s, r, byteOff) {
-    if (byteOff < -128 || byteOff > 127) throw new Error('load/store offset out of range: ' + byteOff);
-    return this.emit24(0x02 | (REG(t) << 4) | (REG(s) << 8) | (r << 12) | ((byteOff & 0xff) << 16));
+  // The RRI8 offset field is unsigned (0..255 units, scaled by the access
+  // size), the same range the CPU decodes: a struct field at +196 is one
+  // instruction.  `unit` is already divided by the scale by each wrapper.
+  _ls(t, s, r, unit) {
+    if (unit < 0 || unit > 255) throw new Error('load/store offset out of range: ' + unit);
+    return this.emit24(0x02 | (REG(t) << 4) | (REG(s) << 8) | (r << 12) | ((unit & 0xff) << 16));
   }
   l8ui(t, s, off = 0) { return this._ls(t, s, 0x0, off); }
   l16ui(t, s, off = 0) { return this._ls(t, s, 0x1, off / 2); }

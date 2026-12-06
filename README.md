@@ -1,4 +1,4 @@
-# ATS-Mini Web Emulator — stage 11
+# ATS-Mini Web Emulator — stage 13
 
 ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터입니다.
 순수 ES Modules + Canvas + Web Audio로만 되어 있어 **빌드 도구가 필요 없습니다.**
@@ -70,10 +70,10 @@ python3 -m http.server 8000
 
 ### 실제 펌웨어로 확인한 결과 (정직한 범위)
 
-| 이미지 | 2단계 | 3단계 | 4단계 | 6단계 | 7단계 | 8단계 | 9단계 | 10단계 | 11단계 | 12단계 |
-|---|---|---|---|---|---|---|---|---|---|---|
-| `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령 | 13,184 명령 | **20,530 명령**(CPU1 포함), UART 출력 전 abort — 이 이미지는 PSRAM 없이 빌드되어 부팅 경로가 다릅니다 | — | — | — | — | — | — | — |
-| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령 | 13,615 명령 | **CPU0 4,219,853 + CPU1 4,205,504 명령**, UART **1,398 B** | **CPU0 15,007,199 + CPU1 14,992,896 명령**(30M 예산), UART **3,507 B / 62줄**, `coexist`까지 통과 | **CPU0 4,804,446 + CPU1 4,790,080 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트에서 `break 1,0`(아래 참고) | **CPU0 4,820,676 + CPU1 4,802,345 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트가 user vector로 전달되어 ISR 수행 후 `ILLEGAL @0x403829EC` | **CPU0 15,007,470 + CPU1 14,992,832 명령**(30M 예산), UART **4,608 B / 50줄**, `main_task: Started on CPU0` → `Calling app_main()` → 앱 초기화(`eibi`)까지. 패널 0픽셀 | **CPU0 15,007,470 + CPU1 14,992,832 명령**(파티션 테이블과 함께, 30M 예산), `esp_partition_mmap` 통과 → LittleFS 마운트/포맷 시도 후 `err 263`, `eibi` 실패 뒤 정지. 패널 0픽셀 | **CPU0 20,007,470 + CPU1 19,992,832 명령**(40M 예산), UART **4,410 B**, `err 263` 소멸 → 디렉터리 커밋(`0x0A00000`, 64B×2)이 **CRC 유효**하게 기록됨. LittleFS 마운트는 여전히 `Corrupted dir pair`(`eibi` 실패) 뒤 `0x42063D71` 루프. 패널 0픽셀 | **CPU0 30,007,470 + CPU1 29,992,832 명령**(60M 예산), LittleFS **마운트/포맷 성공**(`LittleFS mounted`, `total=5853184 used=8192`) → `Corrupted dir pair`/`NVS init failed`의 원인이던 MMIO 바이트 레인 버그를 고침. `NVS init failed`는 남음, 화면 전 `select` 대기 루프에서 예산 소진. 패널 0픽셀 |
+| 이미지 | 2단계 | 3단계 | 4단계 | 6단계 | 7단계 | 8단계 | 9단계 | 10단계 | 11단계 | 12단계 | 13단계 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령 | 13,184 명령 | **20,530 명령**(CPU1 포함), UART 출력 전 abort — 이 이미지는 PSRAM 없이 빌드되어 부팅 경로가 다릅니다 | — | — | — | — | — | — | — | — |
+| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령 | 13,615 명령 | **CPU0 4,219,853 + CPU1 4,205,504 명령**, UART **1,398 B** | **CPU0 15,007,199 + CPU1 14,992,896 명령**(30M 예산), UART **3,507 B / 62줄**, `coexist`까지 통과 | **CPU0 4,804,446 + CPU1 4,790,080 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트에서 `break 1,0`(아래 참고) | **CPU0 4,820,676 + CPU1 4,802,345 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트가 user vector로 전달되어 ISR 수행 후 `ILLEGAL @0x403829EC` | **CPU0 15,007,470 + CPU1 14,992,832 명령**(30M 예산), UART **4,608 B / 50줄**, `main_task: Started on CPU0` → `Calling app_main()` → 앱 초기화(`eibi`)까지. 패널 0픽셀 | **CPU0 15,007,470 + CPU1 14,992,832 명령**(파티션 테이블과 함께, 30M 예산), `esp_partition_mmap` 통과 → LittleFS 마운트/포맷 시도 후 `err 263`, `eibi` 실패 뒤 정지. 패널 0픽셀 | **CPU0 20,007,470 + CPU1 19,992,832 명령**(40M 예산), UART **4,410 B**, `err 263` 소멸 → 디렉터리 커밋(`0x0A00000`, 64B×2)이 **CRC 유효**하게 기록됨. LittleFS 마운트는 여전히 `Corrupted dir pair`(`eibi` 실패) 뒤 `0x42063D71` 루프. 패널 0픽셀 | **CPU0 30,007,470 + CPU1 29,992,832 명령**(60M 예산), LittleFS **마운트/포맷 성공**(`LittleFS mounted`, `total=5853184 used=8192`) → `Corrupted dir pair`/`NVS init failed`의 원인이던 MMIO 바이트 레인 버그를 고침. `NVS init failed`는 남음, 화면 전 `select` 대기 루프에서 예산 소진. 패널 0픽셀  **CPU0 5,886,302 + CPU1 5,871,424 명령**, LittleFS 마운트 후 `lua_port_new()`(Lua 상태+라이브러리) 성공 → 셀프테스트 청크에서 `LUA_ERRSYNTAX`. 원인: RRI8 unsigned 오프셋·`LOOP` 백엣지 ISA 버그 2건 수정. 남은 트랩: ROM `setjmp` HLE 부재로 `longjmp`가 `a0=0x18` 복원 → `ILLEGAL @0x420fd097`. 패널 0픽셀 | — |
 
 ### 5단계: 멀티 슬롯 플래싱과 `heap_init` 돌파
 
@@ -397,6 +397,71 @@ ESP-IDF의 플래시 읽기 경로는 마지막에 `spimem_flash_ll_get_buffer_d
 검증: `tests/stage12.mjs` (10검사) — 32비트 레지스터의 네 바이트 레인, 두 16비트 레인, 바이트/16비트 쓰기의
 레인 병합, **IDF의 `memcpy()`로 64바이트 플래시 읽기를 게스트 버퍼에 옮겼을 때 바이트 단위 일치**, 그리고
 정식 littlefs 슈퍼블록의 태그(`f0 0f ff f7`)·rev가 그 경로를 지나도 그대로인지.
+
+### 13단계: CPU 해석기의 ISA 버그 2건 — 12단계의 두 미로를 뚫다
+
+12단계는 LittleFS 마운트까지 뚫고도 화면 전에서 두 곳에 걸렸습니다: (1) Lua 초기화 부근의
+`0x4205c098` 타임아웃/재시도 루프에 60M 예산을 다 쓰고, (2) `NVS init failed`가 남았습니다.
+13단계는 (1)의 원인을 **CPU 해석기**에서 찾았습니다 — 플래시도 littlefs도 아니었고, 그 루프는
+실은 Lua의 가비지 컬렉터였습니다.
+
+#### 원인 1: RRI8 로드/스토어 오프셋은 unsigned입니다 (고친 곳: `src/cpu/xtensa.js`)
+
+| 명령군 | imm8 범위 |
+|---|---|
+| `L8UI` `L16UI` `L32I` `L16SI` `L32AI` `S8I` `S16I` `S32I` `S32RI` `S32C1I` | **0..255** (스케일 ×1/×2/×4 → 최대 1020바이트) |
+| `ADDI` `ADDMI` | −128..127 (ADDMI는 ×256) |
+
+해석기는 이 둘에 같은 `s8(imm8)`(부호확장)을 쓰고 있었습니다. GCC는 구조체 필드가 128바이트를
+넘어도 한 명령으로 닿기 때문에(`s8i a4, a10, 196`, `s32i a6, a10, 0x354`) 이 펌웨어에는 그런
+명령이 **그대로** 들어 있고, 모두 목적지보다 256~1020바이트 앞에 썼습니다.
+
+가장 아픈 곳은 Lua의 `global_State`였습니다. `lua_newstate`가 `g->currentwhite`(+76),
+`g->gcstate`(+77), `g->gckind`(+78)를 `s8i`의 196/197/198 오프셋으로 쓰는데, 그 쓰기가 전부
+빗나가 PSRAM 테스트 패턴이 남았습니다. 그 뒤 `singlestep()`의 `switch (g->gcstate)`가
+`default:`로 떨어지고 `luaC_step()`의
+`do { work = singlestep(L); debt -= work; } while (debt > -stepsize && g->gcstate != GCSpause);`
+가 영원히 돕니다. 12단계의 “`0x4205c098` 루프, 피호출 `0x4205bbf4`, `+77` 바이트로 분기”는
+정확히 **`luaC_step` → `singlestep`** 이었습니다(구조체는 `global_State`, `+77`은 `gcstate`).
+
+#### 원인 2: 제로오버헤드 `LOOP` 백엣지 (고친 곳: `src/cpu/xtensa.js`)
+
+ISA(그리고 실제 gcc `-O2` 출력)는 이렇습니다.
+
+- `LOOP aS, label`: `LCOUNT = aS − 1`, `LBEG = 다음 명령`, `LEND = label` — 진입은 **폴스루**
+- 폴스루로 `PC = LEND`에 닿고 `LCOUNT ≠ 0`이면 `LCOUNT ← LCOUNT − 1`, `PC ← LBEG`
+  → 바디(`LBEG..LEND−1`)가 정확히 **aS회**, LEND의 명령(= 루프 **다음** 코드)은 1회
+- **분기로** LEND에 도착하면 루프로 돌아가지 않음(early exit)
+- `LOOPNEZ`/`LOOPGTZ` 조건 불충족: `LCOUNT = 0`, LEND로 점프해 바디만 건너뜀
+
+기존 구현은 (a) `LOOP` 진입에서 곧바로 LEND로 점프해 카운트를 1회 소모하고, (b) 감소 후 0이면
+점프하지 않아 바디가 **N−1회**만 돌았습니다(그리고 LEND로 가는 early-exit 분기가 루프를 다시
+시작했습니다). 그래서 `luaH_resize()`의 노드 초기화 루프가 7개 중 6개만 초기화 → 남은 노드가
+`LUA_VEMPTY`가 아닌 쓰레기 → `luaH_newkey()`의 `while (othern + gnext(othern) != mp)` 무한 루프.
+
+#### 13단계 실기 `.bin` 결과 (정직한 범위)
+
+앱 + 실제 파티션 테이블, 60,000,000 명령 예산:
+
+- **CPU0 5,886,302 + CPU1 5,871,424 명령**에서 멈춤(더 이상 예산 소진이 아니라 **실제 트랩**).
+- 12단계에서 멈추던 곳을 지나 **`lua_port_new()`(Lua 상태 생성 + 라이브러리 초기화)까지 성공**했습니다.
+  UART는 `I eibi: LittleFS mounted` → `LittleFS total=5853184 used=8192`에서 끝나고, 그 다음
+  app_main의 Lua 셀프테스트(`lua_port_exec(L, "return 1+1", …)`)에서 **`LUA_ERRSYNTAX(3)`** 입니다.
+  던져진 메시지는 `selftest:1: malformed number near '(null)'` — 청크 이름(`=selftest`)과 줄번호는
+  맞는데 숫자 토큰의 `luaO_str2num()`이 실패합니다(렉서 `save` 버퍼/`str2num` 경로가 다음 관찰 지점).
+- 그 throw는 `luaD_throw` → `longjmp`(앱에 링크된 `0x420fd018`)로 가는데, **ROM `setjmp`
+  (`0x4000144c`, `esp32s3/rom-table.js`)에 HLE 스텁이 없어** 아무 컨텍스트도 저장하지 않습니다.
+  그래서 `longjmp`가 복귀 주소 `a0 = 0x18`(쓰레기)을 복원 → 데이터 영역으로 점프 →
+  `illegal instruction 0x000018 @0x420fd097`.
+- 남은 관문: (1) ROM `setjmp`/`longjmp` HLE(또는 newlib Xtensa `jmp_buf` 레이아웃 정합),
+  (2) `malformed number`의 원인(루아 소스 버퍼/리터럴 경로), (3) `NVS init failed` +
+  `esp_err_to_name(0x101)` 기본 문자열(이번 단계에서 새 진전 없음), (4) **패널 0픽셀** — 지시대로
+  `downloads/ats-mini-emulator-phase13.png`는 만들지 않았습니다(그린 픽셀이 없음).
+
+검증: `tests/stage13.mjs` (12검사) — imm8 0xc4/0x96/0xd5가 base+196/+300/+852에 정확히 닿는지와
+base 앞쪽에 아무것도 쓰이지 않는지, `ADDI`/`ADDMI`는 여전히 signed인지, `LOOP` 바디 aS회,
+LEND 1회, `LOOPNEZ aS=0` 건너뛰기, LEND로 가는 분기의 탈출.
+`npm test`는 기존 12단계까지의 검사 전부 통과합니다.
 
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
 

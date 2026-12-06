@@ -266,17 +266,9 @@ export class XtensaCPU {
       const taken = this.bus.checkInterrupts(this);
       if (taken) return taken;
     }
-    // LOOP end-of-body check happens on instruction fetch at LEND.
-    if (this.pc === this.sregs[SREG.LEND] && this.sregs[SREG.LCOUNT] !== 0) {
-      const lc = (this.sregs[SREG.LCOUNT] - 1) >>> 0;
-      this.sregs[SREG.LCOUNT] = lc;
-      if (lc !== 0) {
-        this.pc = this.sregs[SREG.LBEG] >>> 0;
-      }
-    }
-
     const pc = this.pc;
     this.lastPc = pc;
+    this.branchTaken = false;
     let b0;
     try {
       b0 = this.bus.read8(pc);
@@ -323,6 +315,18 @@ export class XtensaCPU {
       throw e;
     }
     this.cycles += cycles || 1;
+    // Zero-overhead loop back-edge (Xtensa ISA, "Loopback semantics"): the
+    // hardware substitutes LBEG for a *fall-through* next PC equal to LEND while
+    // LCOUNT != 0, decrementing LCOUNT on the way.  Two consequences the loop
+    // code depends on: the instruction at LEND runs only once (it is the code
+    // after the loop, which gcc labels as the end of the LOOP), and a taken
+    // branch *to* LEND leaves the loop instead of re-entering it — including a
+    // branch whose target is the very next address.
+    if (this.pc === this.sregs[SREG.LEND] && !this.branchTaken &&
+        this.sregs[SREG.LCOUNT] !== 0) {
+      this.sregs[SREG.LCOUNT] = (this.sregs[SREG.LCOUNT] - 1) >>> 0;
+      this.pc = this.sregs[SREG.LBEG] >>> 0;
+    }
     if (this.trace) {
       this.trace.push({ pc, w: W, len, text: this.lastInsn });
       if (this.trace.length > this.maxTrace) this.trace.shift();
@@ -416,6 +420,7 @@ export class XtensaCPU {
     this.ws = (this.ws | (1 << target)) & 0xffff;
     // The top two bits of the PC come from the RETW itself, not from a0.
     this.pc = (((pc & 0xc0000000) | (a0 & 0x3fffffff))) >>> 0;
+    this.branchTaken = true;
     this.sregs[SREG.PS] = (this.sregs[SREG.PS] & ~PS_CALLINC) | (n << PS_CALLINC_SHIFT);
     this._updateBlkMask();
   }
@@ -546,7 +551,7 @@ export class XtensaCPU {
           const isBnez = (W >> 6) & 1;
           const v = this.ar(s);
           const taken = isBnez ? v !== 0 : v === 0;
-          if (taken) this.pc = (pc + 4 + imm6) >>> 0;
+          if (taken) { this.pc = (pc + 4 + imm6) >>> 0; this.branchTaken = true; }
           this.lastInsn = `${isBnez ? 'bnez.n' : 'beqz.n'} a${s}, .${imm6 >= 0 ? '+' : ''}${imm6}`;
           return 1;
         }
@@ -570,6 +575,7 @@ export class XtensaCPU {
           const sub = t; // bits 7:4
           if (sub === 0) { // RET.N
             this.pc = this.ar(0);
+            this.branchTaken = true;
             this.lastInsn = 'ret.n';
             return 1;
           }
@@ -632,7 +638,14 @@ export class XtensaCPU {
         return 1;
       }
       case 0x2: { // RRI8: loads, stores, immediate ALU
-        const off = s8(imm8);
+        // The RRI8 load/store offset field is *unsigned* (0..255, scaled by the
+        // access size, so up to 1020 bytes); only the ALU immediates ADDI and
+        // ADDMI sign-extend it.  GCC relies on the full unsigned range: this
+        // firmware reaches struct fields with `s8i a4, a10, 196` and
+        // `s32i a6, a10, 0x354` (852), which a sign-extended imm8 sends to the
+        // wrong address.  Kept as `off` for loads/stores and `soff` for ADDI.
+        const off = imm8;
+        const soff = s8(imm8);
         switch (r) {
           case 0x0: { // L8UI
             const a = (this.ar(s) + off) >>> 0;
@@ -697,14 +710,14 @@ export class XtensaCPU {
             this.lastInsn = `s32i a${t}, a${s}, ${off * 4}`;
             return 1;
           }
-          case 0xc: { // ADDI
-            this.setAr(t, (this.ar(s) + off) >>> 0);
-            this.lastInsn = `addi a${t}, a${s}, ${off}`;
+          case 0xc: { // ADDI (signed imm8)
+            this.setAr(t, (this.ar(s) + soff) >>> 0);
+            this.lastInsn = `addi a${t}, a${s}, ${soff}`;
             return 1;
           }
-          case 0xd: { // ADDMI
-            this.setAr(t, (this.ar(s) + (off << 8)) >>> 0);
-            this.lastInsn = `addmi a${t}, a${s}, ${off * 256}`;
+          case 0xd: { // ADDMI (signed imm8, scaled by 256)
+            this.setAr(t, (this.ar(s) + (soff << 8)) >>> 0);
+            this.lastInsn = `addmi a${t}, a${s}, ${soff * 256}`;
             return 1;
           }
           case 0xa: { // MOVI t, imm12
@@ -738,7 +751,7 @@ export class XtensaCPU {
           const bit = ((r & 1) << 4) | t;
           const one = (sv >>> bit) & 1;
           const take = (r & 0xe) === 0x6 ? one === 0 : one === 1;
-          if (take) this.pc = target;
+          if (take) { this.pc = target; this.branchTaken = true; }
           this.lastInsn = `${(r & 0xe) === 0x6 ? 'bbci' : 'bbsi'} a${s}, ${bit}, 0x${target.toString(16)}`;
           return 2;
         }
@@ -760,7 +773,7 @@ export class XtensaCPU {
           default:
             return this.illegal(W, pc);
         }
-        if (take) this.pc = target;
+        if (take) { this.pc = target; this.branchTaken = true; }
         this.lastInsn = `${name} a${s}, a${t}, 0x${target.toString(16)}`;
         return 2;
       }
@@ -795,6 +808,7 @@ export class XtensaCPU {
       if (r === 0) {
         if (m === 2 && n === 0) { // RET
           this.pc = this.ar(0);
+          this.branchTaken = true;
           this.lastInsn = 'ret';
           return 2;
         }
@@ -805,6 +819,7 @@ export class XtensaCPU {
         }
         if (m === 2 && n === 2) { // JX
           this.pc = sv;
+          this.branchTaken = true;
           this.lastInsn = `jx a${s}`;
           return 2;
         }
@@ -1147,6 +1162,7 @@ export class XtensaCPU {
       const off = s18(W >> 6);
       const target = ((pc + 4 + off) >>> 0);
       this.pc = target;
+      this.branchTaken = true;
       this.lastInsn = `j 0x${target.toString(16)}`;
       return 2;
     }
@@ -1162,7 +1178,7 @@ export class XtensaCPU {
       else if (m === 1) { name = 'bnez'; take = sv !== 0; }
       else if (m === 2) { name = 'bltz'; take = (sv | 0) < 0; }
       else { name = 'bgez'; take = (sv | 0) >= 0; }
-      if (take) this.pc = target12;
+      if (take) { this.pc = target12; this.branchTaken = true; }
       this.lastInsn = `${name} a${s}, 0x${target12.toString(16)}`;
       return 2;
     }
@@ -1182,14 +1198,18 @@ export class XtensaCPU {
       const target = this.branchTarget(pc, off);
       let enter;
       let name;
-      if (r === 8) { name = 'loop'; enter = count !== 0; }
-      else if (r === 9) { name = 'loopnez'; enter = count > 0; }
-      else if (r === 0xa) { name = 'loopgtz'; enter = count < 0; }
+      if (r === 8) { name = 'loop'; enter = true; }
+      else if (r === 9) { name = 'loopnez'; enter = count !== 0; }
+      else if (r === 0xa) { name = 'loopgtz'; enter = count > 0; }
       else return this.illegal(W, pc);
+      // LCOUNT = aS - 1 (plain LOOP with aS = 0 wraps to 2^32-1 iterations,
+      // exactly as the ISA documents).  A LOOPNEZ/LOOPGTZ whose count fails is
+      // skipped by landing on LEND with LCOUNT = 0: the end-of-loop code runs
+      // once and execution falls out of the loop.
       this.sregs[SREG.LCOUNT] = (count - 1) >>> 0;
       this.sregs[SREG.LBEG] = (pc + 3) >>> 0;
       this.sregs[SREG.LEND] = target;
-      if (enter) this.pc = target;
+      if (!enter) { this.sregs[SREG.LCOUNT] = 0; this.pc = target; this.branchTaken = true; }
       this.lastInsn = `${name} a${s}, 0x${target.toString(16)}`;
       return 2;
     }
@@ -1207,7 +1227,7 @@ export class XtensaCPU {
       else if (t === 0xe) { name = 'bgei'; take = (sv | 0) >= (b4 | 0); }
       else if (t === 0xb) { name = 'bltui'; take = sv < (b4u >>> 0); }
       else { name = 'bgeui'; take = sv >= (b4u >>> 0); }
-      if (take) this.pc = target;
+      if (take) { this.pc = target; this.branchTaken = true; }
       this.lastInsn = `${name} a${s}, (b4:${r}), 0x${target.toString(16)}`;
       return 2;
     }
