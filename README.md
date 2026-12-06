@@ -1,4 +1,4 @@
-# ATS-Mini Web Emulator — stage 14
+# ATS-Mini Web Emulator — stage 15
 
 ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터입니다.
 순수 ES Modules + Canvas + Web Audio로만 되어 있어 **빌드 도구가 필요 없습니다.**
@@ -17,7 +17,7 @@ ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터�
 - 9단계: **IRQ 복귀 경로 장애물 제거(`RSIL`의 부작용 커밋 순서 → 하드웨어처럼 페널티 없이 재실행) · 코어1 시작 상태(`PS.WOE=1`)와 **코어별 부트 스택** — 그 결과 실기 앱이 `main_task: Started on CPU0` · `Calling app_main()`까지 진행하고, 앱 자체 초기화(eibi · NVS · LittleFS)를 실행**
 - 10단계: **캐시 MMU 512엔트리 테이블 하나를 d-bus/I-bus 두 창이 공유**(실리콘과 동일) — 그 결과 `esp_mmu_vaddr_to_paddr` abort가 사라지고 LittleFS가 파티션을 찾아 마운트/포맷까지 진행
 - 11단계: **SPI0/1 플래시 명령 엔진을 IDF 드라이버가 쓰는 하드웨어 비트까지 모델링**(`cmd.flash_wren/se/be/ce/pp/rdsr/rdid`, `SPI_MEM_W*` 리틀엔디언, `ADDR[31:24]`=PP 길이, `WRSR` SR1/SR2) — `failed to erase ... err 263`(ESP_ERR_TIMEOUT)이 사라지고 **소거·페이지 쓰기·상태 폴백이 실제로 동작**합니다. LittleFS 포맷이 **CRC까지 유효한 슈퍼블록**을 기록·검증합니다. 저장소 루트에 `netlify.toml` 추가(빌드 없이 `.` 정적 배포)
-- 14단계(이번 작업): **Xtensa 윈도우드 ABI의 `setjmp`/`longjmp`** — `WINDOWSTART`/`WINDOWBASE`를 실제 레지스터로 만들고(read-back 포함), ROM `setjmp`(0x4000144C) HLE가 **newlib `jmp_buf` 68바이트 레이아웃**을 그대로 쓰게 했습니다. `longjmp`가 창을 모두 무효화(`wsr WINDOWSTART`)한 뒤 `RETW`→**윈도우 언더플로 벡터**로 a0..a3를 되살리는 경로가 이제 실제로 돕니다. 그 결과 **Lua 셀프테스트의 오류 경로가 끝까지 돌아 앱이 `display_init` 앞까지 진행**합니다(다음 관문: 창 겹침 레지스터 오염)
+- 14단계: **Xtensa 윈도우드 ABI의 `setjmp`/`longjmp`** — `WINDOWSTART`/`WINDOWBASE`를 실제 레지스터로 만들고(read-back 포함), ROM `setjmp`(0x4000144C) HLE가 **newlib `jmp_buf` 68바이트 레이아웃**을 그대로 쓰게 했습니다. `longjmp`가 창을 모두 무효화(`wsr WINDOWSTART`)한 뒤 `RETW`→**윈도우 언더플로 벡터**로 a0..a3를 되살리는 경로가 이제 실제로 돕니다. 그 결과 **Lua 셀프테스트의 오류 경로가 끝까지 돌아 앱이 `display_init` 앞까지 진행**합니다(다음 관문: 창 겹침 레지스터 오염)
 
 ![부팅 화면](docs/screenshot.png)
 
@@ -71,10 +71,10 @@ python3 -m http.server 8000
 
 ### 실제 펌웨어로 확인한 결과 (정직한 범위)
 
-| 이미지 | 2단계 | 3단계 | 4단계 | 6단계 | 7단계 | 8단계 | 9단계 | 10단계 | 11단계 | 12단계 | 13단계 | 14단계 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령 | 13,184 명령 | **20,530 명령**(CPU1 포함), UART 출력 전 abort — 이 이미지는 PSRAM 없이 빌드되어 부팅 경로가 다릅니다 | — | — | — | — | — | — | — | — | — |
-| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령 | 13,615 명령 | **CPU0 4,219,853 + CPU1 4,205,504 명령**, UART **1,398 B** | **CPU0 15,007,199 + CPU1 14,992,896 명령**(30M 예산), UART **3,507 B / 62줄**, `coexist`까지 통과 | **CPU0 4,804,446 + CPU1 4,790,080 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트에서 `break 1,0`(아래 참고) | **CPU0 4,820,676 + CPU1 4,802,345 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트가 user vector로 전달되어 ISR 수행 후 `ILLEGAL @0x403829EC` | **CPU0 15,007,470 + CPU1 14,992,832 명령**(30M 예산), UART **4,608 B / 50줄**, `main_task: Started on CPU0` → `Calling app_main()` → 앱 초기화(`eibi`)까지. 패널 0픽셀 | **CPU0 15,007,470 + CPU1 14,992,832 명령**(파티션 테이블과 함께, 30M 예산), `esp_partition_mmap` 통과 → LittleFS 마운트/포맷 시도 후 `err 263`, `eibi` 실패 뒤 정지. 패널 0픽셀 | **CPU0 20,007,470 + CPU1 19,992,832 명령**(40M 예산), UART **4,410 B**, `err 263` 소멸 → 디렉터리 커밋(`0x0A00000`, 64B×2)이 **CRC 유효**하게 기록됨. LittleFS 마운트는 여전히 `Corrupted dir pair`(`eibi` 실패) 뒤 `0x42063D71` 루프. 패널 0픽셀 | **CPU0 30,007,470 + CPU1 29,992,832 명령**(60M 예산), LittleFS **마운트/포맷 성공**(`LittleFS mounted`, `total=5853184 used=8192`) → `Corrupted dir pair`/`NVS init failed`의 원인이던 MMIO 바이트 레인 버그를 고침. `NVS init failed`는 남음, 화면 전 `select` 대기 루프에서 예산 소진. 패널 0픽셀  **CPU0 5,886,302 + CPU1 5,871,424 명령**, LittleFS 마운트 후 `lua_port_new()`(Lua 상태+라이브러리) 성공 → 셀프테스트 청크에서 `LUA_ERRSYNTAX`. 원인: RRI8 unsigned 오프셋·`LOOP` 백엣지 ISA 버그 2건 수정. 남은 트랩: ROM `setjmp` HLE 부재로 `longjmp`가 `a0=0x18` 복원 → `ILLEGAL @0x420fd097`. 패널 0픽셀 | **CPU0 6,304,045 + CPU1 6,289,152 명령**(60M 예산), UART **5,365 B**, `setjmp`×8 → 오류 경로가 실제 `longjmp`(0x420FD018)로 되돌아와 **Lua 셀프테스트 블록을 통과**하고 `I main: lua selftest E_SYNTAX: selftest:1: malformed number near '(null)'`를 로그로 남긴 뒤 `encoder: EC11 init (A=2, B=1)`까지 진행. `display_init` 직전에 함수 포인터 호출이 데이터 영역(`0x40380004`)으로 가 `ILLEGAL`. 패널 0픽셀 | — |
+| 이미지 | 2단계 | 3단계 | 4단계 | 6단계 | 7단계 | 8단계 | 9단계 | 10단계 | 11단계 | 12단계 | 13단계 | 14단계 | 15단계 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령 | 13,184 명령 | **20,530 명령**(CPU1 포함), UART 출력 전 abort — 이 이미지는 PSRAM 없이 빌드되어 부팅 경로가 다릅니다 | — | — | — | — | — | — | — | — | — | — |
+| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령 | 13,615 명령 | **CPU0 4,219,853 + CPU1 4,205,504 명령**, UART **1,398 B** | **CPU0 15,007,199 + CPU1 14,992,896 명령**(30M 예산), UART **3,507 B / 62줄**, `coexist`까지 통과 | **CPU0 4,804,446 + CPU1 4,790,080 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트에서 `break 1,0`(아래 참고) | **CPU0 4,820,676 + CPU1 4,802,345 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트가 user vector로 전달되어 ISR 수행 후 `ILLEGAL @0x403829EC` | **CPU0 15,007,470 + CPU1 14,992,832 명령**(30M 예산), UART **4,608 B / 50줄**, `main_task: Started on CPU0` → `Calling app_main()` → 앱 초기화(`eibi`)까지. 패널 0픽셀 | **CPU0 15,007,470 + CPU1 14,992,832 명령**(파티션 테이블과 함께, 30M 예산), `esp_partition_mmap` 통과 → LittleFS 마운트/포맷 시도 후 `err 263`, `eibi` 실패 뒤 정지. 패널 0픽셀 | **CPU0 20,007,470 + CPU1 19,992,832 명령**(40M 예산), UART **4,410 B**, `err 263` 소멸 → 디렉터리 커밋(`0x0A00000`, 64B×2)이 **CRC 유효**하게 기록됨. LittleFS 마운트는 여전히 `Corrupted dir pair`(`eibi` 실패) 뒤 `0x42063D71` 루프. 패널 0픽셀 | **CPU0 30,007,470 + CPU1 29,992,832 명령**(60M 예산), LittleFS **마운트/포맷 성공**(`LittleFS mounted`, `total=5853184 used=8192`) → `Corrupted dir pair`/`NVS init failed`의 원인이던 MMIO 바이트 레인 버그를 고침. `NVS init failed`는 남음, 화면 전 `select` 대기 루프에서 예산 소진. 패널 0픽셀  **CPU0 5,886,302 + CPU1 5,871,424 명령**, LittleFS 마운트 후 `lua_port_new()`(Lua 상태+라이브러리) 성공 → 셀프테스트 청크에서 `LUA_ERRSYNTAX`. 원인: RRI8 unsigned 오프셋·`LOOP` 백엣지 ISA 버그 2건 수정. 남은 트랩: ROM `setjmp` HLE 부재로 `longjmp`가 `a0=0x18` 복원 → `ILLEGAL @0x420fd097`. 패널 0픽셀 | **CPU0 6,304,045 + CPU1 6,289,152 명령**(60M 예산), UART **5,365 B**, `setjmp`×8 → 오류 경로가 실제 `longjmp`(0x420FD018)로 되돌아와 **Lua 셀프테스트 블록을 통과**하고 `I main: lua selftest E_SYNTAX: selftest:1: malformed number near '(null)'`를 로그로 남긴 뒤 `encoder: EC11 init (A=2, B=1)`까지 진행. `display_init` 직전에 함수 포인터 호출이 데이터 영역(`0x40380004`)으로 가 `ILLEGAL`. 패널 0픽셀 | — | **CPU0 20,007,597 + CPU1 19,992,704 명령**(40M 예산), UART **5,249 B**, `Lua selftest`·`encoder: EC11 init (A=2, B=1)`까지 통과. 창 접근 규칙 수정(`free run`)으로 `movi a12`의 스필 전 덮어쓰기가 사라졌고, `ILLEGAL 0x007000`은 오염이 아니라 `waiti 0`(유휴 태스크)이었음을 확인·구현. 1 ms 틱(알람 타깃 0)이 전달되지 않아 `display_init` 앞 태스크가 `PS.INTLEVEL=3` 스핀락에서 대기 — 패널 0픽셀 |
 
 ### 5단계: 멀티 슬롯 플래싱과 `heap_init` 돌파
 
@@ -464,6 +464,8 @@ base 앞쪽에 아무것도 쓰이지 않는지, `ADDI`/`ADDMI`는 여전히 sig
 LEND 1회, `LOOPNEZ aS=0` 건너뛰기, LEND로 가는 분기의 탈출.
 `npm test`는 기존 12단계까지의 검사 전부 통과합니다.
 
+- 15단계(이번 작업): **창 겹침 레지스터 오염의 원인을 ISA 규칙으로 고쳤습니다** — 레지스터 접근 차단 조건을 "그 블록의 창이 살아 있음"이 아니라 **"블록 번호 > 지금부터 연속으로 비어 있는 창 수"**(QEMU `window_check`의 `r/4 > free` 규칙)로 바꿨습니다. `wb=3`, 창 5만 살아 있는 상태에서 `movi a12`(AR24 = 창 5의 a4)가 **스필 전에** 써지던 경로가 사라졌고, 20프레임 재귀(창 링 3바퀴)가 레지스터 손실 없이 합 210을 돌려줍니다(`tests/stage15.mjs` 24검사). 부수적으로 14단계가 "포인터 오염"으로 오진했던 `ILLEGAL 0x007000 @0x40380007`이 **`waiti 0`(IDF `esp_cpu_wait_for_intr`, 유휴 태스크)**임을 밝혀 구현했고, `SYSTIMER_CONF` 읽기(LL의 RMW)도 실제 값으로 돌려줍니다. 실기 결과는 아래 표와 15단계 절에 정직하게 적었습니다 — **패널 픽셀은 아직 0**입니다(다음 병목: 1 ms 틱 알람이 타깃 0으로 무장된 채 전달되지 않아 태스크가 스핀락에서 멈춤)
+
 ### 14단계: `setjmp`/`longjmp` — Lua 오류 경로를 실제로 돌게 하다
 
 13단계는 `lua_port_new()`까지 뚫고 `LUA_ERRSYNTAX`(malformed number)에서 멈췄습니다. 이번 단계는
@@ -549,9 +551,74 @@ insns=5876440  wb=5  ws=0xaaaa      s32e a4, a0, -32     ← 덮어써진 0x404�
   문자열을 돌려주고 `lua_port_close()`까지 정상 통과합니다.
 - 그 다음 관문: `display_init` 직전의 함수 포인터 호출이 데이터/리터럴 영역(`0x40380004`)으로 가
   `ILLEGAL 0x007000 @0x40380007`. 위 3)의 창 겹침 오염이 포인터에도 나타난 것으로 보입니다(추정).
+  **15단계 정정**: `0x40380004`는 IDF `esp_cpu_wait_for_intr()`이고 `0x007000`은 `waiti 0`입니다 —
+  포인터가 아니라 당시 에뮬레이터에 없던 명령이었습니다(15단계 2절).
 - **패널 0픽셀** — 지시대로 `downloads/ats-mini-emulator-phase14.png`는 만들지 않았습니다(그린 픽셀이 없음).
 
 검증: `tests/stage14.mjs` (13검사) + 기존 13단계까지의 검사 전부 통과.
+
+### 15단계: 창 정합성 — "살아 있는 창"이 아니라 "비어 있는 창 수"가 기준
+
+14단계는 `ws = 0xAAA2`(창 5는 살아 있는데 부모 창 3은 죽은) 라는 구멍과, 그 구멍을 지나
+`movi a12`(AR24)가 창 5의 `a4`를 덮어써 `ls->buff = 0x404`가 된 흔적까지 잡았습니다. 이번 단계는
+그 **원인 규칙**을 고쳤습니다.
+
+#### 1) 레지스터 접근 차단 조건 (고친 곳: `src/cpu/xtensa.js`)
+
+레지스터 `aN`(N≥4)은 현재 창의 `N/4`번 블록에 살고, 그 블록은 **창 `WB+N/4`의 a0..a3**이자 그 사이
+창들의 `a(N-4)`입니다. 즉 `WB+2`번 창이 살아 있으면 `a12`는 그 창의 `a4..a7`(=AR24..27)에 그대로
+닿습니다. 14단계 모델은 "접근한 블록 번호의 창이 살아 있는가"만 봤기 때문에, `WB+3`이 비어 있으면
+(`ws` 구멍) `a12`를 **그냥 통과**시켰습니다.
+
+하드웨어 규칙은 **연속으로 비어 있는 창 수**입니다(QEMU `window_check`: `r/4 > free`):
+
+```js
+freeWindows = 연속으로 비어 있는 창 수 (WB+1부터, 0..3)
+setAr(i) → (i>>2) > freeWindows 이면 WindowOverflow → 가장 가까운 살아 있는 창을 스필 → 재실행
+```
+
+`tests/stage15.mjs`가 이 규칙을 고정합니다(24검사):
+
+- `wb=0, ws=0x5`(창 2만 살아 있음)에서 `a8`/`a12` 접근이 모두 예외 — 스필 전에는 AR12(창 2의 a4)가
+  바뀌지 않습니다.
+- `wb=3, ws=0x28`(14단계의 실제 상태)에서 `movi a12`가 예외 → 회전은 **가장 가까운 살아 있는 창**,
+  벡터는 그 뒤의 빈 창 수로 4/8/12 중 선택.
+- 실기와 같은 XTOS 스필/리필 벡터(`s32e a0,a9,-16 … s32e a7,a0,-20; rfwo`)를 그대로 실행해,
+  창 5의 `a4`가 **[caller sp-32]에 먼저 저장된 뒤에야** AR24가 덮이고 `RFWO`가 창 5를 `ws`에서 뺍니다.
+- **20프레임 재귀**(창 링 3바퀴, `call8` 41개): 합 210, 프레임 슬롯 무손실, 종료 시 `wb=0, ws=0x1`.
+  (gcc의 프레임 규약대로 로컬은 `[sp]`, 호출자 sp는 `[sp-12]`, 상위 32바이트는 `a4..a7` 스필 영역.)
+
+#### 2) `ILLEGAL 0x007000 @0x40380007`은 오염이 아니라 `waiti 0`이었습니다
+
+14단계는 이를 "`display_init` 직전 함수 포인터가 데이터 영역으로 갔다"고 적었습니다. 실제로는
+리터럴이 가리키는 `0x40380004`가 IDF의 `esp_cpu_wait_for_intr()`이고, 그 본문은
+`entry a1, 32; waiti 0; retw.n`입니다(바이트 `36 41 00 | 00 70 00 | 1d f0`). 당시 에뮬레이터에
+`waiti`가 없어 `0x007000`을 illegal로 처리했던 것입니다.
+
+이제 `waiti imm4`는 `PS.INTLEVEL = imm4` 후 버스의 `waitForInterrupt()`로 가상 시간을 진행시킵니다
+(CCOMPARE0 틱과 SYSTIMER 알람이 그 사이에 만기). 그 결과 유휴 태스크가 정상적으로 돌고, 앱은
+`encoder: EC11 init` **이후**로 더 진행합니다.
+
+#### 3) `SYSTIMER_CONF` 읽기 (고친 곳: `src/soc/esp32s3.js`)
+
+`SYSTIMER_CONF`(0x00) 읽기가 0을 돌려주고 있어, IDF `systimer_ll_enable_alarm()`의
+`conf.val |= bit` (read-modify-write)가 **다른 비트를 모두 지웠습니다**. 이제 실제 값을 돌려주고
+알람 work-enable 비트(24..22)·period 모드 재장전도 모델에 반영합니다.
+
+#### 4) 15단계 실기 `.bin` 결과 (정직한 범위)
+
+앱 + 실제 파티션 테이블(+부트로더 슬롯), 40,000,000 명령 예산, 앱 직부팅:
+
+- **CPU0 20,007,597 + CPU1 19,992,704 명령**, UART **5,249 B**.
+- `lua selftest E_SYNTAX …` → `encoder: EC11 init (A=2, B=1)`까지 통과(14단계와 같은 지점).
+- **패널 0픽셀** — 지시대로 `downloads/ats-mini-emulator-phase15.png`는 만들지 않았습니다.
+- 다음 병목(증거): esp_timer의 1 ms 알람은 `TARGET0_CONF = 0xC0003E80`(unit1, period 16000)으로
+  무장되지만 **TARGET0 값 레지스터(0x1C/0x20)에 아무것도 쓰이지 않아** 타깃이 0입니다. 타깃 0을
+  주기 모드로 발화시키면 알람은 79회 뜨지만 코어가 받는 인터럽트는 1회뿐이고, 그 ISR 안에서
+  `PS.INTLEVEL=3` · 스핀락 owner `0x2000`(CPU1) 상태로 두 코어가 서로를 기다립니다. 즉
+  **FreeRTOS 틱/스핀락 계층의 정합성**이 다음 관문입니다.
+
+검증: `tests/stage15.mjs` (24검사) + 기존 14단계까지의 검사 전부(`npm test` 251 PASS).
 
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
 

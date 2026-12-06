@@ -264,7 +264,7 @@ setjmp(env):                                  longjmp(env, val):
 2. ROM `setjmp`(0x4000144C) HLE가 위 표의 바이트를 그대로 써야 합니다(`_installSetjmpStubs`).
    `longjmp`는 앱 코드이므로 jmp_buf 바이트가 곧 계약입니다.
 
-**남은 문제(창 겹침).** `WINDOWSTART`는 “살아 있는 창의 집합”이고, CALL8에서 창 *j*의 `a12..a15`는
+**창 겹침(15단계에서 해결).** `WINDOWSTART`는 “살아 있는 창의 집합”이고, CALL8에서 창 *j*의 `a12..a15`는
 창 *j+2*의 `a0..a3`과 **같은 물리 레지스터**입니다. 즉 창을 할당할 때 겹치는 살아 있는 창의 레지스터가
 덮어써지지 않도록 스필 순서가 맞아야 합니다. 14단계에서 확인한 실패 모드:
 
@@ -276,10 +276,53 @@ setjmp(env):                                  longjmp(env, val):
   `luaY_parser`의 `buff` 인자(a4)를 `0x404`로 바꿔 `ls->buff`를 깨뜨렸고, 그 결과
   `luaO_str2num()`이 NULL 문자열을 받아 `malformed number near '(null)'`가 됐습니다.
 
-다음 단계의 방향: (a) 겹치는 살아 있는 창을 ENTRY 전에 스필하거나, (b) 접근 시점 오버플로를
-하드웨어 규칙(ENTRY 시점)으로 옮기고 `ws` 구멍이 생기지 않는지 확인하는 것. 진단에는
-`cpu.regs`(물리 64개)와 `ws`를 함께 보는 것이 가장 빠릅니다 — 한 물리 레지스터가 두 창에 속한다는
-점이 이 버그의 핵심입니다.
+해결은 5-15절에 있습니다(접근 차단 기준을 “살아 있는 창”에서 “연속으로 비어 있는 창 수”로).
+
+## 5-15. 창 정합성: 자유 창 런(free run)과 레지스터 앨리어싱 (15단계)
+
+14단계의 진단은 “`ws`에 구멍이 생긴다”까지는 맞았지만, 그 구멍을 **막는 규칙**이 틀렸습니다.
+
+### 규칙
+
+레지스터 `aN`(N≥4)은 블록 `b = N/4`에 있고, 그 블록은 창 `WB+b`의 `a0..a3`이자 그 사이 창들의
+`a(N-4k)`입니다. 따라서 **덮어쓰면 안 되는 창은 `WB+b` 하나가 아니라 `WB+1..WB+b` 중 살아 있는 모든 창**이고,
+하드웨어는 “**b > 연속으로 비어 있는 창 수(free run)**”일 때 WindowOverflow를 띄웁니다
+(QEMU `target/xtensa/win_helper.c`의 `window_check`: `r/4 > free`, 회전량 `ctz(windowstart)+1`,
+벡터는 그 뒤 빈 창 수로 4/8/12).
+
+```js
+// src/cpu/xtensa.js
+freeWindows = _freeRunAfter(WB+1, 3)      // 0..3
+_accessBlocked(i) = (i >> 2) > freeWindows && PS.WOE && !PS.EXCM
+```
+
+14단계 모델은 `blkMask`(접근한 블록의 창이 살아 있는가)만 봤기 때문에 `WB+2`가 살아 있고 `WB+3`이 비어
+있으면 `a12`를 통과시켰습니다 — 실기 트레이스의 `wb=3, ws=0x28` + `movi a12, 1028`이 바로 그 경우이고,
+AR24(=창 5의 a4)가 스필 전에 `0x404`로 바뀌었습니다.
+
+### 왜 이 한 줄이 전체를 고치나
+
+- 오버플로 회전은 **가장 가까운 살아 있는 창**(`_nextLiveDistance`)으로 하고, 그 창을 XTOS 벡터가
+  `s32e a0,a9,-16 …`로 스필한 뒤 `rfwo`가 그 비트를 `ws`에서 지웁니다. 재실행되는 명령은 다시 검사하므로,
+  블록이 여러 창에 걸쳐 있으면 오버플로가 **한 번에 하나씩** 연쇄합니다(하드웨어와 동일).
+- 스필 영역 규약(`[callee sp-16..]`, `[caller sp-32..-20]`, `[sp-12]`=호출자 sp)은 실기 이미지의 벡터를
+  그대로 실행해 검증했습니다(`tests/stage15.mjs` 3절). `[sp-12]`가 호출자 sp라는 사실은 실기
+  `_WindowOverflow8` 진입 시 `a1=0x3fceffb0, [a1-12]=0x3fceffd0`로 확인했습니다.
+
+### 검증
+
+`tests/stage15.mjs` 24검사: 규칙 진리표, AR12 무손상, 회전/벡터 선택, XTOS 스필-재실행 왕복,
+**20프레임 재귀(창 링 3바퀴) 합 210·프레임 무손실·`wb=0, ws=0x1`**. 14단계 규칙으로 되돌리면
+이 파일에서 10검사가 실패합니다(회귀 고정).
+
+### 곁들여 고친 것
+
+- `waiti imm4` 구현 — 14단계가 “포인터 오염”으로 본 `ILLEGAL 0x007000 @0x40380007`은 IDF
+  `esp_cpu_wait_for_intr()`의 `waiti 0`이었습니다. 버스의 `waitForInterrupt()`가 가상 시간을 진행시켜
+  CCOMPARE0/SYSTIMER 만기가 그 사이에 도착합니다.
+- `SYSTIMER_CONF`(0x00) 읽기 값 — LL의 `conf.val |= bit` RMW가 다른 enable 비트를 지우지 않도록.
+- 남은 병목은 틱/스핀락 계층입니다: 알람 타깃(0x1C/0x20)이 0으로 무장되고, 발화해도 ISR이
+  `PS.INTLEVEL=3` · owner `0x2000` 스핀락에서 두 코어가 서로를 기다립니다(README 15단계 4절).
 
 ## 6. 어디를 고치면 무엇이 바뀌나
 
@@ -295,6 +338,6 @@ setjmp(env):                                  longjmp(env, val):
 | littlefs `Corrupted dir pair` | 플래시가 아니라 **MMIO 바이트 레인**(`read8`이 `addr&3`을 봐야 함) — 12단계에서 원인 확인·수정 |
 | ADC 폴링에서 멈춤 | `_sensWrite`(`DONE_SAR` bit16)와 SENS 페이지 분배 |
 | `setjmp`/`longjmp`가 엉뚱한 곳으로 튐 | `wsr WINDOWSTART`가 `ws`를 갱신하는지, ROM `setjmp` HLE의 jmp_buf 오프셋(b+4/b+48/b+64) — 14단계 |
-| 레지스터 값이 함수 호출 사이에 바뀜 | 창 겹침: `ws`에 구멍이 있는지, 스필/언더플로 순서 — 14단계 |
+| 레지스터 값이 함수 호출 사이에 바뀜 | 창 겹침: 접근 차단이 `i>>2 > freeWindows`(자유 창 런)인지 — 15단계, `tests/stage15.mjs` |
 | 화면이 안 나옴 | `pixelsWritten`, `lcdCam`/`st7789` 모델, 핀맵 `lcd.*` |
 | 엔코더가 안 먹음 | `pinmap.encoder.*`, `setGpioInput` 경로, 펌웨어의 디바운스/인터럽트 설정 |

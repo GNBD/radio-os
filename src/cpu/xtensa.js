@@ -101,6 +101,7 @@ export class XtensaCPU {
     this.wb = 0; // WINDOWBASE, in units of 4 physical registers (0..15)
     this.ws = 1; // WINDOWSTART, one bit per 4-register window
     this.blkMask = 0; // bit k: register block k of this window is another live window
+    this.freeWindows = 3; // consecutive free windows after the current one (0..3)
     this.sregs = new Uint32Array(256);
     this.userRegs = new Uint32Array(256); // RUR/WUR user registers (THREADPTR, FCR…)
     this.sregs[SREG.PS] = 0;
@@ -133,6 +134,7 @@ export class XtensaCPU {
     this.wb = 0;
     this.ws = 0x0001;
     this.blkMask = 0;
+    this.freeWindows = 3;
     this.sregs.fill(0);
     this.sregs[SREG.PS] = 0;
     this.sregs[SREG.PRID] = 0;
@@ -144,34 +146,42 @@ export class XtensaCPU {
     this.extraSregs.clear();
   }
 
-  /** Recompute which register blocks of the current window belong to live windows. */
+  /**
+   * Recompute the window-view caches: which register blocks of the current
+   * window are another live window's base area (`blkMask`), and how many free
+   * windows follow the current one (`freeWindows`, 0..3).
+   */
   _updateBlkMask() {
     const ws = this.ws & 0xffff;
     const m = ((ws >>> this.wb) | (ws << (16 - this.wb))) & 0xffff;
     this.blkMask = m & ~1;
+    this.freeWindows = this._freeRunAfter((this.wb + 1) & 15, 3);
   }
 
   /**
-   * Windowed register access.  Blocks 1..3 of the current window overlap the
-   * base blocks (a0..a3) of the next windows; if one of those windows is live,
-   * the access has to be preceded by its spill, which is what the hardware does
-   * by raising WindowOverflow on the instruction and re-executing it after
-   * RFWO.  A plain "grows forever" register file hides this and lets one frame
-   * destroy another frame's return address.
+   * Windowed register access.  Register aN (N >= 4) lives in block N/4 of the
+   * current window, which is the base area (a0..a3) of window WB+N/4 -- and, by
+   * the same aliasing, the a(N-4), a(N-8), a(N-12) of the windows in between.
+   * Any live window in that range therefore owns part of the register: the
+   * hardware spills the nearest one (WindowOverflow) *before* the instruction
+   * runs and re-executes it after RFWO.  The test is the free-window run, not
+   * just the bit of the accessed block: with window WB+2 live and WB+3 free, an
+   * access to a12 still lands on the live frame's a4..a7 (QEMU's window_check
+   * uses the same `r/4 > free` rule).  A plain "grows forever" register file
+   * hides this and lets one frame destroy another frame's registers.
    */
+  _accessBlocked(i) {
+    return (i >> 2) > this.freeWindows &&
+      (this.sregs[SREG.PS] & (PS_WOE | PS_EXCM)) === PS_WOE;
+  }
+
   ar(i) {
-    if (this.blkMask && (i >> 2) && ((this.blkMask >> (i >> 2)) & 1) &&
-        (this.sregs[SREG.PS] & (PS_WOE | PS_EXCM)) === PS_WOE) {
-      throw this._winAccess(i >> 2);
-    }
+    if (this._accessBlocked(i)) throw this._winAccess(i >> 2);
     return this.regs[(this.wb * 4 + i) & 63];
   }
 
   setAr(i, v) {
-    if (this.blkMask && (i >> 2) && ((this.blkMask >> (i >> 2)) & 1) &&
-        (this.sregs[SREG.PS] & (PS_WOE | PS_EXCM)) === PS_WOE) {
-      throw this._winAccess(i >> 2);
-    }
+    if (this._accessBlocked(i)) throw this._winAccess(i >> 2);
     this.regs[(this.wb * 4 + i) & 63] = v >>> 0;
   }
 
@@ -877,6 +887,20 @@ export class XtensaCPU {
         this.lastInsn = `movsp a${t}, a${s}`;
         return 1;
       }
+      if (r === 7 && op1 === 0 && op2 === 0) { // WAITI imm4 (bits 11:8)
+        // Set PS.INTLEVEL and wait for an interrupt.  The core stops retiring
+        // instructions until an enabled interrupt at/above the new level is
+        // pending; FreeRTOS's idle task is exactly `entry; waiti 0; retw.n`
+        // (IDF's esp_cpu_wait_for_intr).  The bus advances virtual time here so
+        // the CCOMPARE0 tick can come and wake the core; without it the emulator
+        // stopped with "ILLEGAL 0x007000" the moment the app went idle — which
+        // stage 14 misread as a corrupted display_init function pointer.
+        const level = s & 0xf;
+        this.sregs[SREG.PS] = ((this.sregs[SREG.PS] & ~PS_INTLEVEL) | level) >>> 0;
+        this.lastInsn = `waiti ${level}`;
+        if (this.bus.waitForInterrupt) this.bus.waitForInterrupt(this, level);
+        return 1;
+      }
       if (r === 6 && op1 === 0 && op2 === 0) { // RSIL t, level
         // The register write comes first: writing a register that lives in a
         // block owned by a live window raises WindowOverflow before the
@@ -1290,6 +1314,7 @@ export class XtensaCPU {
     c.wb = this.wb;
     c.ws = this.ws;
     c.blkMask = this.blkMask;
+    c.freeWindows = this.freeWindows;
     c.pc = 0x1000;
     c.halted = false;
     return c;

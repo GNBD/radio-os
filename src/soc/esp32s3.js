@@ -119,7 +119,7 @@ export class ESP32S3 {
     this.pending = [0, 0]; // asserted CPU interrupt numbers, per core (bit mask)
     this.levelSrc = new Uint8Array(128); // last level of each matrix source
     this.systimer = {
-      target: [0n, 0n, 0n], conf: [0, 0, 0], intEna: 0, intRaw: 0,
+      target: [0n, 0n, 0n], conf: [0, 0, 0], confReg: 0, intEna: 0, intRaw: 0,
       unit0Load: 0n, unit1Load: 0n, baseCycles: 0,
     };
     this.rtcRegs = new Uint32Array(0x1000 / 4);
@@ -1569,6 +1569,7 @@ export class ESP32S3 {
     const hi = (n) => Number((n >> 32n) & 0xfffffn) >>> 0;
     const c0 = this.systimerCount(0), c1 = this.systimerCount(1);
     switch (o) {
+      case 0x00: return st.confReg >>> 0; // CONF reads back (the LL does RMW on it)
       case 0x04: return (st.unitOp ? st.unitOp[0] : 0) >>> 0;
       case 0x08: return (st.unitOp ? st.unitOp[1] : 0) >>> 0;
       case 0x0c: return hi(st.unit0Load);
@@ -1626,6 +1627,12 @@ export class ESP32S3 {
       case 0x2c: st.target[2] = (st.target[2] & 0xffffffffn) | (BigInt(v & 0xfffff) << 32n); break;
       case 0x30: st.target[2] = (st.target[2] & 0xffffffff00000000n) | BigInt(v); break;
       case 0x34: case 0x38: case 0x3c: st.conf[(o - 0x34) >> 2] = v; break;
+      case 0x00: {
+        // CONFn: alarm work enables in bits 24..22.
+        const prev = st.confReg >>> 0;
+        st.confReg = v;
+        break;
+      }
       case 0x64: st.intEna = v; break;
       case 0x6c: st.intRaw &= ~v; break;
       default: st.misc[o >>> 2] = v;
@@ -1653,15 +1660,30 @@ export class ESP32S3 {
   }
 
   _refreshInterrupts() {
-    // systimer comparators
+    // systimer comparators.  A comparator in period mode (CONF bit 30) re-arms
+    // itself from the period field and is *started* with a target of 0, so
+    // skipping target 0 drops the very source ESP-IDF builds its 1 ms system
+    // tick on (CONF = 0xC0003E80: unit 1, period mode, period 16000 ticks at
+    // 16 MHz).  Without the tick nothing wakes from vTaskDelay and the app stops
+    // dead a few lines before display_init().
     const st = this.systimer;
     for (let i = 0; i < 3; i++) {
-      const t = st.target[i];
+      const conf = st.conf[i] >>> 0;
+      // SYSTIMER_CONFn bit (24 - i) is the alarm's work enable
+      // (systimer_ll_enable_alarm); a comparator that was never started must
+      // not fire even though its period field is already programmed.
+      if (((st.confReg >>> (24 - i)) & 1) === 0) continue;
+      const periodic = (conf & 0x40000000) !== 0;
+      let t = st.target[i];
       if (t === 0n) continue;
-      const c = this.systimerCount(st.conf[i] & 0x80000000 ? 1 : 0);
+      const c = this.systimerCount(conf & 0x80000000 ? 1 : 0);
       if (c >= t) {
         st.intRaw |= (1 << i);
-        if (st.conf[i] & 0x40000000) st.target[i] = t + BigInt(st.conf[i] & 0x03ffffff);
+        if (periodic) {
+          const period = BigInt((conf & 0x03ffffff) || 0x03ffffff);
+          // next multiple of the period strictly past the current count
+          st.target[i] = t + period * ((c - t) / period + 1n);
+        }
         this.raisePeripheral(0xe4 + i * 4);
       }
     }
@@ -1721,6 +1743,32 @@ export class ESP32S3 {
       const n1 = this.mappedIntr(0xcc);
       if (n1 >= 0 && (mask & (1 << n1))) this.timg.intClr |= 2;
     }
+  }
+
+  /**
+   * `waiti level` (and `wait`): the core retires nothing until an enabled
+   * interrupt at or above @p level is pending.  Emulating the stall is what
+   * lets an idle firmware run on: the virtual clock has to move for CCOMPARE0
+   * (the FreeRTOS tick) and the systimer alarms to come due.  Time is advanced
+   * in small steps so a timer that fires in the middle is honoured, and is
+   * capped at one tick's worth of cycles so a core with nothing armed does not
+   * silently jump the whole run.
+   */
+  waitForInterrupt(cpu, level) {
+    const core = this.coreOf(cpu);
+    const limit = this.tickCycles || 240000; // one 1 kHz tick at CPU speed
+    let spent = 0;
+    while (spent < limit) {
+      const step = 1000;
+      cpu.cycles += step;
+      spent += step;
+      // These are the only interrupt sources whose state depends on time.
+      this._refreshInterrupts();
+      this._refreshCoreTimer(cpu);
+      const mask = (this.pending[core] & (cpu.sregs[SREG.INTENABLE] >>> 0)) >>> 0;
+      if (mask) return spent;
+    }
+    return spent;
   }
 
   checkInterrupts(cpu) {
