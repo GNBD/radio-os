@@ -577,7 +577,7 @@ freeWindows = 연속으로 비어 있는 창 수 (WB+1부터, 0..3)
 setAr(i) → (i>>2) > freeWindows 이면 WindowOverflow → 가장 가까운 살아 있는 창을 스필 → 재실행
 ```
 
-`tests/stage15.mjs`가 이 규칙을 고정합니다(24검사):
+`tests/stage15.mjs`가 이 규칙을 고정합니다(25검사):
 
 - `wb=0, ws=0x5`(창 2만 살아 있음)에서 `a8`/`a12` 접근이 모두 예외 — 스필 전에는 AR12(창 2의 a4)가
   바뀌지 않습니다.
@@ -618,7 +618,7 @@ setAr(i) → (i>>2) > freeWindows 이면 WindowOverflow → 가장 가까운 살
   `PS.INTLEVEL=3` · 스핀락 owner `0x2000`(CPU1) 상태로 두 코어가 서로를 기다립니다. 즉
   **FreeRTOS 틱/스핀락 계층의 정합성**이 다음 관문입니다.
 
-검증: `tests/stage15.mjs` (24검사) + 기존 14단계까지의 검사 전부 — `npm test` **0 FAIL**.
+검증: `tests/stage15.mjs` (25검사) + 기존 14단계까지의 검사 전부 — `npm test` **0 FAIL**.
 
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
 
