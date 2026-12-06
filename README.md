@@ -149,7 +149,7 @@ I (29) coexist: coexist rom version 0
 #### 7단계에서 아직 막힌 것 (정확한 다음 블로커)
 
 1. **앱(직부팅)의 첫 레벨1 인터럽트가 `break 1,0`으로 떨어짐** — IPI가 실제로 전달되자 CPU0은 4,804,446 명령에서 `break 1,0 @0x4037C6B4`로 멈춥니다. 추적 결과: 앱은 `wsr.vecbase 0x40374000`을 스스로 쓰고, `VECBASE+0x300`(레벨1 벡터)은 `wsr.excsave1 a0; call0 0x4037C6B4`인데, 그 주소의 이미지 바이트는 `00 41 00` = `break 1,0`(벡터 슬롯 패딩)입니다. 1.2.28 빌드도 같은 구조(대상 `0x40377344`도 `break 1,0`)이고, 부팅 중 IRAM 쓰기(패치)는 0회였습니다. 즉 앱의 레벨1 핸들러는 이 이미지의 벡터 슬롯이 아니라 **다른 경로(ROM XTOS의 `_xt_lowint1` 등)로 설치되는데 우리가 그 설치를 모델링하지 못한 상태**입니다. 다음 단계는 ① 이 주소에 대한 코드/데이터 구분과 링크 구조를 miniradio 빌드 맵으로 확인하고 ② ESP-IDF가 레벨1 벡터를 설치하는 지점(`_xtos_set_interrupt_handler`/벡터 리로케이션)을 모델링하는 것입니다.
-2. **2차 부트로더는 앱 이미지 적재 직전에서 정지** — 칩 ID·파티션·OTA 스캔은 통과했지만, 그 다음 `0x403CCAB8` 부근에서 `0x6003507C`를 폴링하는 루프에 갇힙니다(ROM 호출 0회, 150M 명령 예산까지 동일). 해당 블록은 아직 모델링하지 않은 주변장치입니다. 또한 공개된 `bm/ats-mini-partitions-v4.bin`은 MD5 엔트리가 `0xFF`(미기록)라 실제 부트로더도 검증에 실패합니다 — MD5를 채운 사본으로는 검증을 통과합니다.
+2. **2차 부트로더는 앱 이미지 적재 직전에서 정지** — 칩 ID·파티션·OTA 스캔은 통과했지만, 그 다음 `0x403CCAB8` 부근에서 `0x6003507C`를 폴링하는 루프에 갇힙니다(ROM 호출 0회, 150M 명령 예산까지 동일). 해당 블록은 아직 모델링하지 않은 주변장치입니다. 앱 슬롯(0x10000)에는 이미지가 있지만, 이 단계 이전에 `0x390000`(ota_1)·`0x860000`(recovery)만 스캔하고 멈춥니다.
 3. 그 뒤: NVS/LittleFS → SI4732 I2C0 → `LCD_CAM`+GDMA → GPIO 엔코더 순입니다. 패널은 여전히 **0픽셀**입니다(실기 `.bin`이 화면을 그린 적은 아직 없음).
 
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
@@ -160,14 +160,7 @@ I (29) coexist: coexist rom version 0
 node tests/real-firmware-boot.mjs --slots bm/ats-mini-bootloader-v4.bin bm/ats-mini-partitions-v4.bin <app.bin> 8000000
 ```
 
-7단계 이후 실제 UART 출력(배포된 파티션 테이블 그대로):
-
-```
-E (0) flash_parts: Incorrect MD5 checksum        ← 테이블의 MD5 엔트리가 0xFF(미기록)
-E (0) boot: Failed to verify partition table
-```
-
-MD5 엔트리를 채운 사본으로 같은 슬롯을 굽으면 검증을 통과하고 OTA 슬롯 스캔까지 진행합니다:
+7단계 이후 실제 UART 출력(배포된 파티션 테이블 그대로, 8,000,000 명령 예산):
 
 ```
 E (0) esp_image: image at 0x860000 has invalid magic byte (nothing flashed here?)   ← recovery 슬롯
@@ -176,7 +169,14 @@ E (0) esp_image: image at 0x390000 has invalid magic byte (nothing flashed here?
 E (0) boot: OTA app partition slot 1 is not bootable
 ```
 
-그 다음 앱 슬롯(0x10000) 적재 단계에서 `0x6003507C` 폴링 루프에 들어가 멈춥니다(위 "7단계에서 아직 막힌 것" 2번). 플래시 탐지(JEDEC `0x9F` → SFDP `0x5A`), 파티션 파싱·MD5, OTA 슬롯 판단까지는 실제 부트로더 코드가 수행했습니다.
+6단계에서 여기까지 오지 못하게 막았던 `mismatch chip ID, expected 9, found 0`이 사라지고,
+플래시 탐지(JEDEC `0x9F` → SFDP `0x5A`) → 파티션 테이블 파싱·MD5 검증 → OTA 슬롯 판단까지
+**실제 부트로더 코드가 수행**합니다. 그 다음 앱 슬롯(0x10000) 적재 단계에서 `0x6003507C`를
+폴링하는 루프에 들어가 멈춥니다(위 "7단계에서 아직 막힌 것" 2번).
+
+참고: 배포된 `ats-mini-partitions-v4.bin`의 MD5 엔트리는 `0xFF`(미기록)입니다. MD5를 구현하기
+전에는 이 값과 계산된 해시가 어긋나 `Incorrect MD5 checksum`으로 거부됐지만, 이제는 IDF가
+"MD5 없음"으로 받아들이고 그대로 진행합니다.
 
 4단계에서 실기 `GNBD_miniradio_1.2.33_app.bin`(ESP-IDF **v5.5.5**, miniradio `testb`)이 실제로 도달한 곳:
 
