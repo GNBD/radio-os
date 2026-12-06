@@ -1627,12 +1627,7 @@ export class ESP32S3 {
       case 0x2c: st.target[2] = (st.target[2] & 0xffffffffn) | (BigInt(v & 0xfffff) << 32n); break;
       case 0x30: st.target[2] = (st.target[2] & 0xffffffff00000000n) | BigInt(v); break;
       case 0x34: case 0x38: case 0x3c: st.conf[(o - 0x34) >> 2] = v; break;
-      case 0x00: {
-        // CONFn: alarm work enables in bits 24..22.
-        const prev = st.confReg >>> 0;
-        st.confReg = v;
-        break;
-      }
+      case 0x00: st.confReg = v; break; // CONFn: alarm work enables in bits 24..22
       case 0x64: st.intEna = v; break;
       case 0x6c: st.intRaw &= ~v; break;
       default: st.misc[o >>> 2] = v;
@@ -1660,12 +1655,15 @@ export class ESP32S3 {
   }
 
   _refreshInterrupts() {
-    // systimer comparators.  A comparator in period mode (CONF bit 30) re-arms
-    // itself from the period field and is *started* with a target of 0, so
-    // skipping target 0 drops the very source ESP-IDF builds its 1 ms system
-    // tick on (CONF = 0xC0003E80: unit 1, period mode, period 16000 ticks at
-    // 16 MHz).  Without the tick nothing wakes from vTaskDelay and the app stops
-    // dead a few lines before display_init().
+    // systimer comparators.  Only a comparator whose alarm work enable is set
+    // (SYSTIMER_CONFn bit 24-i, systimer_ll_enable_alarm) may fire, and a
+    // periodic comparator (CONF bit 30) re-arms from its period field.
+    // Known gap, reported honestly in README 15단계: this firmware arms its 1 ms
+    // tick (CONF = 0xC0003E80: unit 1, period mode, 16000 ticks) without ever
+    // writing the TARGET0 value register, so TARGET0 stays 0 and is skipped
+    // here.  Firing it at 0 instead wedges both cores in a FreeRTOS spinlock at
+    // PS.INTLEVEL=3, so the timer/interrupt layer -- not the window model -- is
+    // what still keeps display_init() out of reach.
     const st = this.systimer;
     for (let i = 0; i < 3; i++) {
       const conf = st.conf[i] >>> 0;
