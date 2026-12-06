@@ -64,12 +64,17 @@ src/soc/image.js                    ← ESP 이미지 / 파티션 테이블 파�
 - **플래시**: 16 MB `Uint8Array`, 초기값 `0xFF`. 지우기는 배열 전체를 `0xFF`로.
 - **가상 주소 → 물리**:
   - `0x3FC88000..0x3FD00000` 내부 DRAM (SRAM alias 포함, `sramOffset()`가 계산)
-  - `0x3C000000..` DROM 윈도우, `0x42000000..` IROM 윈도우 → MMU 엔트리를 보고
-    플래시 또는 PSRAM에서 읽기(쓰기는 PSRAM 매핑일 때만)
-  - `0x3C1A0000..` PSRAM 8 MB (OPI 모델), `0x600FE000..` RTC fast RAM
-  - `0x60000000..0x60100000` MMIO (블록별 모델 또는 일반 레지스터 뱅크)
+  - **`0x3C000000..0x3E000000` d-bus 창(32MB)**, **`0x42000000..0x44000000`
+    i-bus 창(32MB)** → 주소의 `(addr-base)>>16` 번째 MMU 엔트리를 그대로 보고
+    플래시 또는 PSRAM 페이지에서 읽기(쓰기는 PSRAM 매핑일 때만). `_extRead`/`_extWrite`.
+  - `0x600FE000..` RTC fast RAM, `0x60000000..0x60100000` MMIO
+    (블록별 모델 또는 일반 레지스터 뱅크)
 - **MMU**: `mmuTable[1024]` — D-bus 0..511, I-bus 512..1023.
   `MMU_ENTRY_INVALID = 1<<14`, `MMU_ENTRY_PSRAM = 1<<15`.
+  창 안의 페이지는 **고정이 아닙니다**: 2차 부트로더는 512개 엔트리를 모두 무효로
+  지우고 엔트리 511만 플래시 페이지 0에 매핑해 앱 헤더를 읽습니다. 7단계까지의
+  고정 8MB DROM + 8MB PSRAM 창 모델은 이 매핑을 창 밖으로 밀어내 0을 읽었고,
+  `mismatch chip ID, expected 9, found 0`의 원인이었습니다.
 
 ## 4. SPI 플래시 경로 (중요)
 
@@ -119,7 +124,12 @@ ADC는 `SAR_MEASn_CTRL2`에 `START_SAR`(bit17)를 쓰면 곧바로 `DONE_SAR`(bi
   엔트리로 켜므로, 그 HLE 스텁이 `INTENABLE`/`CCOMPARE`를 실제로 갱신해야 합니다
   (5단계까지는 `_xtos_ints_on`이 0을 리턴만 해서 `INTENABLE`이 늘 0이었습니다).
 - 두 코어는 64명령 단위로 교차 실행되며, 코어별 pending/PRID를 따로 가집니다.
-- 아직 없음: **코어 간 IPI**(`esp_ipc` 크로스코어 콜), 다중 레벨/NMI.
+- **코어 간 IPI**: `SYSTEM_CPU_INTR_FROM_CPU_0..3`(0x600C0030..3C). 값이 0이 아니면
+  인터럽트 매트릭스 소스 `ETS_FROM_CPU_INTR0..3`(79..82)을 레벨로 올리고, 수신 코어가
+  0을 쓰면 내립니다. IDF의 `crosscore_int_ll_trigger/clear_interrupt`와 FreeRTOS
+  `portYIELD`·`esp_ipc`가 이 경로를 씁니다(소스 번호는 `src/soc/esp32s3.js`의 `INTR_SRC`).
+- 아직 없음: 다중 레벨·NMI·디버그 예외, 그리고 앱의 레벨1 핸들러 설치 경로
+  (README 7단계 "아직 막힌 것" 참고).
 
 ## 6. 어디를 고치면 무엇이 바뀌나
 

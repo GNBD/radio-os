@@ -9,13 +9,23 @@
 // adding a chip profile, and another ATS-Mini revision by adding a board.
 
 export const ESP32S3_MAP = {
-  DROM_BASE: 0x3c000000,
-  DROM_SIZE: 0x800000,
-  IROM_BASE: 0x42000000,
-  IROM_SIZE: 0x800000,
-  PSRAM_BASE: 0x3c800000, // D-bus PSRAM window (8 MB module)
+  // External-memory windows as the silicon has them: each bus sees a 32 MB
+  // window split into 512 x 64 KiB pages, and every page is translated by the
+  // cache MMU to a flash page or (bit 15) a PSRAM page.  The page under a
+  // window is *not* fixed: the second-stage bootloader reprograms entries
+  // (it maps entry 511 to flash page 0 while it parses the app header), so a
+  // model that pins DROM to the first 8 MB of flash reads the wrong bytes.
+  DBUS_BASE: 0x3c000000,
+  DBUS_SIZE: 0x2000000,
+  IBUS_BASE: 0x42000000,
+  IBUS_SIZE: 0x2000000,
+  DROM_BASE: 0x3c000000, // historical alias of DBUS_BASE (loaders, tests)
+  DROM_SIZE: 0x2000000,
+  IROM_BASE: 0x42000000, // historical alias of IBUS_BASE
+  IROM_SIZE: 0x2000000,
+  PSRAM_BASE: 0x3c800000, // where esp_psram maps the 8 MB module (d-bus)
   PSRAM_IBASE: 0x42800000,
-  PSRAM_SIZE: 0x800000,
+  PSRAM_SIZE: 0x800000, // physical PSRAM (APS6408L, 8 MB)
   DRAM_BASE: 0x3fc88000,
   DRAM_SIZE: 0x80000, // 512 KiB internal SRAM
   IRAM_BASE: 0x40370000,

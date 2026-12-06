@@ -25,8 +25,8 @@ if (args[0] === '--slots') {
   slotPaths = { bootloader: args[1], partitions: args[2], app: args[3] };
   args.splice(0, 4);
 }
-const fwPath = args[0] || process.env.REAL_FW || '';
-const budget = Number(args[1] || 3_000_000);
+const fwPath = slotPaths ? '' : (args[0] || process.env.REAL_FW || '');
+const budget = Number(slotPaths ? args[0] : args[1]) || 3_000_000;
 
 if (!slotPaths && (!fwPath || !fs.existsSync(fwPath))) {
   console.log('real-firmware boot probe: no image given');

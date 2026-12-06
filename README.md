@@ -1,4 +1,4 @@
-# ATS-Mini Web Emulator — stage 6
+# ATS-Mini Web Emulator — stage 7
 
 ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터입니다.
 순수 ES Modules + Canvas + Web Audio로만 되어 있어 **빌드 도구가 필요 없습니다.**
@@ -11,7 +11,8 @@ ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터�
 - 3단계: 윈도우 레지스터 모델 교체 · 디코더 정정(MOVI.N/SLLI/SRLI) · ROM libgcc(64비트 연산)·regi2c·OPI 플래시 실행기 스텁 · RTC 슬로우시계/타임 레지스터 · TIMG 실레지스터 맵 · `LCD_CAM`(0x60041000) 8비트 8080 병렬 LCD + `GDMA`(0x6003F000) 디스크립터 체인
 - 4단계: **`SALT/SALTU` 실명령 구현(비교 명령) · PSRAM MMU 매핑·메모리 테스트 통과 · 듀얼 코어(CPU1 부팅·APP CPU 해제·코어별 인터럽트) · ROM 데이터 영역(`ets_rom_layout_p`) · `qsort`(게스트 콜백) · SPI0/1 플래시 명령 엔진 · I2C_ANA_MST · 미모델 MMIO 일반 레지스터 뱅크 · 칩/보드 프로필 분리**
 - 5단계: **멀티 슬롯 플래셔(부트로더 `0x0`·파티션 `0x8000`·앱 자동 오프셋·추가 데이터) + 2차 부트로더/앱 직부팅 선택 · ◀ OK ▶ LONG 4버튼 조작부 · `SSAI` 즉치 디코드 수정 · `SYSTIMER` UNIT_OP 핸드셰이크와 VALUE_LO/HI 순서 · `SALT`(op2=7) 인코딩 · SPI_MEM USR 플래시 읽기 엔진 — 그 결과 `heap_caps_init`을 완전히 통과**
-- 6단계(이번 작업): **PSRAM 힙 TLSF 막힘의 진짜 원인인 `SSL/SSR` 시프트 레지스터 규약과 `SLL/SRL` 수정 · `SEXT` · `RUR/WUR`(THREADPTR) · SPI_MEM 수신 레지스터 `W0` 오프셋(0x58) + SFDP/상태 레지스터 모델 → **`esp_flash_init` 통과** · SENS(SAR ADC) 변환 완료 비트 → ADC 폴링 통과 · XTOS/`xthal` 인터럽트 ROM 스텁 + CCOMPARE·TIMG0 레벨 인터럽트 — 그 결과 `heap_init` 이후 `spi_flash`·`efuse`·`sleep_gpio`·`coexist`까지 실행**
+- 6단계: **PSRAM 힙 TLSF 막힘의 진짜 원인인 `SSL/SSR` 시프트 레지스터 규약과 `SLL/SRL` 수정 · `SEXT` · `RUR/WUR`(THREADPTR) · SPI_MEM 수신 레지스터 `W0` 오프셋(0x58) + SFDP/상태 레지스터 모델 → **`esp_flash_init` 통과** · SENS(SAR ADC) 변환 완료 비트 → ADC 폴링 통과 · XTOS/`xthal` 인터럽트 ROM 스텁 + CCOMPARE·TIMG0 레벨 인터럽트 — 그 결과 `heap_init` 이후 `spi_flash`·`efuse`·`sleep_gpio`·`coexist`까지 실행**
+- 7단계(이번 작업): **외부 메모리 창을 실제 32MB d-bus/I-bus(512 × 64KB 엔트리)로 재구성 · `SYSTEM_CPU_INTR_FROM_CPU_0..3` 크로스코어 IPI · `rom_spiflash_legacy_data`(칩 크기 16MB)·SFDP 밀도 정정 · ROM `MD5Init/Update/Final`·`ets_sha_*`·`esp_rom_spiflash_read/write/erase` 구현 — 그 결과 2차 부트로더의 `mismatch chip ID`가 사라지고 파티션 테이블 검증·OTA 슬롯 스캔까지 진행**
 
 ![부팅 화면](docs/screenshot.png)
 
@@ -65,10 +66,10 @@ python3 -m http.server 8000
 
 ### 실제 펌웨어로 확인한 결과 (정직한 범위)
 
-| 이미지 | 2단계 | 3단계 | 4단계 | 6단계 |
-|---|---|---|---|---|
-| `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령 | 13,184 명령 | **20,530 명령**(CPU1 포함), UART 출력 전 abort — 이 이미지는 PSRAM 없이 빌드되어 부팅 경로가 다릅니다 | — |
-| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령 | 13,615 명령 | **CPU0 4,219,853 + CPU1 4,205,504 명령**, UART **1,398 B** | **CPU0 15,007,199 + CPU1 14,992,896 명령**(30M 예산), UART **3,507 B / 62줄**, `coexist`까지 통과 |
+| 이미지 | 2단계 | 3단계 | 4단계 | 6단계 | 7단계 |
+|---|---|---|---|---|---|
+| `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령 | 13,184 명령 | **20,530 명령**(CPU1 포함), UART 출력 전 abort — 이 이미지는 PSRAM 없이 빌드되어 부팅 경로가 다릅니다 | — | — |
+| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령 | 13,615 명령 | **CPU0 4,219,853 + CPU1 4,205,504 명령**, UART **1,398 B** | **CPU0 15,007,199 + CPU1 14,992,896 명령**(30M 예산), UART **3,507 B / 62줄**, `coexist`까지 통과 | **CPU0 4,804,446 + CPU1 4,790,080 명령**, UART **3,511 B / 62줄**, 첫 레벨1 인터럽트에서 `break 1,0`(아래 참고) |
 
 ### 5단계: 멀티 슬롯 플래싱과 `heap_init` 돌파
 
@@ -123,21 +124,59 @@ I (29) coexist: coexist rom version 0
 
 `heap_caps_init`는 물론 **플래시 초기화·eFuse·슬립 GPIO·coexist 초기화까지** 지나갔습니다. 다만 그 다음에서 멈춥니다(패널 0픽셀, 엔코더 0회 읽기 — 화면은 아직 안 그려짐).
 
-#### 6단계에서 아직 막힌 것 (정확한 다음 블로커)
+#### 6단계에서 아직 막힌 것 (7단계에서 1·2번 해결)
 
 1. **CPU1이 `ipc_task` 어서트로 정지** — `assert failed: ipc_task esp_ipc.c:56 (cpuid == xPortGetCoreID())`. `PRID`는 `0x2000`(코어 1)인데 실행 중인 태스크의 인자가 `0`(ipc0)이라, SMP 스케줄러가 CPU1에 CPU0 소유 태스크를 물려 줍니다. 원인은 **인터럽트가 여전히 0회 전달**되는 것: 틱 소스(CCOMPARE0는 끝까지 0으로 남고 TIMG0도 미설정)와 **코어 간 IPI**가 모델에 없어 스케줄러가 코어를 제어하지 못합니다. 다음 단계는 ① CCOMPARE0 틱이 실제로 걸리는 시점까지 스케줄러 초기화를 따라가고 ② `esp_ipc`의 크로스코어 인터럽트(SYSTEM 레지스터·인터럽트 매트릭스 경로)를 모델링하는 것입니다.
 2. **2차 부트로더의 칩 ID** — `E (0) boot_comm: mismatch chip ID, expected 9, found 0`. 이제 정체를 특정했습니다: 부트로더는 앱 이미지 헤더를 **캐시 매핑 창**으로 읽는데, 이때 d-bus MMU 512개 엔트리를 모두 `0x4000`(무효)로 지우고 **엔트리 511만 플래시 페이지 0**으로 매핑합니다(실측). 우리 모델의 외부 메모리 창은 `DROM 0x3C000000 + 8MB` · `PSRAM 0x3C800000` 고정인 반면, 실제 S3의 d-bus 창은 **32MB(0x3C000000–0x3DFFFFFF, 512 × 64KB 엔트리)** 이고 플래시/PSRAM 페이지가 엔트리 단위로 섞입니다. 그래서 부트로더가 매핑한 가상 주소가 모델 창 밖으로 나가 0을 읽습니다(헤더의 `0xE9`/칩 ID 9 대신 0). 다음 단계는 **32MB d-bus 창 + 엔트리별 flash/PSRAM 페이지 모델**로 바꾸고 부트로더 경로를 다시 돌리는 것입니다.
 3. 그 뒤: 파티션 테이블 → NVS/LittleFS → SI4732 I2C0 → `LCD_CAM`+GDMA → GPIO 엔코더 순입니다.
 
+### 7단계: 32MB d-bus 창 · 코어 간 IPI · ROM 다이제스트
+
+7단계는 6단계가 남긴 두 블로커(코어 간 IPI/틱, 32MB d-bus 창)를 하드웨어 쪽에서 고치고, 그 위에서 두 부팅 경로를 다시 재는 작업입니다.
+
+| # | 고친 것 | 근거/효과 | 고친 곳 |
+|---|---|---|---|
+| 1 | **외부 메모리 창을 실제 S3 구조로** — d-bus `0x3C000000–0x3DFFFFFF`, I-bus `0x42000000–0x43FFFFFF`, 각 512 × 64KB 페이지를 MMU 엔트리로 번역. PSRAM 창(0x3C800000)을 따로 두지 않고 엔트리의 PSRAM 비트로 판별 | 부트로더가 엔트리를 모두 `0x4000`으로 지우고 **엔트리 511→플래시 페이지 0**으로만 매핑해 앱 헤더를 읽는 동작이 그대로 재현됩니다. `mismatch chip ID, expected 9, found 0` 소멸 | `src/chips/esp32s3/profile.js`, `src/soc/esp32s3.js` (`_extRead`/`_extWrite`) |
+| 2 | **`SYSTEM_CPU_INTR_FROM_CPU_0..3`(0x600C0030..3C) IPI 메일박스** — 쓰기 1이 대상 코어의 인터럽트 매트릭스 소스 `ETS_FROM_CPU_INTR0..3`(79..82)을 레벨로 올리고, 수신 코어가 0을 쓰면 내립니다 | IDF `crosscore_int_ll_trigger/clear_interrupt`, FreeRTOS `portYIELD`/`esp_ipc` 경로가 실제로 인터럽트를 전달합니다. 앱에서 **첫 인터럽트가 실제로 전달**됨(아래 정지 지점) | `src/soc/esp32s3.js` (`_sysregWrite`) |
+| 3 | **ROM `rom_spiflash_legacy_data`(0x3FCEFFE4) 시드** — `g_rom_flashchip`에 device id·16MB 크기·블록/섹터/페이지 크기를 넣고, `esp_rom_spiflash_config_param` 스텁이 인자를 그 구조체에 반영 | 부트로더가 `flash chip size 0x0`으로 모든 파티션을 거부하던 문제 해소 | `src/soc/esp32s3.js` (`_initRomData`, `romStubs`) |
+| 4 | **SFDP 밀도 필드 정정** — BFPT+4의 32비트 밀도는 **비트 수**(16MB = `0x08000000`) | `spi_flash: Detected flash size > 16 MB` 경고와 `Detected size(65536k)` 폴백이 사라지고 16MB로 인식 | `src/soc/esp32s3.js` (`_sfdpTable`) |
+| 5 | **ROM `MD5Init/MD5Update/MD5Final`·`md5_vector`** 구현 (RFC 1321, 브라우저 호환 JS) | 부트로더의 파티션 테이블 검증이 실제 MD5를 계산합니다. MD5 엔트리가 채워진 테이블이면 `Incorrect MD5 checksum`이 사라집니다 | `src/soc/md5.js` |
+| 6 | **ROM `ets_sha_init/starts/update/finish`** 구현 (SHA-1/224/256) | 앱 이미지 SHA-256 검증 경로가 0 해시가 아니라 실제 다이제스트를 냅니다 | `src/soc/sha.js` |
+| 7 | **ROM `esp_rom_spiflash_read/write/erase_*`** | 부트로더가 mmap 불가 구간을 ROM 읽기로 복사할 때 0xFF가 아니라 플래시 내용을 받습니다 | `src/soc/esp32s3.js` (`romStubs`) |
+
+검증: `tests/stage7.mjs` — MD5/SHA 표준 벡터, 32MB 창(엔트리 재매핑·PSRAM 쓰기·I-bus), IPI 메일박스의 코어별 pending/ISR 진입, SFDP·flashchip 값.
+
+#### 7단계에서 아직 막힌 것 (정확한 다음 블로커)
+
+1. **앱(직부팅)의 첫 레벨1 인터럽트가 `break 1,0`으로 떨어짐** — IPI가 실제로 전달되자 CPU0은 4,804,446 명령에서 `break 1,0 @0x4037C6B4`로 멈춥니다. 추적 결과: 앱은 `wsr.vecbase 0x40374000`을 스스로 쓰고, `VECBASE+0x300`(레벨1 벡터)은 `wsr.excsave1 a0; call0 0x4037C6B4`인데, 그 주소의 이미지 바이트는 `00 41 00` = `break 1,0`(벡터 슬롯 패딩)입니다. 1.2.28 빌드도 같은 구조(대상 `0x40377344`도 `break 1,0`)이고, 부팅 중 IRAM 쓰기(패치)는 0회였습니다. 즉 앱의 레벨1 핸들러는 이 이미지의 벡터 슬롯이 아니라 **다른 경로(ROM XTOS의 `_xt_lowint1` 등)로 설치되는데 우리가 그 설치를 모델링하지 못한 상태**입니다. 다음 단계는 ① 이 주소에 대한 코드/데이터 구분과 링크 구조를 miniradio 빌드 맵으로 확인하고 ② ESP-IDF가 레벨1 벡터를 설치하는 지점(`_xtos_set_interrupt_handler`/벡터 리로케이션)을 모델링하는 것입니다.
+2. **2차 부트로더는 앱 이미지 적재 직전에서 정지** — 칩 ID·파티션·OTA 스캔은 통과했지만, 그 다음 `0x403CCAB8` 부근에서 `0x6003507C`를 폴링하는 루프에 갇힙니다(ROM 호출 0회, 150M 명령 예산까지 동일). 해당 블록은 아직 모델링하지 않은 주변장치입니다. 또한 공개된 `bm/ats-mini-partitions-v4.bin`은 MD5 엔트리가 `0xFF`(미기록)라 실제 부트로더도 검증에 실패합니다 — MD5를 채운 사본으로는 검증을 통과합니다.
+3. 그 뒤: NVS/LittleFS → SI4732 I2C0 → `LCD_CAM`+GDMA → GPIO 엔코더 순입니다. 패널은 여전히 **0픽셀**입니다(실기 `.bin`이 화면을 그린 적은 아직 없음).
+
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
 
-`bm/ats-mini-bootloader-v4.bin`(20,000 B, entry `0x403C88B8`)을 `0x0`, 파티션 테이블을 `0x8000`, 앱을 `0x10000`에 굽고 **2차 부트로더부터** 부팅하면 실제 부트로더 코드가 실행됩니다(3,000,000 명령 예산 소진, UART 55 B):
+`bm/ats-mini-bootloader-v4.bin`(20,000 B, entry `0x403C88B8`)을 `0x0`, 파티션 테이블을 `0x8000`, 앱을 `0x10000`에 굽고 **2차 부트로더부터** 부팅하면 실제 부트로더 코드가 실행됩니다.
+
+```bash
+node tests/real-firmware-boot.mjs --slots bm/ats-mini-bootloader-v4.bin bm/ats-mini-partitions-v4.bin <app.bin> 8000000
+```
+
+7단계 이후 실제 UART 출력(배포된 파티션 테이블 그대로):
 
 ```
-E (0) boot_comm: mismatch chip ID, expected 9, found 0
+E (0) flash_parts: Incorrect MD5 checksum        ← 테이블의 MD5 엔트리가 0xFF(미기록)
+E (0) boot: Failed to verify partition table
 ```
 
-즉 부트로더는 RAM에 올라와 실행되고 플래시 탐지(JEDEC ID `0x9F` → SFDP `0x5A`)까지 하지만, **앱 이미지 헤더를 읽는 캐시 매핑 창이 모델과 어긋나** 여기서 막힙니다(원인과 다음 단계는 위 "6단계에서 아직 막힌 것" 2번). 앱 직부팅 경로는 이 단계를 건너뛰므로 위의 6단계 결과를 냅니다.
+MD5 엔트리를 채운 사본으로 같은 슬롯을 굽으면 검증을 통과하고 OTA 슬롯 스캔까지 진행합니다:
+
+```
+E (0) esp_image: image at 0x860000 has invalid magic byte (nothing flashed here?)   ← recovery 슬롯
+E (0) boot: OTA app partition slot 2 is not bootable
+E (0) esp_image: image at 0x390000 has invalid magic byte (nothing flashed here?)   ← ota_1 슬롯
+E (0) boot: OTA app partition slot 1 is not bootable
+```
+
+그 다음 앱 슬롯(0x10000) 적재 단계에서 `0x6003507C` 폴링 루프에 들어가 멈춥니다(위 "7단계에서 아직 막힌 것" 2번). 플래시 탐지(JEDEC `0x9F` → SFDP `0x5A`), 파티션 파싱·MD5, OTA 슬롯 판단까지는 실제 부트로더 코드가 수행했습니다.
 
 4단계에서 실기 `GNBD_miniradio_1.2.33_app.bin`(ESP-IDF **v5.5.5**, miniradio `testb`)이 실제로 도달한 곳:
 
@@ -211,6 +250,7 @@ node tests/unit-encoding.mjs          # 명령어 인코딩/디코딩 202건
 node tests/unit-cpu-extras.mjs        # 6단계 회귀: SSL/SSR+SLL/SRL · SEXT · RUR/WUR · SPI_MEM W0(0x58)
 node tests/boot-test.mjs              # 내장 샘플 부팅 (이미지→UART→LCD→SI4732)
 node tests/lcd-i80-test.mjs           # LCD_CAM + GDMA 8비트 병렬 LCD (샘플 스트립)
+node tests/stage7.mjs                 # 7단계 회귀: MD5/SHA 벡터, 32MB d-bus 창, 코어 간 IPI, SFDP/flashchip
 node tests/multi-slot.mjs [app.bin] [partitions.bin] [bootloader.bin]
                                       # 멀티 슬롯 플래시 배치·부팅 경로·머지 이미지 자동 인식
 node tests/ui-smoke.mjs               # DOM 셰임으로 index.html UI 배선 검사(◀ OK ▶ LONG 포함)
@@ -246,6 +286,8 @@ src/boards/ats-mini.js       보드 프로필(패널·라디오·핀맵·부가 
 src/chips/esp32s3/rom-table.js  ESP32-S3 ROM 심볼 2,223개(주소→이름, IDF v5.2.3 .ld)
 src/peripherals/lcd-cam.js   LCD_CAM 8비트 8080 + GDMA 디스크립터 체인 → 패널
 src/soc/image.js             ESP32-S3 이미지/파티션 파서
+src/soc/md5.js               ROM MD5Init/MD5Update/MD5Final (파티션 테이블 검증)
+src/soc/sha.js               ROM ets_sha_* (SHA-1/224/256, 앱 이미지 검증)
 src/peripherals/st7789.js    ST7789 명령 파서 + 프레임버퍼
 src/peripherals/si4732.js    SI4732 I2C 슬레이브 모델
 src/peripherals/wireless.js  가상 Wi-Fi / BLE 상태 머신
@@ -286,7 +328,8 @@ ROM 주소는 ESP-IDF `esp32s3.rom.ld`·`esp32s3.rom.libc.ld`의 실제 주소�
 
 ## 5. 한계
 
-- **인터럽트는 1단계(레벨1)만** — `INTENABLE`/`INTERRUPT`/`INTCLEAR`, `PS.INTLEVEL`, 벡터(`VECBASE+0x300`)·`RFE`/`RFI`를 구현했고 SYSTIMER·TIMG0 알람을 CPU 인터럽트로 올립니다. 6단계에서 `_xtos_ints_on/off`·`xthal_get/set_ccompare`·`xthal_get_ccount`·`xthal_set_intclear` ROM 스텁, CCOMPARE 코어 타이머 인터럽트, 레벨 소스 추적(`_setLevelSource`)을 연결했습니다. 다중 레벨·NMI·디버그 예외와 **코어 간 IPI**는 아직 없습니다.
+- **인터럽트는 1단계(레벨1)만** — `INTENABLE`/`INTERRUPT`/`INTCLEAR`, `PS.INTLEVEL`, 벡터(`VECBASE+0x300`)·`RFE`/`RFI`를 구현했고 SYSTIMER·TIMG0 알람을 CPU 인터럽트로 올립니다. 6단계에서 `_xtos_ints_on/off`·`xthal_get/set_ccompare`·`xthal_get_ccount`·`xthal_set_intclear` ROM 스텁, CCOMPARE 코어 타이머 인터럽트, 레벨 소스 추적(`_setLevelSource`)을 연결했고, 7단계에서 **코어 간 IPI**(`SYSTEM_CPU_INTR_FROM_CPU_0..3` → 매트릭스 소스 79..82)를 넣었습니다. 다만 앱의 레벨1 벡터 슬롯이 `break 1,0`으로 끝나 실제 핸들러 설치 경로는 아직 모델링하지 못했습니다(README 7단계 참고). 다중 레벨·NMI·디버그 예외는 없습니다.
+- **외부 메모리 창은 실제와 같은 32MB** — d-bus `0x3C000000`·I-bus `0x42000000` 각 512 × 64KB, 엔트리 단위로 플래시/PSRAM 페이지가 번역됩니다. 플래시는 16MB(W25Q128) 한 벌, PSRAM은 8MB 배열입니다.
 - **윈도우는 슬라이딩** — 실리콘의 16윈도우 링 + `WindowOverflow/Underflow` 벡터 대신 윈도우 베이스를 단조 증가시키고 레지스터 파일을 늘립니다(호출자가 덮어써지지 않음). `ROTW`/`RSR.WINDOWBASE`를 쓰는 스필 벡터는 실행되지 않습니다.
 - **ESP-IDF 완전 부팅은 아직** — 6단계에서 `heap_init` → `esp_flash_init`(`detected chip: generic`, `flash io: qio`) → `efuse` → `sleep_gpio` → `coexist`까지 지나갑니다. 그 다음에서 멈추는 원인은 ① **코어 간 IPI와 틱 소스가 없어 CPU1이 CPU0 소유 태스크(ipc0)를 실행하다 `assert failed: ipc_task esp_ipc.c:56`로 정지** ② 외부 메모리 창이 **32MB d-bus 창(엔트리 단위 flash/PSRAM)** 이 아니라 8MB DROM + 고정 PSRAM으로 모델링되어 **2차 부트로더가 앱 이미지 헤더를 읽지 못함**(`mismatch chip ID, expected 9, found 0`)입니다(README "6단계에서 아직 막힌 것" 참고).
 - **병렬 LCD 검증 범위** — `LCD_CAM`+`GDMA` 경로는 이 저장소가 생성한 샘플 펌웨어로 검증했습니다(실기 `.bin`은 아직 그 지점에 도달하지 못함). RGB/YUV 변환, 카메라, AFIFO 백프레셔는 모델링하지 않습니다.

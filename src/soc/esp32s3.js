@@ -16,9 +16,26 @@ import { parseImage, parsePartitions, findAppPartition, classify } from './image
 import { ESP32S3_ROM, ESP32S3_ROM_BY_NAME } from '../chips/esp32s3/rom-table.js';
 import { ESP32S3_CHIP, ESP32S3_MAP, ESP32S3_PERIPHERALS } from '../chips/esp32s3/profile.js';
 import { BOARDS, DEFAULT_BOARD } from '../boards/ats-mini.js';
+import { Md5Context } from './md5.js';
+import { makeSha } from './sha.js';
 
 export { ESP32S3_MAP };
 const P = ESP32S3_PERIPHERALS;
+
+/**
+ * ESP32-S3 interrupt-matrix source numbers (ESP-IDF soc/esp32s3/interrupts.h).
+ * The number is also the interrupt-matrix register row: source n lives at
+ * 0x600C2000 + 4n for core 0 and 0x800 higher for core 1.
+ */
+export const INTR_SRC = {
+  TG0_T0: 50,
+  TG0_T1: 51,
+  SYSTIMER_TARGET0: 57,
+  SYSTIMER_TARGET1: 58,
+  SYSTIMER_TARGET2: 59,
+  FROM_CPU_INTR0: 79,
+};
+const FROM_CPU_INTR_SOURCE = INTR_SRC.FROM_CPU_INTR0;
 
 /** Mask-ROM addresses (ESP32-S3, from ESP-IDF esp_rom/esp32s3/ld/*.ld). */
 export const ROM_SYMBOLS = ESP32S3_ROM;
@@ -517,6 +534,35 @@ export class ESP32S3 {
     // the reserved DRAM range is empty at the top of DIRAM.
     put(layoutAddr + 0, 0x3fcf0000);
     put(layoutAddr + 4, 0x3fcf0000);
+
+    // ---- ROM SPI-flash legacy data -------------------------------------
+    // `rom_spiflash_legacy_data` (0x3FCEFFE4) points at a struct whose first
+    // member is `esp_rom_spiflash_chip_t g_rom_flashchip`.  The bootloader
+    // reads the flash size from `g_rom_flashchip.chip_size` before it talks to
+    // the chip, so without this it sees "flash chip size 0x0" and rejects
+    // every partition entry.  The struct lives in the ROM data window (the
+    // emulator owns it, no app code can overwrite it).
+    const chipAddr = 0x3ff2e000;
+    // The pointer itself lives in DRAM (where the ROM publishes it), so it is
+    // written through the byte array, not the ROM data window.
+    const ptrAt = 0x3fceffe4;
+    const ptrOff = this.sramOffset(ptrAt);
+    if (ptrOff >= 0) {
+      this.dram[ptrOff] = chipAddr & 0xff;
+      this.dram[ptrOff + 1] = (chipAddr >>> 8) & 0xff;
+      this.dram[ptrOff + 2] = (chipAddr >>> 16) & 0xff;
+      this.dram[ptrOff + 3] = (chipAddr >>> 24) & 0xff;
+    }
+    const chip = [
+      0x001740ef,             // device_id (W25Q128)
+      this.flash.length,      // chip_size in bytes (16 MB)
+      0x10000,                // block_size 64 KiB
+      0x1000,                 // sector_size 4 KiB
+      0x100,                  // page_size 256 B
+      0xffff,                 // status_mask
+    ];
+    chip.forEach((v, i) => put(chipAddr + i * 4, v >>> 0));
+    this.romFlashChipAddr = chipAddr;
   }
 
   reset() {
@@ -546,10 +592,8 @@ export class ESP32S3 {
     const M = ESP32S3_MAP;
     const sr = this.sramOffset(addr);
     if (sr >= 0) return this.dram[sr];
-    if (addr >= M.DROM_BASE && addr < M.DROM_BASE + M.DROM_SIZE) return this._flashRead(addr, M.DROM_BASE, false);
-    if (addr >= M.IROM_BASE && addr < M.IROM_BASE + M.IROM_SIZE) return this._flashRead(addr, M.IROM_BASE, true);
-    if (addr >= M.PSRAM_BASE && addr < M.PSRAM_BASE + M.PSRAM_SIZE) return this._flashRead(addr, M.DROM_BASE, false);
-    if (addr >= M.PSRAM_IBASE && addr < M.PSRAM_IBASE + M.PSRAM_SIZE) return this._flashRead(addr, M.IROM_BASE, true);
+    if (addr >= M.DBUS_BASE && addr < M.DBUS_BASE + M.DBUS_SIZE) return this._extRead(addr, 0);
+    if (addr >= M.IBUS_BASE && addr < M.IBUS_BASE + M.IBUS_SIZE) return this._extRead(addr, 1);
     if (addr >= M.ROM_BASE && addr < M.ROM_BASE + M.ROM_SIZE) return 0; // ROM code is HLE'd, data reads return 0
     if (addr >= M.RTC_SLOW && addr < M.RTC_SLOW + M.RTC_SLOW_SIZE) return this.rtcSlow[addr - M.RTC_SLOW];
     if (addr >= M.ROM_DATA && addr < M.ROM_DATA + M.ROM_DATA_SIZE) return this.romData[addr - M.ROM_DATA];
@@ -577,12 +621,10 @@ export class ESP32S3 {
     v &= 0xff;
     const sr = this.sramOffset(addr);
     if (sr >= 0) { this.dram[sr] = v; return; }
-    if (addr >= M.PSRAM_BASE && addr < M.PSRAM_BASE + M.PSRAM_SIZE) { this._psramWrite(addr, v, false); return; }
-    if (addr >= M.PSRAM_IBASE && addr < M.PSRAM_IBASE + M.PSRAM_SIZE) { this._psramWrite(addr, v, true); return; }
+    if (addr >= M.DBUS_BASE && addr < M.DBUS_BASE + M.DBUS_SIZE) { this._extWrite(addr, 0, v); return; }
+    if (addr >= M.IBUS_BASE && addr < M.IBUS_BASE + M.IBUS_SIZE) { this._extWrite(addr, 1, v); return; }
     if (addr >= M.RTC_SLOW && addr < M.RTC_SLOW + M.RTC_SLOW_SIZE) { this.rtcSlow[addr - M.RTC_SLOW] = v; return; }
     if (addr >= 0x60000000 && addr < 0x60100000) { this._mmioWrite(addr, v, 0xff); return; }
-    if (addr >= M.DROM_BASE && addr < M.DROM_BASE + M.DROM_SIZE) { this._flashWrite(addr, M.DROM_BASE, false, v); return; }
-    if (addr >= M.IROM_BASE && addr < M.IROM_BASE + M.IROM_SIZE) { this._flashWrite(addr, M.IROM_BASE, true, v); return; }
     this.stats.unmappedWrites++;
   }
 
@@ -639,18 +681,54 @@ export class ESP32S3 {
     return paddr < this.flash.length ? this.flash[paddr] : 0xff;
   }
 
+  /**
+   * One byte of the 32 MB external window of a bus.
+   *
+   * The page under every 64 KiB slice comes from the cache MMU entry for that
+   * slice, so a window address can name flash, PSRAM, or nothing at all.  This
+   * is what the second-stage bootloader relies on: it clears all 512 d-bus
+   * entries and maps only the last one (0x3DFF0000) to flash page 0 to parse
+   * the app header, then rebuilds the table the way the app expects.
+   */
+  _extRead(addr, bus) {
+    const M = ESP32S3_MAP;
+    const base = bus ? M.IBUS_BASE : M.DBUS_BASE;
+    const idx = (bus ? M.MMU_IBUS_OFFSET : M.MMU_DBUS_OFFSET) + ((addr - base) >> 16);
+    const entry = this.mmuTable[idx] >>> 0;
+    if (entry & M.MMU_ENTRY_INVALID) return 0xff;
+    const paddr = ((entry & M.MMU_ENTRY_PAGE_MASK) * M.MMU_PAGE_SIZE) + (addr & 0xffff);
+    if (entry & M.MMU_ENTRY_PSRAM) {
+      const p = this._psramView();
+      return paddr < p.length ? p[paddr] : 0xff;
+    }
+    return paddr < this.flash.length ? this.flash[paddr] : 0xff;
+  }
+
+  /** Store through an external window; only PSRAM-backed pages are writable. */
+  _extWrite(addr, bus, v) {
+    const M = ESP32S3_MAP;
+    const base = bus ? M.IBUS_BASE : M.DBUS_BASE;
+    const idx = (bus ? M.MMU_IBUS_OFFSET : M.MMU_DBUS_OFFSET) + ((addr - base) >> 16);
+    const entry = this.mmuTable[idx] >>> 0;
+    if (entry & M.MMU_ENTRY_INVALID) return;
+    if (!(entry & M.MMU_ENTRY_PSRAM)) return; // flash window is read-only
+    const p = this._psramView();
+    const paddr = ((entry & M.MMU_ENTRY_PAGE_MASK) * M.MMU_PAGE_SIZE) + (addr & 0xffff);
+    if (paddr < p.length) p[paddr] = v & 0xff;
+  }
+
   /** Is this address backed by something the firmware loaded (RAM/flash/ROM)? */
   isBacked(addr) {
     const M = ESP32S3_MAP;
     if (this.sramOffset(addr) >= 0) return true;
     if (addr >= M.RTC_SLOW && addr < M.RTC_SLOW + M.RTC_SLOW_SIZE) return true;
     if (addr >= M.ROM_BASE && addr < M.ROM_BASE + M.ROM_SIZE) return true;
-    if (addr >= M.DROM_BASE && addr < M.DROM_BASE + M.DROM_SIZE) {
-      const e = this.mmuTable[M.MMU_DBUS_OFFSET + ((addr - M.DROM_BASE) >> 16)] >>> 0;
+    if (addr >= M.DBUS_BASE && addr < M.DBUS_BASE + M.DBUS_SIZE) {
+      const e = this.mmuTable[M.MMU_DBUS_OFFSET + ((addr - M.DBUS_BASE) >> 16)] >>> 0;
       return !(e & M.MMU_ENTRY_INVALID);
     }
-    if (addr >= M.IROM_BASE && addr < M.IROM_BASE + M.IROM_SIZE) {
-      const e = this.mmuTable[M.MMU_IBUS_OFFSET + ((addr - M.IROM_BASE) >> 16)] >>> 0;
+    if (addr >= M.IBUS_BASE && addr < M.IBUS_BASE + M.IBUS_SIZE) {
+      const e = this.mmuTable[M.MMU_IBUS_OFFSET + ((addr - M.IBUS_BASE) >> 16)] >>> 0;
       return !(e & M.MMU_ENTRY_INVALID);
     }
     return false;
@@ -661,14 +739,6 @@ export class ESP32S3 {
     const M = ESP32S3_MAP;
     if (this.isBacked(addr)) return true;
     if (addr >= 0x60000000 && addr < 0x60100000) return true; // peripheral window
-    if (addr >= M.PSRAM_BASE && addr < M.PSRAM_BASE + M.PSRAM_SIZE) {
-      const e = this.mmuTable[M.MMU_DBUS_OFFSET + ((addr - M.PSRAM_BASE) >> 16)] >>> 0;
-      return !(e & M.MMU_ENTRY_INVALID) && (e & M.MMU_ENTRY_PSRAM) !== 0;
-    }
-    if (addr >= M.PSRAM_IBASE && addr < M.PSRAM_IBASE + M.PSRAM_SIZE) {
-      const e = this.mmuTable[M.MMU_IBUS_OFFSET + ((addr - M.PSRAM_IBASE) >> 16)] >>> 0;
-      return !(e & M.MMU_ENTRY_INVALID) && (e & M.MMU_ENTRY_PSRAM) !== 0;
-    }
     return false;
   }
 
@@ -678,14 +748,7 @@ export class ESP32S3 {
   }
 
   _psramWrite(addr, v, ibus) {
-    const M = ESP32S3_MAP;
-    const base = ibus ? M.IROM_BASE : M.DROM_BASE;
-    const idx = (ibus ? M.MMU_IBUS_OFFSET : M.MMU_DBUS_OFFSET) + ((addr - base) >> 16);
-    const entry = this.mmuTable[idx] >>> 0;
-    if (entry & M.MMU_ENTRY_INVALID) return;
-    const p = this._psramView();
-    const paddr = ((entry & M.MMU_ENTRY_PAGE_MASK) * M.MMU_PAGE_SIZE) + (addr & 0xffff);
-    if (paddr < p.length) p[paddr] = v & 0xff;
+    this._extWrite(addr, ibus ? 1 : 0, v);
   }
 
   /**
@@ -1094,15 +1157,18 @@ export class ESP32S3 {
     const t = new Uint8Array(256);
     t.set([0x53, 0x46, 0x44, 0x50, 0x06, 0x01, 0x01, 0xff], 0); // "SFDP" v1.6, 1 header
     t.set([0x00, 0xff, 0x08, 0x01, 0x00, 0x01, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 8);
-    // BFPT[0] (offset 0x80): 0xE5 = erase sizes, 16 MB density (0x1000000).
+    // BFPT[0] (offset 0x80): erase sizes; the 32-bit memory density field at
+    // 0x84 is the chip size **in bits**, little-endian: 16 MB = 128 Mbit =
+    // 0x08000000.  With the wrong value esp_flash falls back to 64 MB and warns
+    // about accessing beyond the modelled 16 MB.
     t[0x80] = 0xff;
     t[0x81] = 0xff;
     t[0x82] = 0xff;
     t[0x83] = 0xff;
-    t[0x84] = 0x01; // density bits 0..3 lower
+    t[0x84] = 0x00; // density = 0x08000000 bits (16 MB)
     t[0x85] = 0x00;
     t[0x86] = 0x00;
-    t[0x87] = 0x00;
+    t[0x87] = 0x08;
     this._sfdp = t;
     return t;
   }
@@ -1266,6 +1332,16 @@ export class ESP32S3 {
       if (started && !this.cpu1Started && this.appcpuBootAddr) {
         this.startCpu1(this.appcpuBootAddr);
       }
+      return;
+    }
+    if (o >= 0x030 && o <= 0x03c && (o & 3) === 0) {
+      // SYSTEM_CPU_INTR_FROM_CPU_0..3 (0x600C0030..3C): the cross-core IPI
+      // mailboxes.  Writing 1 raises the matching matrix source on that core,
+      // the receiving core clears it by writing 0 — this is exactly what IDF's
+      // crosscore_int_ll_trigger/clear_interrupt do, and what FreeRTOS uses
+      // for portYIELD / esp_ipc wake-ups.
+      const core = (o - 0x030) >> 2;
+      this._setLevelSource(FROM_CPU_INTR_SOURCE + core, v !== 0);
     }
   }
 
@@ -1782,6 +1858,147 @@ export class ESP32S3 {
 
     // ---- clock / cache / misc ROM helpers used during early boot ----
     this.romStubs.set(0x40001a40, () => this.cpuFreqMHz()); // ets_get_cpu_frequency
+    // esp_rom_spiflash_config_param(device_id, chip_size, block_size,
+    //   sector_size, page_size, status_mask): store the geometry where the
+    //   bootloader and esp_flash read it (`g_rom_flashchip`).
+    this.romStubs.set(0x40000a50, (cpu) => {
+      const base = this.romFlashChipAddr;
+      if (base) {
+        for (let i = 0; i < 6; i++) {
+          const v = cpu.ar(2 + i) >>> 0;
+          this.write8(base + i * 4, v & 0xff);
+          this.write8(base + i * 4 + 1, (v >>> 8) & 0xff);
+          this.write8(base + i * 4 + 2, (v >>> 16) & 0xff);
+          this.write8(base + i * 4 + 3, (v >>> 24) & 0xff);
+        }
+      }
+      return 0;
+    });
+    // ---- ROM MD5 (MD5Init/MD5Update/MD5Final/md5_vector) ----------------
+    // The bootloader checks the partition table with these; without them the
+    // digest is garbage and a perfectly good table is rejected as corrupt.
+    this._md5Contexts = new Map();
+    const md5ctx = (addr) => {
+      let c = this._md5Contexts.get(addr);
+      if (!c) { c = new Md5Context(); this._md5Contexts.set(addr, c); }
+      return c;
+    };
+    this.romStubs.set(0x40001c5c, (cpu) => { // MD5Init(ctx)
+      this._md5Contexts.set(cpu.ar(2) >>> 0, new Md5Context());
+      return 0;
+    });
+    this.romStubs.set(0x40001c68, (cpu) => { // MD5Update(ctx, data, len)
+      const ctx = md5ctx(cpu.ar(2) >>> 0);
+      const p = cpu.ar(3) >>> 0, n = cpu.ar(4) >>> 0;
+      const bytes = new Uint8Array(n);
+      for (let i = 0; i < n; i++) bytes[i] = this.read8((p + i) >>> 0);
+      ctx.update(bytes);
+      return 0;
+    });
+    this.romStubs.set(0x40001c74, (cpu) => { // MD5Final(digest, ctx)
+      const digest = cpu.ar(2) >>> 0;
+      const ctx = md5ctx(cpu.ar(3) >>> 0);
+      const out = ctx.final();
+      for (let i = 0; i < 16; i++) this.write8((digest + i) >>> 0, out[i]);
+      this._md5Contexts.delete(cpu.ar(3) >>> 0);
+      return 0;
+    });
+    this.romStubs.set(0x40001c50, (cpu) => { // md5_vector(nvec, msgs, lens, digest)
+      const nvec = cpu.ar(2) >>> 0, msgs = cpu.ar(3) >>> 0, lens = cpu.ar(4) >>> 0;
+      const digest = cpu.ar(5) >>> 0;
+      const ctx = new Md5Context();
+      for (let v = 0; v < nvec; v++) {
+        const p = this.read32((msgs + v * 4) >>> 0);
+        const n = this.read32((lens + v * 4) >>> 0);
+        const bytes = new Uint8Array(n);
+        for (let i = 0; i < n; i++) bytes[i] = this.read8((p + i) >>> 0);
+        ctx.update(bytes);
+      }
+      const out = ctx.final();
+      for (let i = 0; i < 16; i++) this.write8((digest + i) >>> 0, out[i]);
+      return 0;
+    });
+    // ---- ROM SHA helpers (ets_sha_*) ------------------------------------
+    // `esp_image_verify` hashes the app image with these; a zero digest makes
+    // the bootloader reject a perfectly good image.
+    this._shaContexts = new Map();
+    const shaFor = (addr) => this._shaContexts.get(addr) || null;
+    this.romStubs.set(0x40001cec, () => 0); // ets_sha_enable
+    this.romStubs.set(0x40001cf8, () => 0); // ets_sha_disable
+    this.romStubs.set(0x40001d10, (cpu) => { // ets_sha_init(ctx, type)
+      const ctx = cpu.ar(2) >>> 0, type = cpu.ar(3) >>> 0;
+      const s = makeSha(type);
+      if (s) this._shaContexts.set(ctx, s);
+      return 0;
+    });
+    this.romStubs.set(0x40001d28, (cpu) => { // ets_sha_starts(ctx, sha512_t)
+      const ctx = cpu.ar(2) >>> 0;
+      const type = this._shaTypes?.get(ctx) ?? 2;
+      const cur = shaFor(ctx);
+      const s = cur ? null : makeSha(type);
+      if (s) this._shaContexts.set(ctx, s);
+      return 0;
+    });
+    this.romStubs.set(0x40001d1c, (cpu) => { // ets_sha_process(ctx, one block)
+      const ctx = shaFor(cpu.ar(2) >>> 0);
+      const p = cpu.ar(3) >>> 0;
+      if (ctx) {
+        const bytes = new Uint8Array(64);
+        for (let i = 0; i < 64; i++) bytes[i] = this.read8((p + i) >>> 0);
+        ctx.update(bytes);
+      }
+      return 0;
+    });
+    this.romStubs.set(0x40001d34, (cpu) => { // ets_sha_update(ctx, input, bytes, update_ctx)
+      const ctx = shaFor(cpu.ar(2) >>> 0);
+      const p = cpu.ar(3) >>> 0, n = cpu.ar(4) >>> 0;
+      if (ctx) {
+        const bytes = new Uint8Array(n);
+        for (let i = 0; i < n; i++) bytes[i] = this.read8((p + i) >>> 0);
+        ctx.update(bytes);
+      }
+      return 0;
+    });
+    this.romStubs.set(0x40001d40, (cpu) => { // ets_sha_finish(ctx, output)
+      const ctxAddr = cpu.ar(2) >>> 0;
+      const out = cpu.ar(3) >>> 0;
+      const ctx = shaFor(ctxAddr);
+      if (ctx) {
+        const d = ctx.final();
+        for (let i = 0; i < d.length; i++) this.write8((out + i) >>> 0, d[i]);
+        this._shaContexts.delete(ctxAddr);
+      }
+      return 0;
+    });
+    // ---- ROM SPI flash read/erase (bootloader image loading) -------------
+    // `bootloader_flash_read` copies the app image through these ROM calls
+    // whenever the range is not mmap-able; without them the buffer stays 0 and
+    // every image looks corrupt.
+    this.romStubs.set(0x40000a20, (cpu) => { // esp_rom_spiflash_read(src, dest, len)
+      const src = cpu.ar(2) >>> 0, dest = cpu.ar(3) >>> 0, len = cpu.ar(4) | 0;
+      for (let i = 0; i < len; i++) this.write8((dest + i) >>> 0, this.flash[(src + i) & (this.flash.length - 1)]);
+      return 0;
+    });
+    this.romStubs.set(0x400009cc, (cpu) => { // _esp_rom_spiflash_read(src, dest, len)
+      const src = cpu.ar(2) >>> 0, dest = cpu.ar(3) >>> 0, len = cpu.ar(4) | 0;
+      for (let i = 0; i < len; i++) this.write8((dest + i) >>> 0, this.flash[(src + i) & (this.flash.length - 1)]);
+      return 0;
+    });
+    this.romStubs.set(0x40000a14, (cpu) => { // esp_rom_spiflash_write(dest, src, len)
+      const dest = cpu.ar(2) >>> 0, src = cpu.ar(3) >>> 0, len = cpu.ar(4) | 0;
+      for (let i = 0; i < len; i++) this.flash[(dest + i) & (this.flash.length - 1)] = this.read8((src + i) >>> 0);
+      return 0;
+    });
+    this.romStubs.set(0x40000a08, (cpu) => { // esp_rom_spiflash_erase_block(block)
+      const base = ((cpu.ar(2) >>> 0) * 0x10000) & (this.flash.length - 1);
+      this.flash.fill(0xff, base, base + 0x10000);
+      return 0;
+    });
+    this.romStubs.set(0x400009fc, (cpu) => { // esp_rom_spiflash_erase_sector(sector)
+      const base = ((cpu.ar(2) >>> 0) * 0x1000) & (this.flash.length - 1);
+      this.flash.fill(0xff, base, base + 0x1000);
+      return 0;
+    });
     this.romStubs.set(0x40001c38, (cpu) => { // _xtos_set_intlevel(level)
       const old = cpu.sregs[SREG.PS] >>> 0;
       cpu.sregs[SREG.PS] = (old & ~0xf) | (cpu.ar(2) & 0xf);
