@@ -2390,9 +2390,90 @@ export class ESP32S3 {
       return (s >>> 16) & 0x7fff;
     });
     this.romStubs.set(0x40001488, (cpu) => this._stubQsort(cpu)); // qsort
+    this._installSetjmpStubs();
     this.str2 = str2;
     this._installLibgccStubs();
     this._installRegi2cStubs();
+  }
+
+  /**
+   * setjmp()/longjmp() for the Xtensa windowed ABI (newlib `setjmp.S`).
+   *
+   * The pair does not copy registers into the jmp_buf the way other targets do.
+   * setjmp() first flushes the register windows to the stack
+   * (`movi a2, 0; syscall` — syscall 0 is the xtos "flush all windows" no-op)
+   * and then copies two stack save areas plus the return address into the
+   * buffer (where b = env, sp = setjmp's own frame base = caller sp - 16):
+   *
+   *   b+0 .. 15    the save area at [sp-16]  — setjmp's own spilled a0..a3
+   *   b+16 .. 47   the caller's overflow area, only for CALL8/CALL12 windows
+   *   b+48 .. 63   the save area at [sp]     — the caller's spilled a0..a3
+   *   b+64         a0, the return address with the call window size in [31:30]
+   *
+   * longjmp() (linked at 0x420FD018 in the app image, the ROM copy lives at
+   * 0x40001440) copies those areas back, invalidates every window but its own
+   * (`wsr WINDOWSTART, 1 << WINDOWBASE`) and returns through a retw whose
+   * window underflow reloads the caller's a0..a3 from the area it just wrote.
+   *
+   * The HLE below leaves exactly the bytes the window flush would have left, so
+   * the *real* longjmp code performs the restore; only the ROM longjmp entry
+   * (not used by ESP-IDF images, which link their own) needs the extra state.
+   */
+  _installSetjmpStubs() {
+    this._jmpBufs = new Map();
+    const JBLEN = 68;
+    this.romStubs.set(0x4000144c, (cpu) => { // setjmp(env) -> 0
+      const env = cpu.ar(2) >>> 0;
+      const a0 = cpu.ar(0) >>> 0; // return address, call size in [31:30]
+      const inc = (a0 >>> 30) & 3;
+      const callerSp = (this.romCallerSp ?? cpu.ar(1)) >>> 0;
+      const sp = (callerSp - 16) >>> 0;
+      const cwb = (cpu.wb - inc) & 15;
+      const creg = (i) => cpu.regs[(cwb * 4 + i) & 63] >>> 0;
+      const put = (o, v) => this.write32((env + o) >>> 0, v >>> 0);
+      put(0, a0);
+      put(4, sp);
+      put(8, cpu.regs[(cpu.wb * 4 + 2) & 63] >>> 0); // setjmp's a2 = env
+      put(12, cpu.regs[(cpu.wb * 4 + 3) & 63] >>> 0);
+      // the caller's register save area, which the flush spills at its own
+      // frame base ([caller sp - 16]) and setjmp copies from [sp]
+      put(48, creg(0)); put(52, creg(1)); put(56, creg(2)); put(60, creg(3));
+      if (inc >= 2) {
+        // CALL8/CALL12 also keep the 0..8 words of the register overflow area
+        for (let k = 0; k < (inc - 1) * 4; k++) {
+          put(16 + k * 4, this.read32((callerSp - inc * 16 + k * 4) >>> 0));
+        }
+      }
+      put(64, a0);
+      // Extra state for the ROM longjmp entry (the linked one reads only env).
+      if (this._jmpBufs.size > 256) this._jmpBufs.clear(); // deep recursion guard
+      this._jmpBufs.set(env, { wb: cwb, ws: cpu.ws >>> 0, ps: cpu.ps >>> 0, sp, inc, buf: new Uint32Array(JBLEN / 4) });
+      const rec = this._jmpBufs.get(env);
+      for (let i = 0; i < JBLEN / 4; i++) rec.buf[i] = this.read32((env + i * 4) >>> 0);
+      return 0;
+    });
+    this.romStubs.set(0x40001440, (cpu) => { // longjmp(env, val)
+      const env = cpu.ar(2) >>> 0;
+      const val = cpu.ar(3) >>> 0;
+      const rec = this._jmpBufs.get(env);
+      if (!rec) return undefined;
+      // Restore the caller's window exactly as the linked longjmp would leave
+      // it: the window base/start of the setjmp caller, its a0..a3 out of the
+      // buffer, and the process state (call size, WOE, interrupt level).
+      const a0 = rec.buf[16]; // b+64: return address + call size
+      cpu.wb = rec.wb;
+      cpu.ws = (1 << rec.wb) & 0xffff;
+      const set = (i, v) => { cpu.regs[(rec.wb * 4 + i) & 63] = v >>> 0; };
+      set(0, a0); set(1, rec.buf[1]); set(2, val ? val : 1); set(3, rec.buf[3]);
+      cpu.sregs[SREG.PS] = rec.ps >>> 0;
+      cpu._updateBlkMask();
+      // beforeStep picks this up instead of the ROM CALL's return address.
+      // The two top bits of a RETW target come from the RETW's own PC, so the
+      // restore lands in the same 1 GiB window as the ROM entry.
+      this.stubJumpTo = (((cpu.pc & 0xc0000000) | (a0 & 0x3fffffff)) >>> 0);
+      cpu.lastInsn = 'rom:longjmp';
+      return undefined;
+    });
   }
 
   /**
@@ -2686,10 +2767,15 @@ export class ESP32S3 {
       const ra = cpu.ar(0);
       if (ret !== undefined && ret !== null) cpu.setAr(2, ret >>> 0);
       if (inc) cpu.windowLeave(inc);
+      // A stub may redirect control instead of returning to the caller
+      // (the ROM longjmp entry restores a saved frame and jumps into it).
+      const jumpTo = this.stubJumpTo;
+      this.stubJumpTo = undefined;
       // CALLn stores only the low 30 bits plus the call size; the top two bits
       // of the return address come from the PC (the ROM call site region).
       // CALL0 stores the plain address.
-      cpu.pc = (inc ? (((pc & 0xc0000000) | (ra & 0x3fffffff))) : ra) >>> 0;
+      cpu.pc = jumpTo !== undefined ? jumpTo
+        : (inc ? (((pc & 0xc0000000) | (ra & 0x3fffffff))) : ra) >>> 0;
       cpu.lastInsn = `rom:${ROM_SYMBOLS[pc] || '0x' + pc.toString(16)}`;
       cpu.insns++;
       cpu.cycles += 4;

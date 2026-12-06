@@ -243,6 +243,44 @@ LEND가 1회인지, `LOOPNEZ aS=0`이 바디를 건너뛰는지, LEND로 가는 
 > 입니다. 정적 디스어셈블리(objdump)는 16/24비트가 섞인 구간에서 정렬이 틀어지므로, 명령 경계는
 > `src/cpu/xtensa.js`가 실제로 실행한 `lastPc`/`lastInsn`을 기준으로 봐야 합니다.
 
+## 5-14. setjmp/longjmp와 창(window) 정합성 (14단계)
+
+Xtensa 윈도우드 ABI에서 `setjmp`/`longjmp`는 레지스터를 jmp_buf에 복사하는 대신 **창 스필 영역**을
+주고받습니다. 두 함수의 계약(이미지에 링크된 `longjmp`, 0x420FD018 기준):
+
+```
+setjmp(env):                                  longjmp(env, val):
+  syscall 0  (모든 창을 스택으로 플러시)         wsr WINDOWSTART = 1 << WINDOWBASE  (자기 창만 남김)
+  env[0..15]  = [sp-16]   (자기 a0..a3)         [sp-16]    = env[0..15]
+  env[16..47] = 호출자 오버플로 영역             [env[52]-n*16 ..] = env[16..47]
+  env[48..63] = [sp]      (호출자 a0..a3)        [env[4]-16] = env[48..63]
+  env[64]     = a0 (복귀주소+호출크기)           a0 = env[64]; retw → **윈도우 언더플로**로 a0..a3 복원
+```
+
+모델 쪽에서 필요한 것:
+
+1. `wsr`/`rsr WINDOWSTART`·`WINDOWBASE`가 실제 `ws`/`wb`를 읽고 써야 합니다. 무효화가 없으면
+   `RETW`가 언더플로를 타지 않아 “우연히” 복원됩니다(`_windowUnderflow` 경로가 검증되지 않음).
+2. ROM `setjmp`(0x4000144C) HLE가 위 표의 바이트를 그대로 써야 합니다(`_installSetjmpStubs`).
+   `longjmp`는 앱 코드이므로 jmp_buf 바이트가 곧 계약입니다.
+
+**남은 문제(창 겹침).** `WINDOWSTART`는 “살아 있는 창의 집합”이고, CALL8에서 창 *j*의 `a12..a15`는
+창 *j+2*의 `a0..a3`과 **같은 물리 레지스터**입니다. 즉 창을 할당할 때 겹치는 살아 있는 창의 레지스터가
+덮어써지지 않도록 스필 순서가 맞아야 합니다. 14단계에서 확인한 실패 모드:
+
+- `ws`에 **구멍**이 생깁니다(예: 창 5는 살아 있는데 부모 창 3은 죽어 있음).
+  원인 후보는 레지스터 접근 시점의 윈도우 오버플로 경로입니다: 막는 창을 스필한 뒤 `RFWO`가
+  그 창의 `WINDOWSTART` 비트를 지우지만, 대응하는 ENTRY가 없으므로 “죽은 창”이 남습니다.
+- 그 자리를 다음 ENTRY가 재사용하면 **살아 있는 창의 a4..a7이 덮어써지고**, 뒤이은 스필이 덮어써진
+  값을 저장 영역에 기록해 언더플로가 그 값을 복원합니다. 실기 `GNBD_miniradio_1.2.33`에서는 이것이
+  `luaY_parser`의 `buff` 인자(a4)를 `0x404`로 바꿔 `ls->buff`를 깨뜨렸고, 그 결과
+  `luaO_str2num()`이 NULL 문자열을 받아 `malformed number near '(null)'`가 됐습니다.
+
+다음 단계의 방향: (a) 겹치는 살아 있는 창을 ENTRY 전에 스필하거나, (b) 접근 시점 오버플로를
+하드웨어 규칙(ENTRY 시점)으로 옮기고 `ws` 구멍이 생기지 않는지 확인하는 것. 진단에는
+`cpu.regs`(물리 64개)와 `ws`를 함께 보는 것이 가장 빠릅니다 — 한 물리 레지스터가 두 창에 속한다는
+점이 이 버그의 핵심입니다.
+
 ## 6. 어디를 고치면 무엇이 바뀌나
 
 | 증상 | 보는 곳 |
@@ -256,5 +294,7 @@ LEND가 1회인지, `LOOPNEZ aS=0`이 바디를 건너뛰는지, LEND로 가는 
 | `failed to erase … err 263`(TIMEOUT) | `_spiFlashCmdRegister`(CMD 비트), `W*` 바이트 순서, `_flashStatus`(WEL) |
 | littlefs `Corrupted dir pair` | 플래시가 아니라 **MMIO 바이트 레인**(`read8`이 `addr&3`을 봐야 함) — 12단계에서 원인 확인·수정 |
 | ADC 폴링에서 멈춤 | `_sensWrite`(`DONE_SAR` bit16)와 SENS 페이지 분배 |
+| `setjmp`/`longjmp`가 엉뚱한 곳으로 튐 | `wsr WINDOWSTART`가 `ws`를 갱신하는지, ROM `setjmp` HLE의 jmp_buf 오프셋(b+4/b+48/b+64) — 14단계 |
+| 레지스터 값이 함수 호출 사이에 바뀜 | 창 겹침: `ws`에 구멍이 있는지, 스필/언더플로 순서 — 14단계 |
 | 화면이 안 나옴 | `pixelsWritten`, `lcdCam`/`st7789` 모델, 핀맵 `lcd.*` |
 | 엔코더가 안 먹음 | `pinmap.encoder.*`, `setGpioInput` 경로, 펌웨어의 디바운스/인터럽트 설정 |

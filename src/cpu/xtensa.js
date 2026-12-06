@@ -215,6 +215,8 @@ export class XtensaCPU {
 
   getSreg(n) {
     if (n === SREG.CCOUNT) return (this.ccountBase + this.cycles) >>> 0;
+    if (n === SREG.WINDOWSTART) return this.ws >>> 0;
+    if (n === SREG.WINDOWBASE) return this.wb >>> 0;
     if (n === SREG.INTERRUPT) return (this.bus.interruptPending ? this.bus.interruptPending(this) : 0) >>> 0;
     if (n < 256) return this.sregs[n] >>> 0;
     return this.extraSregs.get(n) >>> 0;
@@ -224,6 +226,22 @@ export class XtensaCPU {
     v = v >>> 0;
     if (n === SREG.INTCLEAR) {
       if (this.bus.clearInterrupts) this.bus.clearInterrupts(v, this);
+      return;
+    }
+    if (n === SREG.WINDOWSTART) {
+      // WINDOWSTART is the live-window bitmap the register model keeps in
+      // `ws`; newlib's longjmp() writes it directly to invalidate every window
+      // but its own, and the following RETW must then take the underflow path
+      // (which reloads the caller's a0..a3 from the stack).
+      this.sregs[n] = v & 0xffff;
+      this.ws = v & 0xffff;
+      this._updateBlkMask();
+      return;
+    }
+    if (n === SREG.WINDOWBASE) {
+      this.sregs[n] = v & 0xf;
+      this.wb = v & 0xf;
+      this._updateBlkMask();
       return;
     }
     if (n < 256) this.sregs[n] = v;

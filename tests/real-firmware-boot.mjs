@@ -98,6 +98,9 @@ const milestones = [
   ['LittleFS mount attempted', /esp_littlefs: (mount failed|mounted)|LittleFS mounted/],
   ['LittleFS mounted/formatted', /LittleFS mounted/],
   ['LittleFS size read back', /LittleFS total=/],
+  ['Lua selftest result logged', /lua selftest/],
+  ['encoder init (EC11)', /encoder: EC11 init/],
+  ['display_init failed', /display init failed/],
 ];
 
 const title = slotPaths ? (slotPaths.app || '(slots)') : fwPath;

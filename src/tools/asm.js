@@ -296,6 +296,10 @@ export class Asm {
   }
 
   callx0(s) { return this.emit24(0x00 | (3 << 6) | (REG(s) << 8)); }
+  callx4(s) { return this.emit24(0x10 | (3 << 6) | (REG(s) << 8)); }
+  callx8(s) { return this.emit24(0x20 | (3 << 6) | (REG(s) << 8)); }
+  callx12(s) { return this.emit24(0x30 | (3 << 6) | (REG(s) << 8)); }
+  retw() { return this.emit24(0x000090); }
   ret() { return this.emit24(0x000080); }
   jx(s) { return this.emit24(0x00 | (2 << 6) | (2 << 4) | (REG(s) << 8)); }
   nop() { return this.emit24(0xf02000); }
