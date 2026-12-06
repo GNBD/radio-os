@@ -114,6 +114,10 @@ export class ESP32S3 {
     this.psram = null; // 8 MB, allocated on first access
     this.extmemRegs = new Uint32Array(0x1000 / 4);
     this.extmemRegs[0x130 >>> 2] = 0x001001; // ICACHE/DCACHE FSM idle
+    // Cache control: the bootloader leaves both caches enabled, and ESP-IDF's
+    // mmu driver reads ENABLE back (EXTMEM_DCACHE_CTRL[0], EXTMEM_ICACHE_CTRL[0]).
+    this.extmemRegs[0x000 >>> 2] = 0x000003; // DCACHE_CTRL: ENABLE | SIZE_MODE
+    this.extmemRegs[0x060 >>> 2] = 0x000003; // ICACHE_CTRL: ENABLE | SIZE_MODE
     this.sysregs = new Uint32Array(0x1000 / 4);
     this.intrRegs = new Uint32Array(0x1000 / 4);
     this.pending = 0; // asserted CPU interrupt numbers (bit mask)
