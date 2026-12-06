@@ -186,7 +186,7 @@ export class XtensaCPU {
 
   getSreg(n) {
     if (n === SREG.CCOUNT) return (this.ccountBase + this.cycles) >>> 0;
-    if (n === SREG.INTERRUPT) return (this.bus.interruptPending ? this.bus.interruptPending() : 0) >>> 0;
+    if (n === SREG.INTERRUPT) return (this.bus.interruptPending ? this.bus.interruptPending(this) : 0) >>> 0;
     if (n < 256) return this.sregs[n] >>> 0;
     return this.extraSregs.get(n) >>> 0;
   }
@@ -194,7 +194,7 @@ export class XtensaCPU {
   setSreg(n, v) {
     v = v >>> 0;
     if (n === SREG.INTCLEAR) {
-      if (this.bus.clearInterrupts) this.bus.clearInterrupts(v);
+      if (this.bus.clearInterrupts) this.bus.clearInterrupts(v, this);
       return;
     }
     if (n < 256) this.sregs[n] = v;
@@ -823,6 +823,18 @@ export class XtensaCPU {
             }
             return 1;
           }
+          if (r === 6) { // RER aT, aS: read external register (profiling/OCD)
+            // There is no trace port or performance-monitor hardware model, so
+            // every external register reads as 0.
+            this.setAr(t, this.externalReg ? (this.externalReg(sv) >>> 0) : 0);
+            this.lastInsn = `rer a${t}, a${s}`;
+            return 1;
+          }
+          if (r === 7) { // WER aT, aS: write external register
+            if (this.externalRegWrite) this.externalRegWrite(tv, sv);
+            this.lastInsn = `wer a${t}, a${s}`;
+            return 1;
+          }
           return this.illegal(W, pc);
         }
         case 6: { // NEG / ABS
@@ -888,12 +900,12 @@ export class XtensaCPU {
     }
 
     if (op1 === 2) { // MUL32 / DIV32 (Xtensa multiply & divide options)
-      if (op2 === 4 || op2 === 6) { // SALT / SALTU: supervise address translation
-        // ESP-IDF uses SALTU to ask "does this virtual address have a mapping?".
-        // The MMU is table driven here, so a page is mapped when its MMU entry
-        // is valid and its target is backed by flash/SRAM/PSRAM.
-        const addr = (sv + tv) >>> 0;
-        this.setAr(r, this.bus.isMapped ? (this.bus.isMapped(addr) ? 1 : 0) : 1);
+      if (op2 === 4 || op2 === 6) { // SALT / SALTU: "set if less than" (signed / unsigned)
+        // Base Xtensa LX7 has no SLT/SLTU: the compiler uses these two for every
+        // signed/unsigned comparison result.  r = (s < t) ? 1 : 0 with the
+        // comparison done unsigned for SALTU and signed for SALT.
+        const lt = op2 === 6 ? ((sv >>> 0) < (tv >>> 0)) : ((sv | 0) < (tv | 0));
+        this.setAr(r, lt ? 1 : 0);
         this.lastInsn = `${op2 === 6 ? 'saltu' : 'salt'} a${r}, a${s}, a${t}`;
         return 1;
       }

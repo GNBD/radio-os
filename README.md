@@ -1,4 +1,4 @@
-# ATS-Mini Web Emulator — stage 3
+# ATS-Mini Web Emulator — stage 4
 
 ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터입니다.
 순수 ES Modules + Canvas + Web Audio로만 되어 있어 **빌드 도구가 필요 없습니다.**
@@ -8,7 +8,8 @@ ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터�
 - 실행되는 것: 실제 `.bin` 안의 **Xtensa LX7 명령어**를 인터프리터가 한 개씩 실행
 - 1단계: 부팅(이미지 로드) · CPU · 메모리/플래시 MMU · UART0 · ST7789 · 가상 SI4732 · 가상 Wi-Fi/BLE · 커스텀 핀맵
 - 2단계: MAP/디코더 정합성 · 실제 MMU 테이블/캐시 컨트롤러(EXTMEM) · RTC/TIMG0/SYSTIMER · 인터럽트 디스패치 · V4 실기 핀맵 · 실기 `.bin` 부팅 트레이스
-- 3단계(이번 작업): **윈도우 레지스터 모델 교체 · 디코더 정정(MOVI.N/SLLI/SRLI/SALTU) · ROM libgcc(64비트 연산)·regi2c·OPI 플래시 실행기 스텁 · RTC 슬로우시계/타임 레지스터 · TIMG 실레지스터 맵 · `LCD_CAM`(0x60041000) 8비트 8080 병렬 LCD + `GDMA`(0x6003F000) 디스크립터 체인**
+- 3단계: 윈도우 레지스터 모델 교체 · 디코더 정정(MOVI.N/SLLI/SRLI) · ROM libgcc(64비트 연산)·regi2c·OPI 플래시 실행기 스텁 · RTC 슬로우시계/타임 레지스터 · TIMG 실레지스터 맵 · `LCD_CAM`(0x60041000) 8비트 8080 병렬 LCD + `GDMA`(0x6003F000) 디스크립터 체인
+- 4단계(이번 작업): **`SALT/SALTU` 실명령 구현(비교 명령) · PSRAM MMU 매핑·메모리 테스트 통과 · 듀얼 코어(CPU1 부팅·APP CPU 해제·코어별 인터럽트) · ROM 데이터 영역(`ets_rom_layout_p`) · `qsort`(게스트 콜백) · SPI0/1 플래시 명령 엔진 · I2C_ANA_MST · 미모델 MMIO 일반 레지스터 뱅크 · 칩/보드 프로필 분리**
 
 ![부팅 화면](docs/screenshot.png)
 
@@ -51,10 +52,38 @@ python3 -m http.server 8000
 
 ### 실제 펌웨어로 확인한 결과 (정직한 범위)
 
-| 이미지 | 2단계 | 3단계 | 멈춘 곳 |
+| 이미지 | 2단계 | 3단계 | 4단계 |
 |---|---|---|---|
-| `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령, 첫 assert(`rtc_time.c:163`) | **13,184 명령**, PSRAM 모드레지스터 읽기/쓰기·타이밍 튜닝 통과 | `s_psram_mapping`의 `assert(ret == ESP_OK)` (PSRAM MMU 매핑) |
-| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령, 동일 지점 | **13,615 명령**, UART 로그 **700 B** | PSRAM 매핑 직후 panic (`ESP_ERR_…` → abort) |
+| `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령 | 13,184 명령 | **20,530 명령**(CPU1 포함), UART 출력 전 abort — 이 이미지는 PSRAM 없이 빌드되어 부팅 경로가 다릅니다 |
+| `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령 | 13,615 명령 | **CPU0 4,219,853 + CPU1 4,205,504 명령**, UART **1,398 B** |
+
+4단계에서 실기 `GNBD_miniradio_1.2.33_app.bin`(ESP-IDF **v5.5.5**, miniradio `testb`)이 실제로 도달한 곳:
+
+```
+I (0) esp_psram: Found 8MB PSRAM device
+I (0) esp_psram: Speed: 80MHz
+I (1) cpu_start: Multicore app          ← CPU1(APP CPU) 부팅·s_cpu_up[1] 설정
+I (71) esp_psram: SPI SRAM memory test OK   ← PSRAM 매핑 + 8 MB 전 구간 쓰기/읽기 검증
+I (26) cpu_start: GPIO 44 and 43 are used as console UART I/O pins
+I (26) cpu_start: Pro cpu start user code
+I (26) cpu_start: cpu freq: 240000000 Hz
+I (26) app_init: Project name:     miniradio
+I (26) efuse_init: Chip rev:         v0.0
+I (26) heap_init: Initializing. RAM available for dynamic allocation:
+```
+
+멈춘 곳: `heap_caps_init()` → `multi_heap_register()` 안에서 `abort()`(PC 값이 깨져 출력됨). `app_main`은 아직 실행되지 않았고, 따라서 **SI4732 I2C 초기화·ST7789 화면 출력·엔코더 반응은 아직 검증되지 않았습니다**(프레임버퍼 기록 0픽셀). 다음 블로커는 이 멀티힙 등록입니다.
+
+4단계에서 뚫은 것(막힌 순서대로):
+
+1. **`SALT`/`SALTU`** — 3단계에서는 "주소가 매핑됐는지 묻는 프로브"로 흉내 냈지만, 실제 Xtensa LX7은 `SLT/SLTU`가 없어 GCC가 **모든 부호/무부호 비교 결과**를 이 명령으로 만듭니다(`SALTU aR,aS,aT` → `R = (S <u T)`). `esp_mmu_map.c`의 `cache_ll_l1_get_bus()` 주소 범위 검사가 이 명령이라 항상 "범위 밖" → `HAL_ASSERT(0)` → `s_psram_mapping` panic이었습니다. 고친 뒤 PSRAM 매핑이 통과했습니다.
+2. **PSRAM 쓰기 경로** — PSRAM이 DROM/IROM 캐시 윈도우(예: `0x3C1A0000`)에 매핑되는데, 쓰기 경로가 "플래시 윈도우는 읽기 전용"으로 버려서 `SPI SRAM memory test`가 208,896/262,144 실패했습니다. MMU 엔트리의 PSRAM 비트를 보고 PSRAM 배열에 쓰도록 고쳤습니다.
+3. **듀얼 코어** — `SYSTEM_CORE_1_CONTROL_0`(0x600C0000)의 RESETING 1→0 + `ets_set_appcpu_boot_addr()` 순서로 CPU1을 해제하고, `PRID`(비트 13)로 코어 구분, 코어별 인터럽트 pending, 64명령 단위 인터리브 실행을 넣었습니다.
+4. **ROM 데이터 영역** — `ets_rom_layout_p`(0x3FF1FFFC)가 가리키는 `ets_rom_layout_t`를 모델링하지 않아 `dram0_rtos_reserved_start`가 0으로 읽혔고, `s_prepare_reserved_regions()`가 `assert(reserved[i+1].start > reserved[i].start)`에서 죽었습니다.
+5. **`qsort`** — 3단계에서는 no-op 스텁이었습니다. 힙 초기화가 예약 영역 목록을 정렬하는데 정렬이 안 되어 같은 assert가 났습니다. 스텁에서 게스트 비교 함수를 실제로 호출하는 `callGuest()`를 추가해 정렬을 수행합니다.
+6. **SPI0/1 플래시 명령 엔진** — `SPI_MEM_CMD`(0x60002000)의 USR 비트(18)가 자기 클리어되지 않아 부팅이 그 폴링 루프에서 멈췄습니다.
+7. **MMIO 일반 레지스터 뱅크** — 모델링하지 않은 블록의 쓰기가 버려져 "stored 0x0"류 검사가 실패했습니다(예: `Fatal error: Main I/D split line configuration corrupted`). 이제 모델이 없는 블록은 32비트 설정 레지스터처럼 쓰기 값을 읽어 줍니다.
+8. **칩/보드 프로필 분리** — `esp32s3.js`가 `ST7789`/`SI4732`/`PinMap`을 직접 만들던 구조를 `src/chips/esp32s3/profile.js`(칩) + `src/boards/ats-mini.js`(보드) 주입 방식으로 바꿨습니다.
 
 miniradio 실행 로그(`tests/real-firmware-boot.mjs`)에 실제로 찍히는 UART:
 
@@ -84,14 +113,13 @@ I (0) esp_psram: Speed: 80MHz
 4. **RTC 슬로우 클럭/XTAL 인계** — `RTC_CNTL` TIME_UPDATE(0x0C)→TIME_LOW0/HIGH0(0x10/0x14) 래치를 실제로 구현(사이클 → 150 kHz), `RTC_XTAL_FREQ_REG`(STORE4=0xC0)에 부트로더가 남기는 `0x00280028`(40 MHz 두 벌)을 시드.
 5. **TIMG0 실레지스터 맵** — S3 TRM대로 T1을 0x24로 옮기고 RTCCALICFG(0x68)/RTCCALICFG1(0x6C)/RTCCALICFG2(0x80)/INT(0x70..0x7C)를 채움 → `rtc_clk_cal(RTC_SLOW, 100)`이 40 MHz/150 kHz 측정값(≈26,667)을 반환.
 6. **regi2c** — ROM의 아날로그 I²C(`rom_i2c_readReg_Mask` 등)를 블록/레지스터 바이트 배열로 모델. 미기록 레지스터는 0xFF(모든 상태 비트 준비됨)라 BBPLL 캘리브레이션 대기가 즉시 끝납니다.
-7. **SALTU** — `esp_ptr_in_dram()`이 쓰는 주소 변환 프로브. MMU 테이블을 보고 mapped/not-mapped를 1/0으로 반환.
+7. **SALTU (3단계 구현은 틀렸음)** — 3단계에서는 "주소 변환 프로브"로 흉내 냈지만, 4단계에서 `SLT/SLTU` 대신 쓰이는 **비교 명령**임을 확인하고 `R = (S <u T)`로 고쳤습니다(위 4단계 목록 1번).
 8. **OPI PSRAM** — ROM `esp_rom_opiflash_exec_cmd`의 **7번째 이후 인자는 호출자 스택에 있다**는 점(윈도우 회전 뒤에는 보이지 않음)을 고치고, xccela OPI 명령(`0x40` 모드레지스터 읽기 / `0xC0` 쓰기 / `0x80` 메모리 쓰기 / `0x00` 읽기)을 8 MB PSRAM 배열 + MR0~MR8에 연결. 그 결과 **APS6408L 8 MB가 실제로 인식**됩니다.
 
 아직 막는 것(다음 단계):
 
-- **PSRAM MMU 매핑** — `esp_mmu_map()` 계열이 `EXTMEM_DCACHE_CTRL_REG`(0x600C4000)를 읽고 실패를 돌려줍니다(`s_psram_mapping: assert(ret == ESP_OK)`). 캐시 크기/모드 필드와 `mmu_hal`의 페이지 사이즈 규칙을 채워야 합니다.
-- **듀얼 코어** — ESP32-S3는 2코어이고 ESP-IDF는 CPU1이 캐시/플래시 락에 응답하기를 기다립니다(`s_flash_op_can_start` 핸드셰이크). 지금은 1코어라 `esp_restart_noos()` 계열이 그 대기에서 멈춥니다.
-- 그 뒤: SPI0/1 플래시 컨트롤러(플래시 쓰기/MMU 리맵), NVS, FreeRTOS 태스크 전환, Wi-Fi/BLE, 그리고 앱의 LCD/버튼.
+- **`multi_heap_register()` abort** — `heap_caps_init()`이 DRAM 영역(`0x3FCC2EE8`, `0x26828` B)을 등록할 때 멀티힙 내부에서 `abort()`가 호출됩니다(출력된 PC 값이 깨져 나와 호출 지점 추적 중). 이 지점을 지나야 `app_main`과 그 뒤의 앱 초기화(NVS·I2C·LCD)가 실행됩니다.
+- 그 뒤: NVS 읽기, SI4732 I2C 초기화, ST7789 `LCD_CAM` 화면 출력, 로터리 엔코더 입력 루프, FreeRTOS 태스크 전환, Wi-Fi/BLE.
 
 ## 3. 검증
 
@@ -124,7 +152,9 @@ node tools/frame-dump.mjs frame.ppm   # PPM(320x170) → PNG 변환은 아무 �
 index.html, styles.css       기기 프레임 + 패널 UI
 src/main.js                  UI ↔ 에뮬레이터 연결, 부팅/렌더 루프
 src/cpu/xtensa.js            Xtensa LX7 인터프리터 (디코더 + 실행기 + 역어셈블)
-src/soc/esp32s3.js           메모리 맵, 플래시/MMU, MMIO, UART/GPIO/SPI/I2C, ROM HLE
+src/soc/esp32s3.js           SoC 본체: 플래시/MMU, MMIO, UART/GPIO/SPI/I2C, 듀얼 코어, ROM HLE
+src/chips/esp32s3/profile.js 칩 프로필(메모리 맵·주변장치 베이스·코어 수·capability)
+src/boards/ats-mini.js       보드 프로필(패널·라디오·핀맵·부가 부품) + 보드 레지스트리
 src/chips/esp32s3/rom-table.js  ESP32-S3 ROM 심볼 2,223개(주소→이름, IDF v5.2.3 .ld)
 src/peripherals/lcd-cam.js   LCD_CAM 8비트 8080 + GDMA 디스크립터 체인 → 패널
 src/soc/image.js             ESP32-S3 이미지/파티션 파서

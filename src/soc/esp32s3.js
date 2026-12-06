@@ -14,56 +14,11 @@ import { VirtualWifi, VirtualBle } from '../peripherals/wireless.js';
 import { PinMap } from '../peripherals/pinmap.js';
 import { parseImage, parsePartitions, findAppPartition, classify } from './image.js';
 import { ESP32S3_ROM, ESP32S3_ROM_BY_NAME } from '../chips/esp32s3/rom-table.js';
+import { ESP32S3_CHIP, ESP32S3_MAP, ESP32S3_PERIPHERALS } from '../chips/esp32s3/profile.js';
+import { BOARDS, DEFAULT_BOARD } from '../boards/ats-mini.js';
 
-export const ESP32S3_MAP = {
-  DROM_BASE: 0x3c000000,
-  DROM_SIZE: 0x800000,
-  IROM_BASE: 0x42000000,
-  IROM_SIZE: 0x800000,
-  PSRAM_BASE: 0x3c800000, // D-bus PSRAM window (8 MB module)
-  PSRAM_IBASE: 0x42800000,
-  PSRAM_SIZE: 0x800000,
-  DRAM_BASE: 0x3fc88000,
-  DRAM_SIZE: 0x80000, // 512 KiB internal SRAM
-  IRAM_BASE: 0x40370000,
-  ROM_BASE: 0x40000000,
-  ROM_SIZE: 0x60000,
-  RTC_SLOW: 0x50000000,
-  RTC_SLOW_SIZE: 0x2000,
-  MMU_ENTRY_NUM: 512, // per bus (D-bus entries 0..511, I-bus 512..1023)
-  MMU_PAGE_SIZE: 0x10000,
-  MMU_ENTRY_INVALID: 1 << 14,
-  MMU_ENTRY_PSRAM: 1 << 15,
-  MMU_ENTRY_PAGE_MASK: 0x3fff,
-  MMU_DBUS_OFFSET: 0,
-  MMU_IBUS_OFFSET: 512,
-};
-
-const P = {
-  UART0: 0x60000000,
-  UART1: 0x60010000,
-  GPIO: 0x60004000,
-  RTC_CNTL: 0x60008000,
-  IO_MUX: 0x60009000,
-  I2C0: 0x60013000,
-  I2C1: 0x60027000,
-  SPI2: 0x60024000,
-  SPI3: 0x60025000,
-  SYSTIMER: 0x60023000,
-  TIMG0: 0x6001f000,
-  TIMG1: 0x60020000,
-  I2S0: 0x6001d000,
-  EFUSE: 0x60007000,
-  SENS: 0x60008800,
-  RTC_IO: 0x60008400,
-  SYSREG: 0x600c0000, // SYSTEM (clock/reset control)
-  INTR: 0x600c2000, // interrupt matrix
-  EXTMEM: 0x600c4000, // cache controller + MMU table
-  MMU_TABLE: 0x600c5000,
-  GDMA: 0x6003f000,
-  LCD_CAM: 0x60041000,
-  WIFI_CTRL: 0x600a0000, // virtual control block documented in README
-};
+export { ESP32S3_MAP };
+const P = ESP32S3_PERIPHERALS;
 
 /** Mask-ROM addresses (ESP32-S3, from ESP-IDF esp_rom/esp32s3/ld/*.ld). */
 export const ROM_SYMBOLS = ESP32S3_ROM;
@@ -75,12 +30,26 @@ export class ESP32S3 {
     this.flashUsed = 0;
     this.dram = new Uint8Array(ESP32S3_MAP.DRAM_SIZE);
     this.rtcSlow = new Uint8Array(ESP32S3_MAP.RTC_SLOW_SIZE);
+    // ROM data area.  The Mask ROM publishes a layout table through
+    // ets_rom_layout_p (a pointer in this area); ESP-IDF's heap init reads it to
+    // learn where the ROM has reserved DRAM.  Without it the pointer is 0 and
+    // the heap aborts on "Main I/D split line" style checks.
+    this.romData = new Uint8Array(ESP32S3_MAP.ROM_DATA_SIZE);
+    this._initRomData();
 
-    this.st7789 = new ST7789({ width: 320, height: 170 });
-    this.si4732 = new SI4732();
-    this.wifi = new VirtualWifi();
-    this.ble = new VirtualBle();
-    this.pinmap = new PinMap(opts.pinPreset || 'v4');
+    // ---- chip + board profiles ------------------------------------------
+    // The chip profile (src/chips/esp32s3/profile.js) says what the silicon
+    // is; the board profile (src/boards/*.js) says which parts are soldered
+    // around it.  This class never hard-codes a panel or a radio any more.
+    this.chip = opts.chip || ESP32S3_CHIP;
+    this.board = opts.board || BOARDS[opts.boardId] || DEFAULT_BOARD;
+    this.pinmap = new PinMap(opts.pinPreset || this.board.pinPreset || 'v4');
+    const parts = this._makeBoardParts(this.board);
+    this.display = parts.display;
+    this.st7789 = parts.display; // kept: the UI and tests name the panel
+    this.si4732 = parts.radio;
+    this.wifi = parts.wifi;
+    this.ble = parts.ble;
     this.lcdCam = this._makeLcdCam();
 
     this.uart = {
@@ -101,6 +70,9 @@ export class ESP32S3 {
     this.i2cRead = [];
     this.i2cAddr7 = 0;
     this.uartRegs = new Uint32Array(0x1000 / 4);
+    this.plainRegs = new Uint32Array(0x100000 / 4); // catch-all MMIO register bank
+    this.spiFlashRegs = new Uint32Array(0x1000 / 4); // SPI0/1 flash controller
+    this.anaRegs = new Uint32Array(0x1000 / 4);
     this.stray = new Uint32Array(0x1000 / 4);
 
     this.mmio = new Map();
@@ -120,7 +92,7 @@ export class ESP32S3 {
     this.extmemRegs[0x060 >>> 2] = 0x000003; // ICACHE_CTRL: ENABLE | SIZE_MODE
     this.sysregs = new Uint32Array(0x1000 / 4);
     this.intrRegs = new Uint32Array(0x1000 / 4);
-    this.pending = 0; // asserted CPU interrupt numbers (bit mask)
+    this.pending = [0, 0]; // asserted CPU interrupt numbers, per core (bit mask)
     this.systimer = {
       target: [0n, 0n, 0n], conf: [0, 0, 0], intEna: 0, intRaw: 0,
       unit0Load: 0n, unit1Load: 0n, baseCycles: 0,
@@ -145,6 +117,18 @@ export class ESP32S3 {
       misc: new Uint32Array(0x1000 / 4),
     };
     this.cpu = new XtensaCPU(this, opts.cpu || {});
+    // ---- second core (APP CPU) -------------------------------------------
+    // The S3 is dual core.  CPU1 is held in reset until the firmware enables
+    // its clock, pulses SYSTEM_CORE_1_CONTROL_0.RESETING and hands it a boot
+    // address through the ROM's ets_set_appcpu_boot_addr().  Both cores then
+    // run interleaved against the same bus, like the two cores on silicon.
+    this.cpu1 = new XtensaCPU(this, opts.cpu || {});
+    this.cpu1.sregs[SREG.PRID] = 0x2000; // S3 PRID: bit 13 encodes the core
+    this.cpu1.halted = true;
+    this.cpu1Started = false;
+    this.cpu1Trap = null;
+    this.appcpuBootAddr = 0;
+    this.core1Ctrl = 0;
     this.image = null;
     this.bootMode = 'idle';
     this.entry = 0;
@@ -242,6 +226,43 @@ export class ESP32S3 {
     return out;
   }
 
+  /**
+   * Instantiate the parts a board profile names.  Only the drivers the chip
+   * profile can drive are accepted here; everything else is a board error.
+   */
+  _makeBoardParts(board) {
+    const parts = (board && board.parts) || {};
+    const d = parts.display || {};
+    const r = parts.radio || {};
+    const w = parts.wireless || {};
+    let display = null;
+    if (d.driver === 'st7789') {
+      if (d.bus === 'i80' && !this.chip.caps.parallelLcd) {
+        throw new Error(`board ${board.id}: ${this.chip.id} has no parallel LCD`);
+      }
+      display = new ST7789({ width: d.width || 320, height: d.height || 170 });
+    } else if (d.driver) {
+      throw new Error(`unknown display driver: ${d.driver}`);
+    }
+    let radio = null;
+    if (r.driver === 'si4732') radio = new SI4732(r);
+    else if (r.driver) throw new Error(`unknown radio driver: ${r.driver}`);
+    return {
+      display,
+      radio,
+      wifi: w.wifi ? new VirtualWifi() : null,
+      ble: w.ble ? new VirtualBle() : null,
+    };
+  }
+
+  /** Which board/chip this SoC instance is running. */
+  profile() {
+    return {
+      chip: { id: this.chip.id, name: this.chip.name, cores: this.chip.cores },
+      board: { id: this.board.id, name: this.board.name },
+    };
+  }
+
   /** LCD_CAM + GDMA, wired to the panel and to the board's 8080 pins. */
   _makeLcdCam() {
     const l = this.pinmap.map.lcd || {};
@@ -270,8 +291,58 @@ export class ESP32S3 {
     return null;
   }
 
+  /** Total CPU cycles executed by both cores: the clock the peripherals see. */
+  get clockCycles() {
+    return (this.cpu.cycles || 0) + ((this.cpu1 && this.cpu1.cycles) || 0);
+  }
+
+  /**
+   * Start (or restart) CPU1 at the address the firmware installed through the
+   * ROM boot-address call.  Silicon jumps there with a clean register file and
+   * interrupts disabled; the entry code in the firmware raises its own stack.
+   */
+  startCpu1(addr, stackTop = 0x3fcf0000) {
+    this.cpu1.reset(addr >>> 0);
+    this.cpu1.sregs[SREG.PRID] = 0x2000;
+    this.cpu1.setAr(1, stackTop >>> 0);
+    this.cpu1.halted = false;
+    this.cpu1Started = true;
+    this.cpu1Trap = null;
+    this.note(`CPU1 released, entry 0x${(addr >>> 0).toString(16)}`);
+  }
+
+  /** Fill the ROM data area with the layout table ESP-IDF's heap code reads. */
+  _initRomData() {
+    const D = ESP32S3_MAP;
+    const layoutAddr = 0x3ff2f000;
+    const put = (addr, v) => {
+      const o = addr - D.ROM_DATA;
+      if (o < 0 || o + 4 > this.romData.length) return;
+      this.romData[o] = v & 0xff;
+      this.romData[o + 1] = (v >>> 8) & 0xff;
+      this.romData[o + 2] = (v >>> 16) & 0xff;
+      this.romData[o + 3] = (v >>> 24) & 0xff;
+    };
+    // Bit 13 of the pointer value tells usual ROM code the table is present.
+    put(0x3ff1fffc, layoutAddr); // ets_rom_layout_p
+    // ets_rom_layout_t: { dram0_stack_shared_mem_start, dram0_rtos_reserved_start, ... }
+    // The ROM's own data/stack does not live in the app's DRAM window here, so
+    // the reserved DRAM range is empty at the top of DIRAM.
+    put(layoutAddr + 0, 0x3fcf0000);
+    put(layoutAddr + 4, 0x3fcf0000);
+  }
+
   reset() {
     this.cpu.reset(0);
+    if (this.cpu1) {
+      this.cpu1.reset(0);
+      this.cpu1.sregs[SREG.PRID] = 0x2000;
+      this.cpu1.halted = true;
+    }
+    this.cpu1Started = false;
+    this.cpu1Trap = null;
+    this.appcpuBootAddr = 0;
+    this.core1Ctrl = 0;
     this.st7789 = new ST7789({ width: 320, height: 170 });
     this.lcdCam = this._makeLcdCam(); // the panel object was just replaced
     this.gpio.out = 0; this.gpio.out1 = 0; this.gpio.enable = 0; this.gpio.enable1 = 0;
@@ -294,6 +365,7 @@ export class ESP32S3 {
     if (addr >= M.PSRAM_IBASE && addr < M.PSRAM_IBASE + M.PSRAM_SIZE) return this._flashRead(addr, M.IROM_BASE, true);
     if (addr >= M.ROM_BASE && addr < M.ROM_BASE + M.ROM_SIZE) return 0; // ROM code is HLE'd, data reads return 0
     if (addr >= M.RTC_SLOW && addr < M.RTC_SLOW + M.RTC_SLOW_SIZE) return this.rtcSlow[addr - M.RTC_SLOW];
+    if (addr >= M.ROM_DATA && addr < M.ROM_DATA + M.ROM_DATA_SIZE) return this.romData[addr - M.ROM_DATA];
     if (addr >= 0x60000000 && addr < 0x60100000) return this._mmioRead(addr) & 0xff;
     this.stats.unmappedReads++;
     return 0;
@@ -322,8 +394,8 @@ export class ESP32S3 {
     if (addr >= M.PSRAM_IBASE && addr < M.PSRAM_IBASE + M.PSRAM_SIZE) { this._psramWrite(addr, v, true); return; }
     if (addr >= M.RTC_SLOW && addr < M.RTC_SLOW + M.RTC_SLOW_SIZE) { this.rtcSlow[addr - M.RTC_SLOW] = v; return; }
     if (addr >= 0x60000000 && addr < 0x60100000) { this._mmioWrite(addr, v, 0xff); return; }
-    if (addr >= M.DROM_BASE && addr < M.DROM_BASE + M.DROM_SIZE) return; // flash window is read-only
-    if (addr >= M.IROM_BASE && addr < M.IROM_BASE + M.IROM_SIZE) return;
+    if (addr >= M.DROM_BASE && addr < M.DROM_BASE + M.DROM_SIZE) { this._flashWrite(addr, M.DROM_BASE, false, v); return; }
+    if (addr >= M.IROM_BASE && addr < M.IROM_BASE + M.IROM_SIZE) { this._flashWrite(addr, M.IROM_BASE, true, v); return; }
     this.stats.unmappedWrites++;
   }
 
@@ -429,6 +501,23 @@ export class ESP32S3 {
     if (paddr < p.length) p[paddr] = v & 0xff;
   }
 
+  /**
+   * Store into a cached window (DROM 0x3C000000 / IROM 0x42000000).  PSRAM is
+   * mapped into these same windows (esp_mmu_map with MMU_TARGET_PSRAM), so a
+   * page whose MMU entry carries the PSRAM bit is writable RAM, while a flash
+   * page stays read-only.
+   */
+  _flashWrite(addr, base, ibus, v) {
+    const M = ESP32S3_MAP;
+    const idx = (ibus ? M.MMU_IBUS_OFFSET : M.MMU_DBUS_OFFSET) + ((addr - base) >> 16);
+    const entry = this.mmuTable[idx] >>> 0;
+    if (entry & M.MMU_ENTRY_INVALID) return;
+    if (!(entry & M.MMU_ENTRY_PSRAM)) return; // flash window is read-only
+    const p = this._psramView();
+    const paddr = ((entry & M.MMU_ENTRY_PAGE_MASK) * M.MMU_PAGE_SIZE) + (addr & 0xffff);
+    if (paddr < p.length) p[paddr] = v & 0xff;
+  }
+
   // =====================  MMIO dispatch  ==============================
   _installMmio() {
     this.mmio.set(P.UART0 >>> 12, {
@@ -439,6 +528,25 @@ export class ESP32S3 {
       read: (o) => this._uartRead(1, o),
       write: (o, v) => this._uartWrite(1, o, v),
     });
+    // ---- SPI0/1 (0x60002000/0x60003000): the flash command engine ----------
+    // Flash is memory mapped through the MMU here, so a command issued through
+    // SPI_MEM_CMD completes at once: the USR bit (bit 18) reads back cleared,
+    // which is what the driver polls for.
+    for (const base of [P.SPI1, P.SPI0]) {
+      this.mmio.set(base >>> 12, {
+        read: (o) => {
+          const v = this.spiFlashRegs[o >>> 2] >>> 0;
+          return (o === 0x000 ? (v & ~(1 << 18)) : v) >>> 0;
+        },
+        write: (o, v) => {
+          this.spiFlashRegs[o >>> 2] = v >>> 0;
+          if (o === 0x000 && (v & (1 << 18))) {
+            // command "executes" instantly; drop the trigger bit
+            this.spiFlashRegs[0] = (v & ~(1 << 18)) >>> 0;
+          }
+        },
+      });
+    }
     this.mmio.set(P.GPIO >>> 12, {
       read: (o) => this._gpioRead(o),
       write: (o, v) => this._gpioWrite(o, v),
@@ -475,11 +583,23 @@ export class ESP32S3 {
     }
     this.mmio.set(P.SYSREG >>> 12, {
       read: (o) => this._sysregRead(o),
-      write: (o, v) => { this.sysregs[o >>> 2] = v >>> 0; },
+      write: (o, v) => this._sysregWrite(o, v),
     });
     this.mmio.set(P.INTR >>> 12, {
       read: (o) => this._intrRead(o),
       write: (o, v) => { this.intrRegs[o >>> 2] = v >>> 0; },
+    });
+    // I2C_ANA_MST (0x6000E000): the analog I2C master used to program the PHY
+    // and BBPLL.  There is no radio behind it here, so a command is complete as
+    // soon as it is issued: the command word reads back idle (bit 26 set, BUSY
+    // clear) and the status bits of the configuration registers read "ready".
+    this.mmio.set(P.I2C_ANA_MST >>> 12, {
+      read: (o) => {
+        const v = this.anaRegs[(o >>> 2) & 0xff] >>> 0;
+        if (o === 0x000) return ((v & ~(1 << 25)) | (1 << 26)) >>> 0;
+        return (v | (1 << 24)) >>> 0; // done/ready bits stay asserted
+      },
+      write: (o, v) => { this.anaRegs[(o >>> 2) & 0xff] = v >>> 0; },
     });
     // tolerated register blocks (timers, RTC, IO_MUX, I2S, SPI3, I2C1, systimer)
     // RTC_CNTL: RTC time counters, clock/power config, scratch registers.
@@ -516,8 +636,9 @@ export class ESP32S3 {
   _mmioRead(addr) {
     const blk = this.mmio.get(addr >>> 12);
     if (!blk) {
-      this.stats.unmappedReads++;
-      return 0;
+      // Unmodelled block: behave like a bank of plain 32-bit config registers
+      // (writes read back).  Status-only registers read 0 until modelled.
+      return this.plainRegs[(addr - 0x60000000) >>> 2] >>> 0;
     }
     return blk.read(addr & 0xfff) >>> 0;
   }
@@ -525,7 +646,16 @@ export class ESP32S3 {
   _mmioWrite(addr, v, mask) {
     const blk = this.mmio.get(addr >>> 12);
     if (!blk) {
-      this.stats.unmappedWrites++;
+      const i = (addr - 0x60000000) >>> 2;
+      if (i >= 0 && i < this.plainRegs.length) {
+        if (mask === 0xff) {
+          // byte write: merge into the 32-bit register like the bus does
+          const shift = (addr & 3) * 8;
+          this.plainRegs[i] = ((this.plainRegs[i] & ~(0xff << shift)) | ((v & 0xff) << shift)) >>> 0;
+        } else {
+          this.plainRegs[i] = v >>> 0;
+        }
+      }
       return;
     }
     this.stats.mmioWrites++;
@@ -807,7 +937,24 @@ export class ESP32S3 {
 
   // =====================  SYSTEM (clock / reset control)  =============
   _sysregRead(o) {
+    if (o === 0x000) return this.core1Ctrl >>> 0;
     return this.sysregs[o >>> 2] >>> 0;
+  }
+
+  _sysregWrite(o, v) {
+    v >>>= 0;
+    this.sysregs[o >>> 2] = v;
+    if (o === 0x000) {
+      // SYSTEM_CORE_1_CONTROL_0: bit0 RUNSTALL, bit1 CLKGATE_EN, bit2 RESETING.
+      // The kernel of the release is the 1->0 edge of RESETING with the core
+      // clock on: that is the moment CPU1 starts fetching at its boot address.
+      const prev = this.core1Ctrl >>> 0;
+      this.core1Ctrl = v;
+      const started = ((prev & 0x4) !== 0) && ((v & 0x4) === 0) && (v & 0x2) !== 0;
+      if (started && !this.cpu1Started && this.appcpuBootAddr) {
+        this.startCpu1(this.appcpuBootAddr);
+      }
+    }
   }
 
   // =====================  interrupt matrix  ===========================
@@ -820,7 +967,7 @@ export class ESP32S3 {
   systimerCount(unit) {
     const st = this.systimer;
     const base = unit === 0 ? st.unit0Load : st.unit1Load;
-    const ticks = BigInt(Math.floor(this.cpu.cycles / 5)); // ~16 MHz at 80 MHz
+    const ticks = BigInt(Math.floor(this.clockCycles / 5)); // ~16 MHz at 80 MHz
     return (base + ticks) & 0xffffffffffffn;
   }
 
@@ -885,9 +1032,15 @@ export class ESP32S3 {
   }
 
   raisePeripheral(regOffset) {
-    const n = this.mappedIntr(regOffset);
-    if (n < 0) return;
-    this.pending |= (1 << n) >>> 0;
+    // The interrupt matrix has one row per core (core 1 sits 0x800 higher), so
+    // a source reaches the core whose row maps it to a valid interrupt number.
+    for (let core = 0; core < 2; core++) {
+      const o = regOffset + core * 0x800;
+      const reg = this.intrRegs[o >>> 2] >>> 0;
+      const n = reg & 0x1f;
+      if (reg === 0 || n >= 32) continue;
+      this.pending[core] = (this.pending[core] | ((1 << n) >>> 0)) >>> 0;
+    }
   }
 
   _refreshInterrupts() {
@@ -906,12 +1059,20 @@ export class ESP32S3 {
     st.intRaw &= st.intEna | 7; // keep asserted while enabled
   }
 
-  interruptPending() {
-    return (this.pending & this.cpu.sregs[SREG.INTENABLE]) >>> 0;
+  interruptPending(cpu) {
+    const core = this.coreOf(cpu);
+    return (this.pending[core] & cpu.sregs[SREG.INTENABLE]) >>> 0;
   }
 
-  clearInterrupts(mask) {
-    this.pending &= ~mask;
+  /** 0 for CPU0, 1 for CPU1. */
+  coreOf(cpu) {
+    return cpu === this.cpu1 ? 1 : 0;
+  }
+
+  clearInterrupts(mask, cpu) {
+    const core = this.coreOf(cpu || this.cpu);
+    mask >>>= 0;
+    this.pending[core] &= ~mask; this.pending[core] >>>= 0;
     // clear the peripheral raw bits that came from the systimer/timer groups
     const st = this.systimer;
     for (let i = 0; i < 3; i++) {
@@ -928,8 +1089,9 @@ export class ESP32S3 {
 
   checkInterrupts(cpu) {
     if (this.opts.noIrq) return null;
+    if (cpu === this.cpu1 && (this.cpu1.halted || !this.cpu1Started)) return null;
     this._refreshInterrupts();
-    const mask = this.pending & (cpu.sregs[SREG.INTENABLE] >>> 0);
+    const mask = (this.pending[this.coreOf(cpu)] & (cpu.sregs[SREG.INTENABLE] >>> 0)) >>> 0;
     if (!mask) return null;
     const ps = cpu.sregs[SREG.PS] >>> 0;
     if ((ps & 0xf) !== 0 || (ps & PS_EXCM)) return null;
@@ -941,7 +1103,7 @@ export class ESP32S3 {
   // =====================  RTC_CNTL  ====================================
   /** RTC slow clock (150 kHz nominal) count since reset, 48 bits. */
   rtcSlowCount() {
-    const ticks = Math.floor((this.cpu.cycles * 3) / 1600); // 150 kHz at 80 MHz
+    const ticks = Math.floor((this.clockCycles * 3) / 1600); // 150 kHz at 80 MHz
     return this.rtcEpoch + ticks;
   }
 
@@ -1014,20 +1176,20 @@ export class ESP32S3 {
     const t = this.timg;
     v >>>= 0;
     switch (o) {
-      case 0x00: t.t0config = v; t.t0base = this._timgCounter(0); t.t0baseCycles = this.cpu.cycles; break;
+      case 0x00: t.t0config = v; t.t0base = this._timgCounter(0); t.t0baseCycles = this.clockCycles; break;
       case 0x0c: break;                              // T0UPDATE: latch (we read live)
       case 0x10: t.t0alarmLo = v; break;
       case 0x14: t.t0alarmHi = v; break;
-      case 0x18: t.t0loadLo = v; t.t0counter = v; t.t0base = 0; t.t0baseCycles = this.cpu.cycles; break;
+      case 0x18: t.t0loadLo = v; t.t0counter = v; t.t0base = 0; t.t0baseCycles = this.clockCycles; break;
       case 0x1c: t.t0loadHi = v; break;
-      case 0x20: t.t0counter = t.t0loadLo >>> 0; t.t0base = 0; t.t0baseCycles = this.cpu.cycles; break;
-      case 0x24: t.t1config = v; t.t1base = this._timgCounter(1); t.t1baseCycles = this.cpu.cycles; break;
+      case 0x20: t.t0counter = t.t0loadLo >>> 0; t.t0base = 0; t.t0baseCycles = this.clockCycles; break;
+      case 0x24: t.t1config = v; t.t1base = this._timgCounter(1); t.t1baseCycles = this.clockCycles; break;
       case 0x30: break;
       case 0x34: t.t1alarmLo = v; break;
       case 0x38: t.t1alarmHi = v; break;
-      case 0x3c: t.t1loadLo = v; t.t1counter = v; t.t1base = 0; t.t1baseCycles = this.cpu.cycles; break;
+      case 0x3c: t.t1loadLo = v; t.t1counter = v; t.t1base = 0; t.t1baseCycles = this.clockCycles; break;
       case 0x40: t.t1loadHi = v; break;
-      case 0x44: t.t1counter = t.t1loadLo >>> 0; t.t1base = 0; t.t1baseCycles = this.cpu.cycles; break;
+      case 0x44: t.t1counter = t.t1loadLo >>> 0; t.t1base = 0; t.t1baseCycles = this.clockCycles; break;
       case 0x68: {
         t.rtcCaliCfg = v;
         const start = (v & 0x80000000) !== 0 || (v & (1 << 16)); // START or START_CYCLING
@@ -1077,7 +1239,7 @@ export class ESP32S3 {
     // APB clock (80 MHz) divided by DIVIDER (bits 28:13).
     const div = ((cfg >>> 13) & 0xffff) || 1;
     const startCycles = (ch === 0 ? (t.t0baseCycles ?? 0) : (t.t1baseCycles ?? 0));
-    const ticks = Math.floor((this.cpu.cycles - startCycles) * 80 / div); // 80 MHz APB
+    const ticks = Math.floor((this.clockCycles - startCycles) * 80 / div); // 80 MHz APB
     return (base + ticks) >>> 0;
   }
 
@@ -1097,7 +1259,31 @@ export class ESP32S3 {
     this.romStubs.set(0x40000654, (cpu) => { this.uartTx(cpu.ar(2) & 0xff); return 0; }); // uart_tx_one_char2
     this.romStubs.set(0x40000660, () => 0); // uart_rx_one_char
     this.romStubs.set(0x4000066c, () => 0); // uart_rx_one_char_block
-    this.romStubs.set(0x40000600, () => 0); // ets_delay_us
+    this.romStubs.set(0x40000600, (cpu) => { // ets_delay_us
+      // Time has to move for the delay loops the boot code spins in: the
+      // system timer and the RTC counters are derived from the CPU clock.
+      const us = cpu.ar(2) >>> 0;
+      if (us) cpu.cycles += Math.min(us, 100000) * this.cpuFreqMHz();
+      return 0;
+    });
+    this.romStubs.set(0x40000720, (cpu) => { // ets_set_appcpu_boot_addr
+      this.appcpuBootAddr = cpu.ar(2) >>> 0;
+      // The firmware may install the boot address before or after it releases
+      // the core from reset; whichever comes second starts CPU1.
+      if (this.appcpuBootAddr && !this.cpu1Started && (this.core1Ctrl & 0x2) && !(this.core1Ctrl & 0x4)) {
+        this.startCpu1(this.appcpuBootAddr);
+      }
+      return 0;
+    });
+    this.romStubs.set(0x40001b54, (cpu) => { // intr_matrix_set(core, source, intr_num)
+      // One matrix row per source per core; core 1's rows start 0x800 in.
+      const core = cpu.ar(2) >>> 0;
+      const source = cpu.ar(3) >>> 0;
+      const num = cpu.ar(4) >>> 0;
+      const off = (source * 4 + (core ? 0x800 : 0)) >>> 0;
+      if (off < 0x1000) this.intrRegs[off >>> 2] = num & 0x1f;
+      return 0;
+    });
     this.romStubs.set(0x4000186c, () => 0); // Cache_Disable_ICache
     this.romStubs.set(0x40001878, () => 0); // Cache_Enable_ICache
     this.romStubs.set(0x40001884, () => 0); // Cache_Disable_DCache
@@ -1364,7 +1550,7 @@ export class ESP32S3 {
       this.write32(p, s);
       return (s >>> 16) & 0x7fff;
     });
-    this.romStubs.set(0x40001488, () => 0); // qsort (rarely used in boot path)
+    this.romStubs.set(0x40001488, (cpu) => this._stubQsort(cpu)); // qsort
     this.str2 = str2;
     this._installLibgccStubs();
     this._installRegi2cStubs();
@@ -1553,6 +1739,61 @@ export class ESP32S3 {
     return addr;
   }
 
+  /**
+   * Call a guest function from inside an HLE stub (a callback the ROM would
+   * have made the CPU run itself, e.g. the qsort comparator).  The caller's
+   * architectural state is saved and restored around the call; execution stops
+   * when control returns to a sentinel address.
+   */
+  callGuest(addr, args = [], maxInsns = 400000) {
+    const cpu = this.cpu;
+    const SENTINEL = 0x4005fff0;
+    const saved = {
+      pc: cpu.pc, wb: cpu.wb, ws: cpu.ws,
+      sregs: cpu.sregs.slice(), regs: cpu.regs.slice(),
+    };
+    cpu.call(2, addr >>> 0, SENTINEL);
+    // Windowed ABI: the callee's a2..a7 are the caller's a10..a15, and the
+    // return value comes back in the same place (a10 of this frame).
+    for (let i = 0; i < args.length; i++) cpu.setAr(10 + i, args[i] >>> 0);
+    let n = 0;
+    let result = 0;
+    try {
+      while (cpu.pc !== SENTINEL && n < maxInsns) { cpu.step(); n++; }
+      result = cpu.ar(10) | 0;
+    } finally {
+      cpu.pc = saved.pc; cpu.wb = saved.wb; cpu.ws = saved.ws;
+      cpu.sregs.set(saved.sregs);
+      cpu.regs = saved.regs;
+    }
+    return result;
+  }
+
+  /** qsort(base, nmemb, size, cmp) with the comparator run on the emulated CPU. */
+  _stubQsort(cpu) {
+    const base = cpu.ar(2) >>> 0;
+    const nmemb = cpu.ar(3) >>> 0;
+    const size = cpu.ar(4) >>> 0;
+    const cmp = cpu.ar(5) >>> 0;
+    if (nmemb < 2 || size === 0) return undefined;
+    const addrOf = (i) => (base + i * size) >>> 0;
+    const swap = (i, j) => {
+      const a = addrOf(i), b = addrOf(j);
+      const tmp = [];
+      for (let k = 0; k < size; k++) tmp.push(this.read8(a + k));
+      for (let k = 0; k < size; k++) this.write8(a + k, this.read8(b + k));
+      for (let k = 0; k < size; k++) this.write8(b + k, tmp[k]);
+    };
+    // Insertion sort: stable and cheap for the small tables the boot path sorts.
+    for (let i = 1; i < nmemb; i++) {
+      let j = i;
+      while (j > 0 && this.callGuest(cmp, [addrOf(j - 1), addrOf(j)]) > 0) {
+        swap(j - 1, j);
+        j--;
+      }
+    }
+    return undefined;
+  }
   /** call a ROM stub by address with positional args (a2..a5) */
   callStub(addr, args) {
     const cpu = this.cpu;
@@ -1618,8 +1859,36 @@ export class ESP32S3 {
     return this.cpu.run(n);
   }
 
+  /**
+   * Run both cores interleaved.  CPU1 only exists once the firmware released
+   * it; until then this is CPU0 alone.  A trap on CPU1 is recorded (it is a gap
+   * in the model, not a reason to abort CPU0's boot) — CPU0's traps still throw.
+   */
   run(maxInsns = 1_000_000) {
-    return this.cpu.run(maxInsns);
+    const c0 = this.cpu;
+    const c1 = this.cpu1;
+    if (!c1) return c0.run(maxInsns);
+    let done = 0;
+    const quantum = 64;
+    let idleCpu0 = 0;
+    while (done < maxInsns) {
+      const slice = Math.min(quantum, maxInsns - done);
+      const a = c0.halted ? 0 : c0.run(slice);
+      done += a;
+      if (c0.halted) idleCpu0 = 1;
+      if (!c1.halted) {
+        try {
+          done += c1.run(Math.min(quantum, maxInsns - done));
+        } catch (e) {
+          c1.halted = true;
+          this.cpu1Trap = e.message || String(e);
+          this.note(`CPU1 stopped: ${this.cpu1Trap}`);
+        }
+      } else if (idleCpu0) {
+        break;
+      }
+    }
+    return done;
   }
 
   state() {
