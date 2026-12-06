@@ -58,6 +58,7 @@ python3 -m http.server 8000
 node tests/unit-encoding.mjs          # 명령어 인코딩/디코딩 188건
 node tests/boot-test.mjs              # 내장 샘플 부팅 (이미지→UART→LCD→SI4732)
 node tests/boot-test.mjs path/to/app.bin   # 실제 펌웨어 로드/실행 리포팅(선택)
+node tests/ui-smoke.mjs               # DOM 셰임으로 index.html UI 배선 검사
 ```
 
 `boot-test`가 확인하는 것:
@@ -90,7 +91,7 @@ src/peripherals/audio.js     Web Audio 합성(방송/CW/RTTY/SSTV/MP3)
 src/tools/asm.js             미니 Xtensa 어셈블러(샘플 펌웨어 생성용)
 src/tools/firmware-gen.js    내장 샘플 .bin 생성기
 src/tools/splash.js          샘플 부팅 화면 렌더러(호스트 측)
-tests/…                      인코딩 코퍼스 + 부팅 테스트
+tests/…                      인코딩 코퍼스 + 부팅 테스트 + UI 스모크
 tools/frame-dump.mjs         프레임버퍼 → PPM
 ```
 
