@@ -1,4 +1,4 @@
-# ATS-Mini Web Emulator — stage 4
+# ATS-Mini Web Emulator — stage 5
 
 ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터입니다.
 순수 ES Modules + Canvas + Web Audio로만 되어 있어 **빌드 도구가 필요 없습니다.**
@@ -9,7 +9,8 @@ ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터�
 - 1단계: 부팅(이미지 로드) · CPU · 메모리/플래시 MMU · UART0 · ST7789 · 가상 SI4732 · 가상 Wi-Fi/BLE · 커스텀 핀맵
 - 2단계: MAP/디코더 정합성 · 실제 MMU 테이블/캐시 컨트롤러(EXTMEM) · RTC/TIMG0/SYSTIMER · 인터럽트 디스패치 · V4 실기 핀맵 · 실기 `.bin` 부팅 트레이스
 - 3단계: 윈도우 레지스터 모델 교체 · 디코더 정정(MOVI.N/SLLI/SRLI) · ROM libgcc(64비트 연산)·regi2c·OPI 플래시 실행기 스텁 · RTC 슬로우시계/타임 레지스터 · TIMG 실레지스터 맵 · `LCD_CAM`(0x60041000) 8비트 8080 병렬 LCD + `GDMA`(0x6003F000) 디스크립터 체인
-- 4단계(이번 작업): **`SALT/SALTU` 실명령 구현(비교 명령) · PSRAM MMU 매핑·메모리 테스트 통과 · 듀얼 코어(CPU1 부팅·APP CPU 해제·코어별 인터럽트) · ROM 데이터 영역(`ets_rom_layout_p`) · `qsort`(게스트 콜백) · SPI0/1 플래시 명령 엔진 · I2C_ANA_MST · 미모델 MMIO 일반 레지스터 뱅크 · 칩/보드 프로필 분리**
+- 4단계: **`SALT/SALTU` 실명령 구현(비교 명령) · PSRAM MMU 매핑·메모리 테스트 통과 · 듀얼 코어(CPU1 부팅·APP CPU 해제·코어별 인터럽트) · ROM 데이터 영역(`ets_rom_layout_p`) · `qsort`(게스트 콜백) · SPI0/1 플래시 명령 엔진 · I2C_ANA_MST · 미모델 MMIO 일반 레지스터 뱅크 · 칩/보드 프로필 분리**
+- 5단계(이번 작업): **멀티 슬롯 플래셔(부트로더 `0x0`·파티션 `0x8000`·앱 자동 오프셋·추가 데이터) + 2차 부트로더/앱 직부팅 선택 · ◀ OK ▶ LONG 4버튼 조작부 · `SSAI` 즉치 디코드 수정 · `SYSTIMER` UNIT_OP 핸드셰이크와 VALUE_LO/HI 순서 · `SALT`(op2=7) 인코딩 · SPI_MEM USR 플래시 읽기 엔진 — 그 결과 `heap_caps_init`을 완전히 통과**
 
 ![부팅 화면](docs/screenshot.png)
 
@@ -28,12 +29,23 @@ python3 -m http.server 8000
 ### 만든 사람이 쓰는 방법
 
 1. **.bin 올리기** — 기기 아래 영역에 `.bin`을 끌어다 놓거나 `파일 선택`.
-   - `merged` 이미지(부트로더 `0x0` + 파티션 테이블 `0x8000` + 앱)는 자동으로 파티션 테이블을 읽어 `factory`/`ota_0` 앱을 찾습니다.
-   - 앱 이미지만 있으면 그대로 로드됩니다(오프셋 지정 가능).
-2. **엔코더** — 드래그/휠/방향키로 회전(가상 SI4732 주파수 ±0.1 MHz + GPIO A/B 펄스), 클릭은 음소거, 길게 누르면 리셋.
+   - `merged` 이미지(부트로더 `0x0` + 파티션 테이블 `0x8000` + 앱)는 자동으로 파티션 테이블을 읽어 앱 파티션(`factory`/`ota_0`)을 찾습니다.
+   - 앱 이미지만 있으면 그대로 앱 슬롯으로 들어갑니다(오프셋 지정 가능).
+2. **가상 플래시 · 멀티 슬롯** — 실기 플래셔처럼 **부트로더 / 파티션 테이블 / 앱 / 추가 데이터(StringFS·NVS 등)** 를 각각 골라 16 MB 가상 플래시에 굽고 부팅합니다.
+   - `플래시 후 부팅`을 누르면 슬롯이 `0x0` · `0x8000` · (파티션 테이블 기준) 앱 오프셋에 기록되고, 플래시 맵이 비율로 표시됩니다.
+   - 부팅 방식 3가지: **자동**(부트로더가 있으면 부트로더부터) · **앱 직부팅**(부트로더가 만들어 두는 MMU/세그먼트 상태를 시드하고 앱 entry로 점프) · **2차 부트로더부터**(플래시 `0x0`의 부트로더를 RAM에 적재해 실제 부트로더 코드를 실행).
+3. **◀ OK ▶ LONG** — 로터리 엔코더 대신 4버튼입니다. ◀/▶ 는 ENC_A/ENC_B 쿼드러처 1스텝, OK는 ENC_SW 90 ms, LONG은 800 ms 로우 유지입니다. 키보드 ← → Enter L 도 같은 동작입니다.
 3. **오디오 소스** — FM 방송 / CW / RTTY / SSTV / MP3 중 선택(Web Audio 합성). MP3는 로컬 파일을 고릅니다.
 4. **가상 무선** — Wi-Fi 켬/끔·스캔·연결, BLE 켬/끔·광고. 상태는 CPU와 무관한 가상 상태 머신입니다(아래 한계 참고).
 5. **커스텀 핀맵 · 블록2** — LCD/I2C/엔코더/오디오(ADC GPIO11 또는 I2S 12·13·14) 핀을 바꾸고 저장하면 가상 주변장치가 그 핀을 따라갑니다(localStorage).
+
+## 1-1. 문서
+
+| 문서 | 내용 |
+|---|---|
+| [`docs/architecture.md`](docs/architecture.md) | 층 구조(칩/보드/SoC/CPU/주변장치), 부팅 경로 2가지, 메모리·MMU·SPI 플래시 경로, 시간·인터럽트 |
+| [`docs/chip-board-guide.md`](docs/chip-board-guide.md) | 새 보드/새 칩 추가하는 법, 프로필 계약, 주변장치 모델 추가, 디버깅 팁 |
+| [`docs/flashing.md`](docs/flashing.md) | 부트로더·파티션·앱 멀티 슬롯 플래싱, 오프셋, merged 자동 인식, API, 부팅 경로별 동작 |
 
 ## 2. 지금 실제로 되는 것
 
@@ -56,6 +68,41 @@ python3 -m http.server 8000
 |---|---|---|---|
 | `ats-mini-recovery-4.3.6.bin` (1,358,352 B, entry `0x40375DB0`) | 819 명령 | 13,184 명령 | **20,530 명령**(CPU1 포함), UART 출력 전 abort — 이 이미지는 PSRAM 없이 빌드되어 부팅 경로가 다릅니다 |
 | `GNBD_miniradio_1.2.33_app.bin` (1,775,152 B, entry `0x4037560C`) | 825 명령 | 13,615 명령 | **CPU0 4,219,853 + CPU1 4,205,504 명령**, UART **1,398 B** |
+
+### 5단계: 멀티 슬롯 플래싱과 `heap_init` 돌파
+
+실기 `GNBD_miniradio_1.2.33_app.bin`(ESP-IDF **v5.5.5**, miniradio `testb`)을 **앱 직부팅**으로 실행했을 때 5단계에서 도달한 곳:
+
+```
+I (26) heap_init: Initializing. RAM available for dynamic allocation:
+I (26) heap_init: At 3FCC2EE8 len 26828 (0 KiB):      ← 내부 DRAM 154 KB
+I (26) heap_init: At 3FCE9710 len 68F0 (0 KiB):       ← 내부 DRAM 26 KB
+I (26) heap_init: At 3FCF0000 len 8000 (0 KiB):       ← 내부 DRAM 32 KB
+I (26) heap_init: At 600FE060 len 1F88 (0 KiB):       ← RTC fast RAM 8 KB
+```
+
+- CPU0 **4,233,988** + CPU1 **4,219,648** 명령 (4단계 8,425,357과 비교해 같은 깊이까지 **정지 없이** 지나간 뒤, 다음 단계에서 멈춤), UART **1,595 B**
+- 4단계에서 `multi_heap_register()` abort로 막혔던 **힙 초기화 4개 영역이 전부 등록**되고 `heap_caps_init()`이 끝까지 실행됩니다.
+- 지금 멈춘 곳: **PSRAM 힙**을 쓰는 첫 큰 할당에서 TLSF 내부 검사(`tlsf_control_functions.h: insert_free_block` — `current && "free list cannot have a null entry"`)가 실패하고, 그 메시지를 newlib `printf`로 찍으려다 stdio 락 → `malloc` → 아직 없는 힙 순서로 `abort()` 됩니다. `app_main`·SI4732·LCD·엔코더는 **아직 검증 전**(패널 0픽셀)입니다.
+
+5단계에서 뚫은 것:
+
+1. **`SSAI` 즉치** — `SAR` 값을 레지스터에서 읽어 만들던 버그. 실제 인코딩은 `imm = s | (t << 4)`(비트 11:8, 7:4)입니다. TLSF의 `1 << (fl_index_max)` 계산이 1로 나와 모든 힙 등록이 "Memory size must be between 20 and 1 bytes"로 튕기고 있었고, 그 오류 메시지를 찍는 `printf`가 stdio 락을 만들다 abort를 냈습니다(4단계의 "multi_heap_register panic"의 실제 정체).
+2. **`SYSTIMER` UNIT_OP 핸드셰이크** — 로드 값을 쓰고 `UNITn_OP.UPDATE`(비트 30)를 세우면 하드웨어가 `UNITn_OP.VALUE_VALID`(비트 29)를 세웁니다. 모델이 0만 돌려줘 부팅이 그 폴링에서 영원히 멈췄습니다.
+3. **`SYSTIMER` VALUE_LO/HI 순서** — `0x40=LO`, `0x44=HI`인데 반대로 모델링해 64비트 카운터 안정화 루프가 끝나지 않았습니다.
+4. **`SALT` 인코딩** — `SALT`은 `op2=7`인데 `op2=4`로만 디코드해 `ILLEGAL`로 멈췄습니다(`SALTU`는 `op2=6`). `r = (s < t)`(부호 비교)로 고쳤습니다.
+5. **SPI_MEM USR 플래시 읽기** — 부트로더/ROM은 MMU 매핑 전에 USR 명령 엔진으로 플래시를 읽습니다. 이제 `USER2[7:0]`(명령) · `ADDR` · `MISO_DLEN`을 보고 가상 플래시에서 읽어 `W0..W15`에 넣습니다(JEDEC ID `0x9F`는 Winbond 16 MB, 그 밖의 읽기 명령은 플래시 내용).
+6. **멀티 슬롯 플래셔** — `ESP32S3.loadFlashSlots()`가 부트로더/파티션/앱/추가 데이터를 각 슬롯에 쓰고, 부팅 경로(2차 부트로더 ↔ 앱 직부팅)를 고릅니다. UI·테스트·문서까지 함께 들어갔습니다.
+
+### 2차 부트로더부터 부팅 (실기 부트로더 실행)
+
+`bm/ats-mini-bootloader-v4.bin`(20,000 B, entry `0x403C88B8`)을 `0x0`, 파티션 테이블을 `0x8000`, 앱을 `0x10000`에 굽고 **2차 부트로더부터** 부팅하면 실제 부트로더 코드가 실행됩니다(3,000,000 명령 예산 소진, UART 55 B):
+
+```
+E (0) boot_comm: mismatch chip ID, expected 9, found 0
+```
+
+즉 부트로더는 RAM에 올라와 실행되고 플래시 탐지(JEDEC ID `0x9F` → SFDP `0x5A`)까지 하지만, **칩 ID를 읽는 지점의 모델이 비어 있어**(EFUSE/ROM 쪽) 여기서 막힙니다. 앱 직부팅 경로는 이 단계를 건너뛰므로 위의 5단계 결과를 냅니다.
 
 4단계에서 실기 `GNBD_miniradio_1.2.33_app.bin`(ESP-IDF **v5.5.5**, miniradio `testb`)이 실제로 도달한 곳:
 
@@ -118,8 +165,9 @@ I (0) esp_psram: Speed: 80MHz
 
 아직 막는 것(다음 단계):
 
-- **`multi_heap_register()` abort** — `heap_caps_init()`이 DRAM 영역(`0x3FCC2EE8`, `0x26828` B)을 등록할 때 멀티힙 내부에서 `abort()`가 호출됩니다(출력된 PC 값이 깨져 나와 호출 지점 추적 중). 이 지점을 지나야 `app_main`과 그 뒤의 앱 초기화(NVS·I2C·LCD)가 실행됩니다.
-- 그 뒤: NVS 읽기, SI4732 I2C 초기화, ST7789 `LCD_CAM` 화면 출력, 로터리 엔코더 입력 루프, FreeRTOS 태스크 전환, Wi-Fi/BLE.
+- **PSRAM 힙의 TLSF 검사 실패** — 8 MB PSRAM 힙(`tlsf` 제어 블록 `0x3C1A0014`)에 거의 힙 전체 크기의 블록(≈`0x7FF6FC`)을 넣는 첫 할당에서 `insert_free_block`의 free-list 검사가 실패하고, 그 오류를 newlib `printf`로 찍으려다 stdio 락이 `malloc`을 부르고 abort로 이어집니다. 다음 후보: PSRAM 힙 크기/경계(마지막 64 KB 페이지)와 `mapping_insert`의 `fl/sl` 계산.
+- **2차 부트로더의 칩 ID 읽기** — 부트로더는 실행되지만 EFUSE/ROM 쪽 칩 ID 소스가 비어 `boot_comm: mismatch chip ID, expected 9, found 0`으로 정지합니다.
+- 그 뒤: NVS 읽기, SI4732 I2C 초기화, ST7789 `LCD_CAM` 화면 출력, ◀▶/OK/LONG 입력 루프, FreeRTOS 태스크 전환, Wi-Fi/BLE.
 
 ## 3. 검증
 
@@ -127,9 +175,13 @@ I (0) esp_psram: Speed: 80MHz
 node tests/unit-encoding.mjs          # 명령어 인코딩/디코딩 202건
 node tests/boot-test.mjs              # 내장 샘플 부팅 (이미지→UART→LCD→SI4732)
 node tests/lcd-i80-test.mjs           # LCD_CAM + GDMA 8비트 병렬 LCD (샘플 스트립)
-node tests/ui-smoke.mjs               # DOM 셰임으로 index.html UI 배선 검사
+node tests/multi-slot.mjs [app.bin] [partitions.bin] [bootloader.bin]
+                                      # 멀티 슬롯 플래시 배치·부팅 경로·머지 이미지 자동 인식
+node tests/ui-smoke.mjs               # DOM 셰임으로 index.html UI 배선 검사(◀ OK ▶ LONG 포함)
 node tests/real-firmware-boot.mjs path/to/app.bin [maxInsns]
                                       # 실기 .bin 실행 트레이스(도달 범위·정지 지점·UART·ROM 호출)
+node tests/real-firmware-boot.mjs --slots bootloader.bin partitions.bin app.bin [maxInsns]
+                                      # 슬롯 3개를 구워 2차 부트로더부터 실행
 ```
 
 `boot-test`가 확인하는 것:

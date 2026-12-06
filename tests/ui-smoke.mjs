@@ -83,7 +83,14 @@ globalThis.localStorage = {
   getItem(k) { return this.store.get(k) ?? null; },
   setItem(k, v) { this.store.set(k, v); },
 };
-globalThis.FileReader = class { readAsArrayBuffer() {} };
+let nextFileBytes = null;
+globalThis.FileReader = class {
+  readAsArrayBuffer() {
+    const bytes = nextFileBytes || new Uint8Array(16);
+    this.result = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    if (this.onload) this.onload();
+  }
+};
 globalThis.performance = globalThis.performance || { now: () => Date.now() };
 globalThis.Audio = class {};
 
@@ -92,7 +99,33 @@ const intervals = [];
 globalThis.setInterval = (fn) => { intervals.push(fn); return intervals.length; };
 globalThis.clearInterval = () => {};
 
+// ------------------------------ merged image ---------------------------
+// A factory image = bootloader @0x0 + partition table @0x8000 + app @0x10000.
+function buildMergedForUi() {
+  const { buildSampleFirmware } = globalThis.__fwgen;
+  const app = buildSampleFirmware().image;
+  const out = new Uint8Array(0x80000).fill(0xff);
+  // bootloader: a one-segment image (never executed on the app-direct path)
+  const bl = new Uint8Array(24 + 8 + 16 + 1);
+  bl[0] = 0xe9; bl[1] = 1; bl[2] = 0x02; bl[3] = 0x3f;
+  bl[4] = 0xb8; bl[5] = 0x88; bl[6] = 0x3c; bl[7] = 0x40; // entry 0x403c88b8
+  bl[24] = 0x00; bl[25] = 0xe0; bl[26] = 0x3b; bl[27] = 0x40; // 0x403be000
+  bl[28] = 16; // len
+  out.set(bl, 0);
+  // partition table with one factory app
+  const t = 0x8000;
+  const w = (o, v) => { out[o] = v & 0xff; out[o + 1] = (v >>> 8) & 0xff; out[o + 2] = (v >>> 16) & 0xff; out[o + 3] = (v >>> 24) & 0xff; };
+  out[t] = 0xaa; out[t + 1] = 0x50;
+  out[t + 2] = 0x00; out[t + 3] = 0x00; // type app, subtype factory
+  w(t + 4, 0x10000); w(t + 8, 0x40000);
+  out.fill(0, t + 12, t + 28);
+  out.set(new TextEncoder().encode('factory'), t + 12);
+  out.set(app, 0x10000);
+  return out;
+}
+
 // ------------------------------- run -----------------------------------
+globalThis.__fwgen = await import('../src/tools/firmware-gen.js');
 await import('../src/main.js');
 ok(rafQueue.length > 0, 'main.js started the render loop');
 
@@ -117,10 +150,44 @@ ok(els.get('cpu-cycles').textContent.includes('/'), 'CPU panel shows cycles/inst
 ok(els.get('lcd-pixels').textContent.replace(/,/g, '') === '54528', 'LCD panel shows 54528 pixels', els.get('lcd-pixels').textContent);
 ok(els.get('si-signal').textContent.includes('/'), 'SI4732 panel shows RSSI/SNR', els.get('si-signal').textContent);
 
-// encoder rotation updates the tuner
-const enc = els.get('encoder');
-enc.listeners.get('keydown')({ key: 'ArrowUp', preventDefault() {} });
-ok(/9[0-9]\.\d|10[0-9]\.\d/.test(els.get('si-freq').textContent), 'encoder rotation retunes', els.get('si-freq').textContent);
+// ◀ / ▶ keys drive the encoder pins (one quadrature detent each)
+const freqBefore = els.get('si-freq').textContent;
+els.get('btn-right').onclick();
+ok(els.get('si-freq').textContent !== freqBefore, '▶ key rotates the encoder', els.get('si-freq').textContent);
+els.get('btn-left').onclick();
+ok(/9[0-9]\.\d|10[0-9]\.\d/.test(els.get('si-freq').textContent), '◀ key rotates back', els.get('si-freq').textContent);
+
+// keyboard binding lives on the controls container
+const controls = els.get('controls');
+ok(!!(controls.listeners.get('keydown')), 'controls element owns the keyboard handler');
+controls.listeners.get('keydown')({ key: 'ArrowRight', preventDefault() {} });
+ok(/9[0-9]\.\d|10[0-9]\.\d/.test(els.get('si-freq').textContent), '← → binding retunes', els.get('si-freq').textContent);
+
+// OK and LONG drive ENC_SW low (the firmware sees a short / long press)
+const swPin = els.get('btn-ok') && true;
+ok(swPin, 'OK button wired');
+els.get('btn-ok').onclick();
+ok(/OK/.test(els.get('audio-note').textContent), 'OK key reports a short press', els.get('audio-note').textContent);
+els.get('btn-long').onclick();
+ok(/LONG/.test(els.get('audio-note').textContent), 'LONG key reports a long press', els.get('audio-note').textContent);
+
+// the flash panel exists and reports a state
+ok(typeof els.get('btn-flash').onclick === 'function', 'flash button wired');
+els.get('btn-flash').onclick();
+ok(/실패|부팅/.test(els.get('flash-status').textContent), 'flash button reports a result', els.get('flash-status').textContent);
+
+// a merged factory image dropped on the page programmes every slot and boots
+const factory = buildMergedForUi();
+nextFileBytes = factory;
+const fileInput = els.get('file');
+fileInput.files = [{ name: 'factory-merged.bin', size: factory.length }];
+fileInput.onchange();
+ok(/merged/.test(els.get('load-status').textContent), 'merged drop is recognised', els.get('load-status').textContent);
+ok(/부팅: 앱 직부팅|부팅: 2차/.test(els.get('flash-status').textContent),
+  'merged drop programmes the slots and boots', els.get('flash-status').textContent);
+ok(/factory \(merged\) 0x0/.test(els.get('flash-status').textContent), 'merged shows its flash offset');
+ok(/0x10000/.test(els.get('slot-app-offset-label').textContent), 'app offset came from the partition table',
+  els.get('slot-app-offset-label').textContent);
 
 console.log(failures ? `\n${failures} FAILED` : '\nALL PASSED');
 process.exit(failures ? 1 : 0);

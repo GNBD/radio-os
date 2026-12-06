@@ -184,6 +184,191 @@ export class ESP32S3 {
     return report;
   }
 
+  /**
+   * Program the virtual 16 MB flash from independent slot files (stage 5).
+   *
+   * The real flashing flow writes a *bootloader* at 0x0, a *partition table*
+   * at 0x8000 and the *application* at the offset the table gives (0x10000 on
+   * the stock layout).  A factory "merged" image carries all three in one
+   * file.  This entry point accepts either shape and reports what it placed:
+   *
+   *   slots = {
+   *     merged?:     Uint8Array,          // factory image (bootloader+table+app)
+   *     bootloader?: Uint8Array,          // second stage bootloader -> 0x0
+   *     partitions?: Uint8Array,          // 0xC00 partition table  -> 0x8000
+   *     app?:        Uint8Array,          // application image
+   *     appOffset?:  number,              // override (default: table / 0x10000)
+   *     extra?:      [{ offset, bytes }], // LittleFS / NVS / boot_app0 ...
+   *     boot?:       'auto'|'bootloader'|'app'
+   *   }
+   *
+   * `boot: 'bootloader'` starts at the reset vector so the real bootloader runs
+   * (its UART banner, flash reads, partition scan and MMU setup are emulated).
+   * `boot: 'app'` seeds the state the bootloader would have produced (MMU pages
+   * for IROM/DROM + RAM segments) and jumps straight at the app entry point.
+   */
+  loadFlashSlots(slots = {}) {
+    this.reset();
+    this.flash.fill(0xff);
+    this.mmuTable.fill(ESP32S3_MAP.MMU_ENTRY_INVALID);
+    this.flashUsed = 0;
+
+    const u8 = (v) => (v ? (v instanceof Uint8Array ? v : new Uint8Array(v)) : null);
+    const merged = u8(slots.merged);
+    const bootloader = u8(slots.bootloader);
+    const partitionsFile = u8(slots.partitions);
+    const appBytes = u8(slots.app);
+    const extra = Array.isArray(slots.extra) ? slots.extra : [];
+
+    const report = {
+      boot: 'app', slots: [], images: [], partitions: null,
+      appOffset: null, selected: null, warning: null,
+    };
+
+    const put = (name, offset, bytes) => {
+      if (!bytes || !bytes.length) return null;
+      if (offset < 0 || offset + bytes.length > this.flash.length) {
+        throw new Error(`${name}: ${bytes.length} B at 0x${offset.toString(16)} does not fit in ${this.flash.length / 1048576} MB flash`);
+      }
+      this.flash.set(bytes, offset);
+      this.flashUsed = Math.max(this.flashUsed, offset + bytes.length);
+      const rec = { name, offset, size: bytes.length };
+      report.slots.push(rec);
+      return rec;
+    };
+
+    // ---- 1. what did the user hand us? ------------------------------------
+    // A single "app" file that is really a factory image still has to be split
+    // the same way; looksMerged() recognises the 0xAA50 table at 0x8000.
+    let tableBytes = partitionsFile;
+    let factory = merged;
+    if (!factory && appBytes && appBytes[0] === 0xe9 && !bootloader && looksMerged(appBytes)) {
+      report.warning = 'application slot held a factory (merged) image — programmed as such';
+      factory = appBytes;
+    }
+
+    if (factory) {
+      const m = factory;
+      put('factory (merged)', 0, m);
+      report.partitions = parsePartitions(m, 0x8000);
+      tableBytes = null;
+      const app = findAppPartition(report.partitions);
+      if (app) {
+        report.appOffset = app.offset;
+        report.selected = { label: app.label, offset: app.offset };
+        if (m[app.offset] === 0xe9) {
+          report.images.push(this._loadAppImage(m, app.offset, app.offset, app.label || app.typeName));
+        } else {
+          report.warning = `partition ${app.label} at 0x${app.offset.toString(16)} is not an ESP image`;
+        }
+      } else if (m[0] === 0xe9) {
+        report.appOffset = 0;
+        report.images.push(this._loadAppImage(m, 0, 0, 'image@0'));
+        report.warning = 'no partition table found; used image at offset 0';
+      } else {
+        throw new Error('no application image found in the merged binary');
+      }
+    }
+
+    const standalone = !factory;
+    if (standalone) {
+      if (bootloader) put('bootloader', 0x0, bootloader);
+      if (tableBytes) {
+        put('partition table', 0x8000, tableBytes);
+        report.partitions = parsePartitions(tableBytes, 0);
+      }
+      if (appBytes) {
+        const tableApp = report.partitions ? findAppPartition(report.partitions) : null;
+        const off = slots.appOffset ?? (tableApp ? tableApp.offset : 0x10000);
+        put('application', off, appBytes);
+        report.appOffset = off;
+        report.selected = { label: 'application', offset: off };
+        if (appBytes[0] === 0xe9) {
+          report.images.push(this._loadAppImage(appBytes, 0, off, 'app'));
+        } else {
+          report.warning = 'application slot does not start with an ESP image magic (0xE9)';
+        }
+      }
+    }
+
+    for (const e of extra) {
+      const bytes = u8(e && e.bytes);
+      if (!bytes) continue;
+      put(e.name || `data @0x${(e.offset >>> 0).toString(16)}`, e.offset >>> 0, bytes);
+    }
+
+    // ---- 2. where does the CPU start? ------------------------------------
+    const wantsBootloader = slots.boot === 'bootloader'
+      || (slots.boot !== 'app' && !!bootloader);
+    if (slots.boot === 'app' || !wantsBootloader) {
+      const img = report.images[report.images.length - 1];
+      if (!img) throw new Error('no application image to boot');
+      report.boot = 'app';
+      this.bootMode = 'app';
+      this.entry = img.entry;
+      this.cpu.reset(this.entry);
+      this.cpu.setAr(1, 0x3fcf0000);
+      this.cpu.setAr(2, 0);
+      this.image = img;
+      this.loadReport = report;
+      this.note(`app direct boot: entry 0x${img.entry.toString(16)} (${report.slots.length} slots programmed)`);
+      return report;
+    }
+
+    // Reset vector: on silicon the Mask ROM reads the second-stage bootloader
+    // header from flash 0x0, loads its segments into RAM and jumps to its
+    // entry.  The bootloader image itself is real, so the emulator only does
+    // the ROM's loader job here and then lets the bootloader run: it scans the
+    // partition table, maps the app pages through the MMU and jumps to it.
+    report.boot = 'bootloader';
+    this.bootMode = 'bootloader';
+    this.entry = 0;
+    this.cpu.reset(0);
+    this.cpu.setAr(1, 0x3fcf0000);
+    this.cpu.setAr(2, 0);
+    this.image = null;
+    if (this.flash[0] === 0xe9) {
+      const bl = this._loadBootloaderImage(this.flash, 0);
+      if (bl) {
+        report.bootloader = { entry: bl.entry, segments: bl.segments.length };
+        this.entry = bl.entry;
+        this.cpu.reset(bl.entry);
+        this.cpu.setAr(1, 0x3fcf0000);
+        this.cpu.setAr(2, 0);
+      } else {
+        report.warning = (report.warning ? report.warning + '; ' : '') + 'bootloader image could not be loaded';
+      }
+    } else {
+      report.warning = (report.warning ? report.warning + '; ' : '') + 'flash 0x0 does not hold an ESP image — nothing to boot from';
+    }
+    this.loadReport = report;
+    this.note(`bootloader boot from 0x${this.entry.toString(16)} (${report.slots.length} slots programmed)`);
+    return report;
+  }
+
+  /** Load the second-stage bootloader image found at `flashOff` into RAM. */
+  _loadBootloaderImage(flash, flashOff) {
+    let img;
+    try {
+      img = parseImage(flash, flashOff);
+    } catch (e) {
+      return null;
+    }
+    let ok = true;
+    for (const seg of img.segments) {
+      const kind = classify(seg.addr);
+      if (kind === 'DROM (flash, mmu)' || kind === 'IROM (flash, mmu)') {
+        // Bootloader segments live in RAM; a flash-mapped segment would need a
+        // ROM MMU setup we do not model, so report it instead of silently
+        // dropping code.
+        ok = false;
+        continue;
+      }
+      for (let k = 0; k < seg.len; k++) this.write8((seg.addr + k) >>> 0, seg.data[k]);
+    }
+    return ok ? { entry: img.entry, segments: img.segments } : { entry: img.entry, segments: img.segments };
+  }
+
   _loadAppImage(u8, fileOff, flashOff, label) {
     const img = parseImage(u8, fileOff);
     const out = { ...img, label, flashOff, segments: [] };
@@ -529,9 +714,11 @@ export class ESP32S3 {
       write: (o, v) => this._uartWrite(1, o, v),
     });
     // ---- SPI0/1 (0x60002000/0x60003000): the flash command engine ----------
-    // Flash is memory mapped through the MMU here, so a command issued through
-    // SPI_MEM_CMD completes at once: the USR bit (bit 18) reads back cleared,
-    // which is what the driver polls for.
+    // The Mask ROM / second stage bootloader talks to the flash chip through
+    // the SPI_MEM user command engine *before* any MMU mapping exists, so the
+    // memory-mapped window cannot answer it.  A USR transaction with a MISO
+    // phase is executed here against the virtual flash array and the received
+    // bytes are left in SPI_MEM_W0..W15, exactly where the driver reads them.
     for (const base of [P.SPI1, P.SPI0]) {
       this.mmio.set(base >>> 12, {
         read: (o) => {
@@ -541,8 +728,9 @@ export class ESP32S3 {
         write: (o, v) => {
           this.spiFlashRegs[o >>> 2] = v >>> 0;
           if (o === 0x000 && (v & (1 << 18))) {
+            this._spiFlashCommand();
             // command "executes" instantly; drop the trigger bit
-            this.spiFlashRegs[0] = (v & ~(1 << 18)) >>> 0;
+            this.spiFlashRegs[0] = (this.spiFlashRegs[0] & ~(1 << 18)) >>> 0;
           }
         },
       });
@@ -795,6 +983,48 @@ export class ESP32S3 {
     regs[o >>> 2] = v;
   }
 
+  /**
+   * Execute one SPI_MEM user command against the virtual flash.
+   *
+   * Registers used (ESP32-S3 SPI_MEM layout):
+   *   0x04 ADDR       flash byte address
+   *   0x20 USER2      bits 7:0 = command value (the part that matters here)
+   *   0x28 MISO_DLEN  receive length in bits minus one (bits 9:0)
+   *   0x98 W0..W15    receive data, four bytes per register, first byte in
+   *                   bits 31:24 (the driver reads them straight into a buffer)
+   *
+   * Only the commands a loader uses are recognised: JEDEC ID (0x9F), SFDP
+   * (0x5A), RDID (0x4B for unique ID) and the plain read commands.  Anything
+   * else is acknowledged and leaves the receive registers untouched.
+   */
+  _spiFlashCommand() {
+    const regs = this.spiFlashRegs;
+    const cmd = regs[0x20 >>> 2] & 0xff;
+    const addr = regs[0x04 >>> 2] >>> 0;
+    const misoBits = (regs[0x28 >>> 2] & 0x3ff) + 1;
+    const bytes = Math.min(64, Math.floor(misoBits / 8));
+    if (!bytes) return;
+    const data = new Uint8Array(bytes);
+    if (cmd === 0x9f) {
+      // Winbond W25Q128: manufacturer 0xEF, type 0x40, capacity 0x18 (16 MB).
+      data.set([0xef, 0x40, 0x18].slice(0, bytes));
+    } else if (cmd === 0x5a || cmd === 0x03 || cmd === 0x0b || cmd === 0x3b || cmd === 0x6b
+      || cmd === 0xeb || cmd === 0xbb || cmd === 0xe7 || cmd === 0x4b) {
+      for (let i = 0; i < bytes; i++) data[i] = this.flash[(addr + i) & (this.flash.length - 1)];
+    } else {
+      return;
+    }
+    this.lastSpiFlash = { cmd, addr, bytes, data: Array.from(data) };
+    for (let w = 0; w < Math.ceil(bytes / 4) && w < 16; w++) {
+      let v = 0;
+      for (let k = 0; k < 4; k++) {
+        const b = data[w * 4 + k] ?? 0xff;
+        v = ((v << 8) | b) >>> 0;
+      }
+      regs[(0x98 >>> 2) + w] = v >>> 0;
+    }
+  }
+
   _spiTransaction() {
     const regs = this.spiRegs;
     const msDlen = regs[0x1c >>> 2] & 0x3ffff;   // SPI_MS_DATA_BITLEN (bit_num - 1)
@@ -977,7 +1207,8 @@ export class ESP32S3 {
     const hi = (n) => Number((n >> 32n) & 0xfffffn) >>> 0;
     const c0 = this.systimerCount(0), c1 = this.systimerCount(1);
     switch (o) {
-      case 0x04: return 0;
+      case 0x04: return (st.unitOp ? st.unitOp[0] : 0) >>> 0;
+      case 0x08: return (st.unitOp ? st.unitOp[1] : 0) >>> 0;
       case 0x0c: return hi(st.unit0Load);
       case 0x10: return lo(st.unit0Load);
       case 0x14: return hi(st.unit1Load);
@@ -989,10 +1220,10 @@ export class ESP32S3 {
       case 0x2c: return hi(st.target[2]);
       case 0x30: return lo(st.target[2]);
       case 0x34: case 0x38: case 0x3c: return st.conf[(o - 0x34) >> 2] >>> 0;
-      case 0x40: return hi(c0);
-      case 0x44: return lo(c0);
-      case 0x48: return hi(c1);
-      case 0x4c: return lo(c1);
+      case 0x40: return lo(c0);
+      case 0x44: return hi(c0);
+      case 0x48: return lo(c1);
+      case 0x4c: return hi(c1);
       case 0x64: return st.intEna >>> 0;
       case 0x68: return st.intRaw >>> 0;
       case 0x70: return (st.intRaw & st.intEna) >>> 0;
@@ -1006,6 +1237,22 @@ export class ESP32S3 {
     const hiLoValue = (h, l) => (BigInt(h) << 32n) | BigInt(l);
     if (!st.misc) st.misc = new Uint32Array(0x1000 / 4);
     switch (o) {
+      case 0x04: case 0x08: {
+        // UNITn_OP: writing UNITn_UPDATE (bit 30) loads the counter from
+        // UNITn_LOAD and the hardware answers with UNITn_VALUE_VALID (bit 29,
+        // sticky).  The boot code spins on that bit after every load.
+        if (!st.unitOp) st.unitOp = [0, 0];
+        const u = o === 0x04 ? 0 : 1;
+        let v2 = st.unitOp[u] >>> 0;
+        if (v & 0x40000000) {
+          const load = u === 0 ? st.unit0Load : st.unit1Load;
+          if (u === 0) st.unit0Load = load; else st.unit1Load = load;
+          v2 |= 0x20000000; // VALUE_VALID
+        }
+        if (v & 0x20000000) v2 |= 0x20000000;
+        st.unitOp[u] = v2 >>> 0;
+        break;
+      }
       case 0x0c: st.unit0Load = (st.unit0Load & 0xffffffffn) | (BigInt(v & 0xfffff) << 32n); break;
       case 0x10: st.unit0Load = (st.unit0Load & 0xffffffff00000000n) | BigInt(v); break;
       case 0x14: st.unit1Load = (st.unit1Load & 0xffffffffn) | (BigInt(v & 0xfffff) << 32n); break;

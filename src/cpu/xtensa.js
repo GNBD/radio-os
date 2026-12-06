@@ -790,7 +790,9 @@ export class XtensaCPU {
           if (r === 0) { this.sregs[SREG.SAR] = (32 - (sv & 31)) & 31; this.lastInsn = `ssr a${s}`; return 1; }
           if (r === 2) { this.sregs[SREG.SAR] = (sv & 3) << 3; this.lastInsn = `ssa8l a${s}`; return 1; }
           if (r === 4) {
-            const imm = (sv & 0xf) | ((tv & 1) << 4);
+            // SSAI imm8: the immediate is encoded in the instruction (low
+            // nibble in s, high nibble in t), not in the register values.
+            const imm = ((s & 0xf) | ((t & 0xf) << 4)) & 0xff;
             this.sregs[SREG.SAR] = imm & 31;
             this.lastInsn = `ssai ${imm}`;
             return 1;
@@ -900,7 +902,7 @@ export class XtensaCPU {
     }
 
     if (op1 === 2) { // MUL32 / DIV32 (Xtensa multiply & divide options)
-      if (op2 === 4 || op2 === 6) { // SALT / SALTU: "set if less than" (signed / unsigned)
+      if (op2 === 6 || op2 === 7) { // SALTU (6) / SALT (7): "set if less than"
         // Base Xtensa LX7 has no SLT/SLTU: the compiler uses these two for every
         // signed/unsigned comparison result.  r = (s < t) ? 1 : 0 with the
         // comparison done unsigned for SALTU and signed for SALT.

@@ -1,6 +1,7 @@
 // Real-firmware boot probe.
 //
 //   node tests/real-firmware-boot.mjs <app.bin> [maxInsns]
+//   node tests/real-firmware-boot.mjs --slots <bootloader.bin> <partitions.bin> <app.bin> [maxInsns]
 //   REAL_FW=path/to/app.bin node tests/real-firmware-boot.mjs
 //
 // Loads a real ESP-IDF application image into the emulated ESP32-S3 and
@@ -18,21 +19,39 @@ import path from 'node:path';
 import { ESP32S3, ROM_SYMBOLS } from '../src/soc/esp32s3.js';
 import { describeImage } from '../src/soc/image.js';
 
-const fwPath = process.argv[2] || process.env.REAL_FW || '';
-const budget = Number(process.argv[3] || 3_000_000);
+const args = process.argv.slice(2);
+let slotPaths = null;
+if (args[0] === '--slots') {
+  slotPaths = { bootloader: args[1], partitions: args[2], app: args[3] };
+  args.splice(0, 4);
+}
+const fwPath = args[0] || process.env.REAL_FW || '';
+const budget = Number(args[1] || 3_000_000);
 
-if (!fwPath || !fs.existsSync(fwPath)) {
+if (!slotPaths && (!fwPath || !fs.existsSync(fwPath))) {
   console.log('real-firmware boot probe: no image given');
   console.log('  usage: node tests/real-firmware-boot.mjs path/to/app.bin [maxInsns]');
+  console.log('         node tests/real-firmware-boot.mjs --slots bootloader.bin partitions.bin app.bin [maxInsns]');
   console.log('  (the repository does not ship vendor firmware binaries)');
   process.exit(0);
 }
 
-const bytes = new Uint8Array(fs.readFileSync(fwPath));
 const soc = new ESP32S3({});
-const mode = bytes[0] === 0xe9 && bytes[0x8000] !== 0xaa ? 'app' : 'merged';
-const report = soc.loadBinary(bytes, { mode });
-const img = report.images[report.images.length - 1];
+let bytes = null;
+let mode = 'app';
+let report;
+if (slotPaths) {
+  const rd = (p) => (p && fs.existsSync(p) ? new Uint8Array(fs.readFileSync(p)) : null);
+  const slots = { bootloader: rd(slotPaths.bootloader), partitions: rd(slotPaths.partitions), app: rd(slotPaths.app) };
+  report = soc.loadFlashSlots({ ...slots, boot: slots.bootloader ? 'bootloader' : 'app' });
+  mode = report.boot;
+  console.log('  flash slots: ' + report.slots.map((s) => `${s.name}@0x${s.offset.toString(16)}(${s.size}B)`).join(' '));
+} else {
+  bytes = new Uint8Array(fs.readFileSync(fwPath));
+  mode = bytes[0] === 0xe9 && bytes[0x8000] !== 0xaa ? 'app' : 'merged';
+  report = soc.loadBinary(bytes, { mode });
+}
+const img = report.images[report.images.length - 1] || null;
 
 const romCalls = [];
 const origBefore = soc.beforeStep.bind(soc);
@@ -68,11 +87,15 @@ const milestones = [
   ['console UART on GPIO44/43', /used as console UART I\/O pins/],
   ['app description (app_init)', /app_init: Project name/],
   ['heap_caps_init', /heap_init: Initializing/],
+  ['heap regions registered', /heap_init: At [0-9A-F]+ len/],
   ['app_main', /(app_main|main_task)/],
 ];
 
-console.log(`== ${path.basename(fwPath)} (${bytes.length} bytes, ${mode}) ==`);
-console.log('  ' + JSON.stringify(describeImage(img)));
+const title = slotPaths ? (slotPaths.app || '(slots)') : fwPath;
+const sizeText = bytes ? `${bytes.length} bytes, ` : '';
+console.log(`== ${path.basename(title)} (${sizeText}${mode}) ==`);
+if (img) console.log('  ' + JSON.stringify(describeImage(img)));
+else console.log('  (no application image loaded)');
 const totalInsns = soc.cpu.insns + soc.cpu1.insns;
 console.log(`  executed ${soc.cpu.insns.toLocaleString()} instructions on CPU0, ` +
   `${soc.cpu1.insns.toLocaleString()} on CPU1 (${totalInsns.toLocaleString()} total, ${ms} ms)`);
@@ -95,6 +118,34 @@ for (const [name, re] of milestones) {
 console.log(`  panel: ${soc.st7789.pixelsWritten.toLocaleString()} pixels written by the firmware` +
   `${soc.st7789.displayOn ? ' (display on)' : ''}`);
 console.log(`  encoder: ${encoderReads} GPIO reads, ${soc.encoderPulses || 0} pulses generated`);
+
+// Encoder reaction probe: turn the knob one detent (A/B quadrature) and press
+// the switch briefly, then let the firmware run on.  If it has reached its UI
+// loop it reacts by re-tuning or re-drawing; otherwise nothing changes and that
+// is reported as such.
+const encA = soc.pinmap.get('encoder.a');
+const encB = soc.pinmap.get('encoder.b');
+const encSW = soc.pinmap.get('encoder.btn');
+const siBefore = soc.si4732.lastCommand;
+const freqBefore = soc.si4732.state().freqMHz;
+if (encA >= 0 && encB >= 0) {
+  for (const [a, b] of [[0, 1], [1, 1], [1, 0], [0, 0]]) {
+    soc.setGpioInput(encA, a);
+    soc.setGpioInput(encB, b);
+    try { soc.run(2000); } catch (e) { break; }
+  }
+  if (encSW >= 0) {
+    soc.setGpioInput(encSW, 0);
+    try { soc.run(20000); } catch (e) { /* ignore */ }
+    soc.setGpioInput(encSW, 1);
+  }
+  try { soc.run(200000); } catch (e) { /* ignore */ }
+}
+const siAfter = soc.si4732.lastCommand;
+const freqAfter = soc.si4732.state().freqMHz;
+const reacted = siAfter !== siBefore || freqAfter !== freqBefore;
+console.log(`  encoder reaction after boot: ${reacted ? 'yes' : 'no'}` +
+  ` (tune ${freqBefore.toFixed(2)} -> ${freqAfter.toFixed(2)} MHz, last cmd ${siAfter})`);
 
 // What the run proves: the core really executes the image (entry -> flash-mapped
 // code -> ROM calls), the MMU/flash/PSRAM path is used, and the run is

@@ -96,20 +96,54 @@ main {
 }
 .encoder:focus-visible { box-shadow: 0 0 0 2px var(--amber); }
 .encoder:active { cursor: grabbing; }
-.knob {
-  width: 26px; height: 26px;
-  border-radius: 50%;
-  background: #0b0f15;
-  border: 2px solid #55627a;
-  position: relative;
+.encoder-label { font-size: 10px; color: var(--muted); letter-spacing: .4px; text-align: center; line-height: 1.5; }
+/* four keys replace the rotary dial: ◀ OK ▶ LONG */
+.keypad {
+  display: grid;
+  grid-template-columns: repeat(4, 54px);
+  gap: 8px;
+  outline: none;
 }
-.knob::after {
-  content: "";
-  position: absolute; left: 50%; top: -7px;
-  width: 3px; height: 10px; margin-left: -1.5px;
-  background: var(--amber); border-radius: 2px;
+.keypad:focus-visible { box-shadow: 0 0 0 2px var(--amber); border-radius: 12px; }
+.btn.key {
+  height: 54px;
+  padding: 0;
+  font-size: 18px;
+  border-radius: 12px;
+  box-shadow: 0 4px 0 #131a24, 0 6px 12px rgba(0,0,0,.4);
 }
-.encoder-label { font-size: 9px; color: var(--muted); letter-spacing: .6px; grid-row: 2; }
+.btn.key:active { transform: translateY(2px); box-shadow: 0 2px 0 #131a24; }
+.btn.key.ok { font-size: 14px; letter-spacing: 1px; }
+.btn.key.long { font-size: 11px; letter-spacing: 1.5px; }
+.btn.key.long:active { background: #3a2a12; border-color: var(--amber); }
+.controls { flex-direction: column; align-items: flex-start; }
+.flasher {
+  margin-top: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px;
+  display: grid;
+  gap: 10px;
+  background: rgba(255,255,255,.015);
+}
+.flasher h2 { font-size: 12px; letter-spacing: 1px; color: var(--muted); text-transform: uppercase; margin: 0; }
+.slots { display: grid; gap: 6px; }
+.slot {
+  display: grid;
+  grid-template-columns: 96px 92px auto 1fr;
+  gap: 8px;
+  align-items: center;
+  font-size: 11px;
+}
+.slot > span { color: var(--text); }
+.slot em { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.btn.tiny { padding: 4px 8px; font-size: 10px; border-radius: 7px; }
+#slot-extra-offset, #slot-app-offset {
+  background: #0d1219; color: var(--text); border: 1px solid #2b3546;
+  border-radius: 6px; padding: 4px 6px; font-family: var(--mono);
+}
+.flashmap { display: flex; height: 22px; border-radius: 6px; overflow: hidden; border: 1px solid var(--line); background: #0d1219; }
+.flashmap .seg { height: 100%; font-size: 9px; color: #0b0f15; display: grid; place-items: center; overflow: hidden; white-space: nowrap; }
 
 .buttons { display: grid; gap: 8px; flex: 1; }
 .btn {

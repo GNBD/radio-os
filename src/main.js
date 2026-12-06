@@ -88,22 +88,6 @@ function bootSample() {
   setTimeout(() => { $('uart').scrollTop = $('uart').scrollHeight; }, 300);
 }
 
-function bootFile(bytes, offset) {
-  stop();
-  try {
-    const mode = offset > 0 ? 'app' : 'auto';
-    const report = soc.loadBinary(bytes, { mode, offset });
-    const img = report.images[report.images.length - 1];
-    $('load-status').textContent =
-      `로드: entry 0x${img.entry.toString(16)} · 세그먼트 ${img.segments.length}개 · ${bytes.length} B` +
-      (report.warning ? ` · ${report.warning}` : '');
-    lastRender = -1;
-    start();
-  } catch (e) {
-    $('load-status').textContent = '로드 실패: ' + e.message;
-  }
-}
-
 // ------------------------------- panels -------------------------------
 const REG_NAMES = ['a0', 'a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8', 'a9', 'a10', 'a11', 'a12', 'a13', 'a14', 'a15'];
 const regsEl = $('regs');
@@ -172,52 +156,86 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
 }
 
-// ------------------------------- encoder ------------------------------
+// ------------------------------- encoder keys -------------------------
+// The user asked for four keys instead of a rotary dial: ◀ / OK / ▶ / LONG.
+// Each key drives the real encoder pins of the board profile — ◀ and ▶ emit a
+// quadrature cycle on ENC_A/ENC_B (the firmware's decoder sees one detent),
+// OK pulls ENC_SW low for a short press and LONG holds it past the firmware's
+// long-press threshold.  Keyboard ← → Enter L are bound to the same actions.
 let tune = 98.9;
+let quad = 0; // current (A<<1 | B)
+
+function encoderPins() {
+  const a = soc.pinmap.get('encoder.a');
+  const b = soc.pinmap.get('encoder.b');
+  const sw = soc.pinmap.get('encoder.btn');
+  return { a, b, sw };
+}
+
+function driveEncoder(a, b) {
+  const { a: pinA, b: pinB } = encoderPins();
+  if (pinA < 0 || pinB < 0) return;
+  soc.setGpioInput(pinA, a);
+  soc.setGpioInput(pinB, b);
+  quad = (a << 1) | b;
+}
+
+/** One encoder detent: A/B walk a Gray cycle (00 → 01 → 11 → 10) or back. */
 function rotate(dir) {
+  const seq = dir > 0 ? [[0, 1], [1, 1], [1, 0], [0, 0]] : [[1, 0], [1, 1], [0, 1], [0, 0]];
+  let i = 0;
+  const step = () => {
+    if (i >= seq.length) return;
+    driveEncoder(seq[i][0], seq[i][1]);
+    i++;
+    setTimeout(step, 2);
+  };
+  step();
+  // sample firmware keeps a simple tune register the UI can show
   tune = Math.max(87.5, Math.min(108, +(tune + dir * 0.1).toFixed(1)));
   soc.si4732.setFrequency(tune);
   soc.si4732.updateSignal();
-  pulseEncoder(dir);
   $('si-freq').textContent = `${tune.toFixed(1)} MHz`;
-  renderLCDSoon();
 }
-function pulseEncoder(dir) {
-  const a = soc.pinmap.get('encoder.a');
-  const b = soc.pinmap.get('encoder.b');
-  if (a < 0 || b < 0) return;
-  soc.setGpioInput(a, 1);
-  soc.setGpioInput(b, dir > 0 ? 0 : 1);
-  setTimeout(() => { soc.setGpioInput(a, 0); soc.setGpioInput(b, 0); }, 6);
-}
-function renderLCDSoon() { /* the LCD only changes when firmware writes it */ }
 
-const enc = $('encoder');
-let dragStart = null;
-let longPress = null;
-enc.addEventListener('wheel', (e) => { e.preventDefault(); rotate(e.deltaY > 0 ? -1 : 1); }, { passive: false });
-enc.addEventListener('pointerdown', (e) => { dragStart = e.clientY; enc.setPointerCapture(e.pointerId); longPress = setTimeout(reset, 900); });
-enc.addEventListener('pointerup', () => {
-  clearTimeout(longPress);
-  if (dragStart !== null) { toggleMute(); }
-  dragStart = null;
-});
-enc.addEventListener('pointermove', (e) => {
-  if (dragStart === null) return;
-  const dy = dragStart - e.clientY;
-  if (Math.abs(dy) > 12) { rotate(dy > 0 ? 1 : -1); dragStart = e.clientY; clearTimeout(longPress); }
-});
-enc.addEventListener('keydown', (e) => {
-  if (e.key === 'ArrowUp' || e.key === 'ArrowRight') { e.preventDefault(); rotate(1); }
-  if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') { e.preventDefault(); rotate(-1); }
-  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleMute(); }
-});
+/** ENC_SW press: hold it low for `ms`, then release. */
+function pressEncoderSwitch(ms, label) {
+  const { sw } = encoderPins();
+  if (sw < 0) return;
+  soc.setGpioInput(sw, 0);
+  $('audio-note').textContent = label;
+  setTimeout(() => soc.setGpioInput(sw, 1), ms);
+}
+
+function shortPress() {
+  toggleMute();
+  pressEncoderSwitch(90, 'OK · 짧게 누름 (SW low 90 ms)');
+}
+
+function longPress() {
+  pressEncoderSwitch(800, 'LONG · 길게 누름 (SW low 800 ms)');
+}
+
+$('btn-left').onclick = () => rotate(-1);
+$('btn-right').onclick = () => rotate(1);
+$('btn-ok').onclick = shortPress;
+$('btn-long').onclick = longPress;
+
+const controls = $('controls');
+if (controls) {
+  controls.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowUp' || e.key === 'ArrowRight') { e.preventDefault(); rotate(1); }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') { e.preventDefault(); rotate(-1); }
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); shortPress(); }
+    if (e.key === 'l' || e.key === 'L') { e.preventDefault(); longPress(); }
+  });
+}
 
 let muted = false;
 function toggleMute() {
   muted = !muted;
   if (audio.master) audio.master.gain.value = muted ? 0 : audio.volume;
-  $('audio-note').textContent = muted ? '음소거 (엔코더 클릭으로 해제)' : '오디오 켜짐';
+  $('audio-note').textContent = muted ? '음소거 (OK 버튼으로 해제)' : '오디오 켜짐';
 }
 
 function reset() {
@@ -241,12 +259,128 @@ drop.addEventListener('drop', (e) => {
 function readFile(file) {
   const reader = new FileReader();
   reader.onload = () => {
-    const offsetText = $('offset').value.trim();
-    const offset = offsetText ? Number(BigInt(offsetText.startsWith('0x') ? offsetText : '0x' + offsetText)) : 0;
-    bootFile(new Uint8Array(reader.result), offset);
+    const bytes = new Uint8Array(reader.result);
+    const offset = parseOffset($('offset').value) ?? 0;
+    const isMerged = bytes.length > 0x8200 && bytes[0x8000] === 0xaa && bytes[0x8001] === 0x50;
+    if (!isMerged && bytes[0] === 0xe9) {
+      // a single application image: keep it in the app slot at the given offset
+      slotBytes.app = bytes;
+      mergedBytes = null;
+      if (offset) $('slot-app-offset').value = '0x' + offset.toString(16);
+    } else {
+      mergedBytes = bytes;
+      slotBytes.app = null;
+    }
+    $('load-status').textContent =
+      `${file.name} · ${bytes.length} B · ${isMerged ? 'merged (부트로더+파티션+앱)' : '앱 이미지'}`;
+    flashAndBoot();
   };
   reader.readAsArrayBuffer(file);
 }
+
+// ------------------------------- flash slots --------------------------
+// Stage 5: the three images a real flash tool writes (bootloader 0x0,
+// partition table 0x8000, application at its partition offset) can be dropped
+// in separately, and the 16 MB chip is programmed the same way esptool does.
+// A merged factory image still works: it lands in the same slots.
+let mergedBytes = null;
+const slotBytes = { bootloader: null, partitions: null, app: null, extra: null };
+
+function parseOffset(text) {
+  const t = String(text || '').trim();
+  if (!t) return null;
+  const v = Number(t.startsWith('0x') || t.startsWith('0X') ? t : '0x' + t);
+  return Number.isFinite(v) ? v : null;
+}
+
+function slotFile(which) {
+  if (which === 'merged') return $('file');
+  return $('slot-' + which);
+}
+
+function readSlot(which, file) {
+  const reader = new FileReader();
+  reader.onload = () => {
+    slotBytes[which] = new Uint8Array(reader.result);
+    const label = $('slot-' + which + '-name');
+    if (label) label.textContent = `${file.name} · ${(file.size / 1024).toFixed(1)} KB`;
+    if (which === 'app' && !parseOffset($('slot-app-offset').value)) {
+      // show where the table will place it (updated after flashing)
+      $('slot-app-offset-label').textContent = '파티션 테이블 기준';
+    }
+    $('flash-status').textContent = `${which} 슬롯: ${file.name}`;
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+for (const id of ['slot-bootloader', 'slot-partitions', 'slot-app', 'slot-extra']) {
+  const el = $(id);
+  if (!el) continue;
+  el.onchange = () => {
+    const f = el.files && el.files[0];
+    if (f) readSlot(id.replace('slot-', ''), f);
+  };
+}
+document.querySelectorAll('[data-pick]').forEach((b) => {
+  b.onclick = () => { const t = $(b.dataset.pick); if (t) t.click(); };
+});
+
+function renderFlashMap(report) {
+  const map = $('flash-map');
+  if (!map) return;
+  const total = 16 * 1024 * 1024;
+  const colors = ['#ffb340', '#6fd3a0', '#7aa2ff', '#c98bff', '#ff8f8f'];
+  map.innerHTML = report.slots.map((s, i) => {
+    const left = (s.offset / total) * 100;
+    const width = Math.max((s.size / total) * 100, 0.4);
+    return `<div class="seg" style="margin-left:${left}%;width:${width}%;background:${colors[i % colors.length]}"` +
+      ` title="${s.name} 0x${s.offset.toString(16)} · ${s.size} B">${s.name}</div>`;
+    // (segments are laid out with margins so the map stays proportional)
+  }).join('');
+}
+
+function flashAndBoot() {
+  stop();
+  try {
+    const appOffset = parseOffset($('slot-app-offset').value);
+    const extraOffset = parseOffset($('slot-extra-offset').value) ?? 0x290000;
+    const report = soc.loadFlashSlots({
+      merged: mergedBytes,
+      bootloader: slotBytes.bootloader,
+      partitions: slotBytes.partitions,
+      app: slotBytes.app,
+      appOffset: appOffset ?? undefined,
+      extra: slotBytes.extra ? [{ name: '데이터', offset: extraOffset, bytes: slotBytes.extra }] : [],
+      boot: $('boot-mode').value,
+    });
+    const placed = report.slots.map((s) => `${s.name} 0x${s.offset.toString(16)} (${s.size} B)`).join(' · ');
+    $('flash-status').textContent =
+      `부팅: ${report.boot === 'bootloader' ? '2차 부트로더부터' : '앱 직부팅'}` +
+      (report.appOffset !== null ? ` · 앱 0x${report.appOffset.toString(16)}` : '') +
+      (placed ? ` · ${placed}` : '') + (report.warning ? ` · ${report.warning}` : '');
+    if (report.appOffset !== null) $('slot-app-offset-label').textContent = '0x' + report.appOffset.toString(16);
+    renderFlashMap(report);
+    lastRender = -1;
+    start();
+  } catch (e) {
+    $('flash-status').textContent = '플래시 실패: ' + e.message;
+  }
+}
+
+$('btn-flash').onclick = flashAndBoot;
+$('btn-flash-clear').onclick = () => {
+  stop();
+  mergedBytes = null;
+  for (const k of Object.keys(slotBytes)) slotBytes[k] = null;
+  for (const k of Object.keys(slotBytes)) {
+    const el = $('slot-' + k + '-name');
+    if (el) el.textContent = '없음';
+  }
+  soc.reset();
+  soc.flash.fill(0xff);
+  $('flash-status').textContent = '가상 플래시를 지웠습니다 (16 MB 전부 0xFF).';
+  $('flash-map').innerHTML = '';
+};
 
 $('btn-reset').onclick = reset;
 $('btn-boot').onclick = bootSample;

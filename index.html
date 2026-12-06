@@ -21,24 +21,28 @@
       <canvas id="lcd" width="320" height="170"></canvas>
       <div class="lcd-glow"></div>
     </div>
-    <div class="controls">
-      <div class="encoder" id="encoder" tabindex="0" role="slider" aria-label="rotary encoder">
-        <div class="knob" id="knob"></div>
-        <div class="encoder-label">VOL / TUNE</div>
+    <div class="controls" id="controls" tabindex="0">
+      <div class="keypad">
+        <button class="btn key" id="btn-left" aria-label="왼쪽 · 엔코더 반시계">◀</button>
+        <button class="btn key ok" id="btn-ok" aria-label="OK · 엔코더 짧게 누르기">OK</button>
+        <button class="btn key" id="btn-right" aria-label="오른쪽 · 엔코더 시계">▶</button>
+        <button class="btn key long" id="btn-long" aria-label="길게 누르기">LONG</button>
       </div>
-      <div class="buttons">
-        <button id="btn-reset" class="btn">RESET</button>
-        <button id="btn-boot" class="btn primary">BOOT SAMPLE</button>
-        <div class="leds">
-          <span class="led" id="led-run"></span><label>run</label>
-          <span class="led" id="led-lcd"></span><label>lcd</label>
-          <span class="led" id="led-i2c"></span><label>i2c</label>
-        </div>
+      <div class="encoder-label">◀ ▶ 회전 · OK 짧게 · LONG 길게<br /><span class="muted small">키보드 ← → Enter L</span></div>
+    </div>
+    <div class="buttons">
+      <button id="btn-reset" class="btn">RESET</button>
+      <button id="btn-boot" class="btn primary">BOOT SAMPLE</button>
+      <div class="leds">
+        <span class="led" id="led-run"></span><label>run</label>
+        <span class="led" id="led-lcd"></span><label>lcd</label>
+        <span class="led" id="led-i2c"></span><label>i2c</label>
       </div>
     </div>
+
     <div class="drop" id="drop">
-      <strong>.bin 을 여기로 끌어다 놓기</strong>
-      <span class="muted">Merged 이미지 또는 App 이미지 (오프셋 지정)</span>
+      <strong>합쳐진 .bin (merged) 을 여기로 끌어다 놓기</strong>
+      <span class="muted">부트로더 + 파티션 + 앱이 한 파일에 있는 공장 이미지 — 슬롯으로 자동 분해됩니다</span>
       <div class="drop-row">
         <input type="file" id="file" accept=".bin,application/octet-stream" hidden />
         <button class="btn" id="btn-file">파일 선택</button>
@@ -47,6 +51,48 @@
         </label>
       </div>
       <div id="load-status" class="muted small"></div>
+    </div>
+
+    <!-- ===================== multi slot flasher ===================== -->
+    <div class="flasher" id="flasher">
+      <h2>가상 플래시 16 MB · 멀티 슬롯</h2>
+      <div class="slots">
+        <label class="slot"><span>부트로더</span><b class="mono">0x0</b>
+          <input type="file" id="slot-bootloader" accept=".bin,application/octet-stream" hidden />
+          <button class="btn tiny" data-pick="slot-bootloader">선택</button>
+          <em id="slot-bootloader-name" class="muted">없음</em>
+        </label>
+        <label class="slot"><span>파티션 테이블</span><b class="mono">0x8000</b>
+          <input type="file" id="slot-partitions" accept=".bin,application/octet-stream" hidden />
+          <button class="btn tiny" data-pick="slot-partitions">선택</button>
+          <em id="slot-partitions-name" class="muted">없음</em>
+        </label>
+        <label class="slot"><span>앱</span><b class="mono" id="slot-app-offset-label">0x10000 (자동)</b>
+          <input type="file" id="slot-app" accept=".bin,application/octet-stream" hidden />
+          <button class="btn tiny" data-pick="slot-app">선택</button>
+          <em id="slot-app-name" class="muted">없음</em>
+        </label>
+        <label class="slot"><span>추가 데이터</span><b class="mono">LittleFS · NVS 등</b>
+          <input type="file" id="slot-extra" accept=".bin,application/octet-stream" hidden />
+          <button class="btn tiny" data-pick="slot-extra">선택</button>
+          <input id="slot-extra-offset" type="text" value="0x290000" size="9" />
+          <em id="slot-extra-name" class="muted">없음</em>
+        </label>
+      </div>
+      <div class="row">
+        <label>앱 오프셋 <input id="slot-app-offset" type="text" placeholder="자동" size="9" /></label>
+        <label>부팅 방식
+          <select id="boot-mode">
+            <option value="auto">자동 (부트로더 있으면 부트로더부터)</option>
+            <option value="app">앱 직부팅 (부트로더 상태 시드)</option>
+            <option value="bootloader">2차 부트로더(0x0)부터</option>
+          </select>
+        </label>
+        <button class="btn primary" id="btn-flash">플래시 후 부팅</button>
+        <button class="btn" id="btn-flash-clear">칩 지우기</button>
+      </div>
+      <div id="flash-status" class="muted small">슬롯에 파일을 넣고 “플래시 후 부팅”을 누르세요.</div>
+      <div id="flash-map" class="flashmap"></div>
     </div>
   </section>
 
