@@ -2,6 +2,8 @@
 //
 //   node tests/real-firmware-boot.mjs <app.bin> [maxInsns]
 //   node tests/real-firmware-boot.mjs --slots <bootloader.bin> <partitions.bin> <app.bin> [maxInsns]
+//   ... --provision   also writes a provisioned NVS page ("setup"=1) into the
+//                     "nvs" partition before booting (tools/nvs-image.mjs)
 //   REAL_FW=path/to/app.bin node tests/real-firmware-boot.mjs
 //
 // Loads a real ESP-IDF application image into the emulated ESP32-S3 and
@@ -17,11 +19,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ESP32S3, ROM_SYMBOLS } from '../src/soc/esp32s3.js';
-import { describeImage } from '../src/soc/image.js';
+import { describeImage, parsePartitions } from '../src/soc/image.js';
+import { makeNvsImage } from '../tools/nvs-image.mjs';
 
 const args = process.argv.slice(2);
 let slotPaths = null;
 let forceApp = false;
+let provision = false;
+for (let i = args.length - 1; i >= 0; i--) {
+  if (args[i] === '--provision') { provision = true; args.splice(i, 1); }
+}
 if (args[0] === '--slots') {
   slotPaths = { bootloader: args[1], partitions: args[2], app: args[3] };
   args.splice(0, 4);
@@ -51,6 +58,20 @@ if (slotPaths) {
   report = soc.loadFlashSlots({ ...slots, boot: (slots.bootloader && !forceApp) ? 'bootloader' : 'app' });
   mode = report.boot;
   console.log('  flash slots: ' + report.slots.map((s) => `${s.name}@0x${s.offset.toString(16)}(${s.size}B)`).join(' '));
+  if (provision) {
+    // A device that has been through the setup wizard once: the settings live
+    // in NVS and `setup`=1 tells app_main to go straight to the radio UI.  The
+    // firmware reads this through its own nvs_flash; nothing is patched.
+    const tbl = parsePartitions(slots.partitions, 0);
+    const nvs = tbl.entries.find((e) => e.label === 'nvs');
+    if (nvs) {
+      const sectors = Math.floor(nvs.size / 4096);
+      soc.flash.set(makeNvsImage({ sectors, entries: [{ key: 'setup', type: 'U8', value: 1 }] }), nvs.offset);
+      console.log(`  provisioned: NVS page at 0x${nvs.offset.toString(16)} (${sectors} sectors), key "setup"=1`);
+    } else {
+      console.log('  provisioned: no "nvs" partition in the table, skipped');
+    }
+  }
 } else {
   bytes = new Uint8Array(fs.readFileSync(fwPath));
   mode = bytes[0] === 0xe9 && bytes[0x8000] !== 0xaa ? 'app' : 'merged';
@@ -118,6 +139,8 @@ const milestones = [
   ['PHY init (phy_version)', /phy_init: phy_version/],
   ['RF calibration fallback (no cal data in NVS)', /falling back to full calibration/],
   ['PLL calibration timeout', /pll_cal exceeds 2ms/],
+  ['PHY full calibration completed (cal table saved)', /Saving new calibration data/],
+  ['Wi-Fi AP bring-up (MAC clock domain acknowledged)', /wifi:mode : sta .* softAP/],
   ['firmware panic (abort)', /abort\(\) was called at PC/],
 ];
 
@@ -140,7 +163,7 @@ console.log('  ROM call histogram: ' + [...uniq.entries()].sort((a, b) => b[1] -
 
 console.log(`  UART0: ${uart.length} bytes`);
 if (uart.length) {
-  const lines = uart.split('\n');
+  const lines = uart.split('\n').map((l) => l.replace(/\u0000/g, ''));
   console.log(lines.slice(0, 24).map((l) => '    | ' + l).join('\n'));
   if (lines.length > 34) {
     console.log('    | ...');
@@ -167,6 +190,9 @@ if (soc.phyRomCalls) {
   console.log(`  PHY ROM table slots called: ${used.map(([i, c]) => `#${i}×${c}`).join(' ') || 'none'}`);
 }
 console.log(`  encoder: ${encoderReads} GPIO reads, ${soc.encoderPulses || 0} pulses generated`);
+if (soc.fe) console.log(`  RF front-end: ${JSON.stringify(soc.fe.stateJSON())}`);
+if (soc.wifiMac) console.log(`  Wi-Fi MAC power: ${JSON.stringify(soc.wifiMac.stateJSON())}`);
+if (soc.resetRequested) console.log(`  reset requested: ${soc.resetRequested.fn} @0x${soc.resetRequested.pc.toString(16)}`);
 
 // Encoder reaction probe: turn the knob one detent (A/B quadrature) and press
 // the switch briefly, then let the firmware run on.  If it has reached its UI

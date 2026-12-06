@@ -1,4 +1,4 @@
-# ATS-Mini Web Emulator — stage 19
+# ATS-Mini Web Emulator — stage 20
 
 ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터입니다.
 순수 ES Modules + Canvas + Web Audio로만 되어 있어 **빌드 도구가 필요 없습니다.**
@@ -21,6 +21,7 @@ ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터�
 - 17단계: **실기 펌웨어가 `display_init()`을 통과해 패널을 실제로 구동**(`LovyanGFX init ok` · `sprite 320x170 (PSRAM)` · 패널 167,991픽셀)
 - 18단계: **ROM 레이아웃 표(`ets_rom_layout_t`) 정정 → Wi-Fi `callx8 0` 돌파** · **`MOVSP`의 스필 영역 이동 구현** — 그 결과 `esp_wifi_init()`이 COEX 어댑터를 지나 `wifi_init: WiFi RX IRAM OP enabled`까지 반환하고, 스프라이트 그리기 루프의 `RETW a0=1` 트랩이 사라졌습니다. 프레임 내용(줄무늬)은 아직 남은 작업입니다
 - 19단계: **실기 펌웨어가 패널에 정상 스플래시를 그립니다** — 8080 버스 규약(2-cycle 명령의 둘째 바이트·`LCD_MISC`의 D/C·픽셀 버스트 앞 4바이트 헤더)과 이 모듈의 창/오프셋 모델(170×320·offset 35·`MV|MY`)을 바로잡아 세로 줄무늬가 사라졌습니다. **`esp_wifi_init()`의 `abort()`도 돌파**(SHA 가속기 모델·PHY ROM 함수 표·아날로그 I²C 상태·온도 센서)해 PHY 초기화까지 진행합니다. **웹 UI 전면 개선** — 키보드 전역 바인딩, OK가 더 이상 음소거를 토글하지 않음, 앱 `.bin` 자동 `0x10000` 배치, 플래시 맵 겹침 수정, 접이식 패널
+- 20단계: **PHY 전체 캘리브레이션이 끝까지 돕니다** — RF 프런트엔드(FE, `0x60006000`)의 캘리브레이션 완료 비트와 Wi-Fi MAC 전원(클럭 도메인) 핸드셰이크를 모델링해 `phy_init`이 **캘리브레이션 표를 저장**하고 지나갑니다. 그 뒤 `esp_wifi_start()`의 AP 브링업이 MAC 핸드셰이크를 통과합니다. **ROM `crc32_le`/`crc32_be` HLE**(NVS 페이지·엔트리 체크섬이 실제 값이 됨) · **`software_reset` 스텁**(`esp_restart()` 관측·코어 정지) · **`tools/nvs-image.mjs`**(실기 NVS 페이지 포맷으로 프로비저닝 이미지 생성, `--provision`)를 추가했습니다. 부팅은 첫 부팅 설정 마법사(`wifi_start_apsta()`)의 Wi-Fi AP 시작에서 멈춥니다(아래 20단계 참고)
 
 ![부팅 화면](docs/screenshot.png)
 
@@ -933,11 +934,115 @@ abort를 넘기자 곧바로 다른 "하드웨어가 없어서" 막히는 지점
 | 레이아웃 | `.device`가 `position: sticky`라 짧은 창에서 아래가 잘림 | sticky 제거. 메인은 **LCD + 큰 ◀ OK ▶ LONG + .bin 드롭 + 상태 한 줄 + 소리/RESET/샘플** |
 | 나머지 패널 | 전부 펼쳐져 처음 열면 산만 | 멀티 슬롯 플래셔·CPU/레지스터·UART·가상 무선·핀맵·로그는 `<details>` 접이식 |
 | 실행 루프 | `soc.cpu.step()`만 — CPU1이 첫 프레임 뒤로 멈춤 | `soc.run()`으로 두 코어 인터리브 |
-| 상단 표기 | `stage 1` | `stage 19` |
+| 상단 표기 | `stage 1` | `stage 20` |
 
 검증: `tests/stage19.mjs` (35검사) — 버스 바이트 스트림·2-cycle·DMA 헤더·창/오프셋/무밀림,
 SHA-1/256/연속 블록 vs OpenSSL, PHY ROM 표·아날로그 I²C idle·온도 센서, 그리고 이미지가 있을 때만
 도는 실기 회귀(전체 프레임·`esp_wifi_init` 반환·`phy_init` 시작). `npm test` **0 FAIL**.
+
+### 20단계: PHY 전체 캘리브레이션 돌파 — 그리고 첫 부팅 설정 마법사
+
+19단계가 남긴 마지막 정지점은 PHY 캘리브레이션 안의 `0x420E8027`이었습니다.
+이번 단계는 그 루프가 기다리던 **하드웨어 상태 비트**와, 그 뒤에 바로 나오는
+**전원 핸드셰이크**를 모델링해 `phy_init`을 끝까지 통과시켰습니다. 부팅이 멈춘
+자리는 이제 "라디오 초기화"가 아니라 **첫 부팅 설정 마법사의 Wi-Fi AP 시작**입니다.
+
+#### 1) RF 프런트엔드 — `FE+0x174` bit 16 (새 파일: `src/peripherals/fe.js`)
+
+실기 `.bin`의 캘리브레이션 순서를 그대로 트레이스하면:
+
+```
+0x420E7F8F  read  FE+0x140                    (제어 비트 읽어 다시 씀)
+0x420E7FA9  write FE+0x140 <- 0x04000000      (캘리브레이션 인에이블, bit26)
+0x420E7FB4  read  FE+0x144                    (게인/감쇠 워드)
+0x420E7FC4  write FE+0x144 <- 0x00100000      (bit20 = 스텝 적용)
+0x420E7FD7  write FE+0x144 <- 0x00100FFC      (감쇠 코드 0xFFC → 0xFFD → 0xFFF)
+0x420E8029  read  FE+0x174, bnone mask 0x10000  ← bit16이 설 때까지 루프
+```
+
+`FE+0x174` bit16은 RF 하드웨어가 "요청한 캘리브레이션 스텝을 마쳤다"고 세우는
+비트입니다. 이 모델에는 RF가 없으므로 **스텝을 시작한 쓰기 안에서 바로 완료**로
+처리합니다(SHA 가속기·SAR ADC가 이미 쓰는 방식과 같습니다). 나머지 레지스터는
+쓰기 값을 그대로 읽어 주며, `FE+0xC8/+0xCC` 게인 표와 `FE+0xE0..0xF4` 시드가
+이 read-back에 의존합니다. 그 결과 `pll_cal exceeds 2ms!!!`(재시도 로그) 뒤에
+`phy_init: Saving new calibration data`가 나오고 **PHY 캘리브레이션이 완료**됩니다.
+
+#### 2) Wi-Fi MAC/모뎀 전원 핸드셰이크 — `0x60033D14` (새 파일: `src/peripherals/wifi-mac.js`)
+
+캘리브레이션이 끝나자 곧바로 다음 벽이 나왔습니다.
+
+```
+0x420BB002  movi a8, 2
+0x420BB009  lr   a3, [0x60033D14]
+0x420BB00F  sr   a3, [0x60033D14]     ; bit1 = 요청
+0x420BB016  bbci a3, 0, 0x420BB011    ; bit0(승인)이 설 때까지
+```
+
+`0x60033D14`는 한 워드에 **드라이버가 쓰는 요청(bit1)**과 **하드웨어가 세우는
+승인(bit0)**이 같이 있는 레지스터입니다. SoC의 catch-all 레지스터 뱅크는 bit1을
+그대로 되돌려 주지만 bit0은 영원히 0이라 AP 브링업이 여기서 멈췄습니다. 지금은
+요청이 있으면 같은 읽기에서 승인을 함께 돌려줍니다. 그 결과
+`wifi:mode : sta … + softAP`, `wifi:enable tsf`, `esp_netif_lwip: DHCP server started`까지
+실제 블롭이 진행합니다.
+
+#### 3) ROM `crc32_le` / `crc32_be` (새 파일: `src/soc/crc32.js`)
+
+`crc32_le`(ROM `0x40001C98`)·`crc32_be`(`0x40001CA4`)가 스텁 없이 0을 돌려주고
+있었습니다. 그래서 펌웨어가 **계산하는** 모든 체크섬이 0이 되고, NVS는 페이지
+헤더·엔트리를 **0과 비교해 통과**시켰습니다(우연히 동작). 실기 NVS 포맷으로 만든
+이미지가 거부된 진짜 이유입니다. 이제 두 함수를 실제로 계산합니다 — 실기 펌웨어가
+직접 쓴 NVS 페이지의 헤더 CRC(`0x1A7BE7A4`)·엔트리 CRC(`0xF0545CB6`)와 값이
+일치하는 것을 확인했습니다.
+
+#### 4) NVS 파티션 이미지 (`tools/nvs-image.mjs`, `--provision`)
+
+파티션 테이블만 굽고 부팅하면 NVS가 비어 있어 펌웨어는 **공장 초기 상태**로
+동작합니다. `storage_load_setup_done()`이 키를 못 찾고, NVS도 없으니 첫 부팅
+설정 마법사(`setup_mode()`)가 돕니다. 그 마법사의 **첫 동작이 `wifi_start_apsta()`**
+라서, 1·2절로 뚫은 AP 브링업이 이번엔 "설정 화면이 그려지기 전"에 멈춥니다.
+
+`tools/nvs-image.mjs`는 ESP-IDF v5.5 `nvs_page.hpp`/`nvs_types.hpp`의 페이지
+포맷(ACTIVE 헤더+crc32, 2비트 엔트리 상태표, 32바이트 엔트리, 네임스페이스
+레코드) 그대로 이미지를 만듭니다(`--provision`으로 `nvs` 파티션에 기록). 실기
+펌웨어가 이 페이지를 **받아들이는 것**까지 확인했습니다 — 우리 네임스페이스
+레코드(`miniradio`, 인덱스 1)를 그대로 유지하고, Wi-Fi 스택이 여는
+`misc`/`nvs.net80211`을 인덱스 2·3으로 **뒤에 덧붙입니다**(`tests/stage20.mjs`).
+
+다만 앱의 `storage_load_settings()`는 부팅 48 ms에 여전히
+`W storage: nvs open 실패`를 남깁니다(이 바이너리의 `s_part`는 "settings"
+파티션을 subtype `phy`로 찾지 못해 기본 `nvs` 파티션을 쓰는데, 그 open이
+실패하는 지점은 아직 원인 미확정). 그래서 `setup`=1 키가 읽히지 않고 마법사가
+그대로 뜹니다. **다음 단계의 첫 번째 일**입니다.
+
+#### 5) `software_reset` 스텁
+
+`setjmp`와 함께 ROM `software_reset`(`0x400006D8`)·`software_reset_cpu`(`0x400006E4`)도
+스텁이 없어 0을 돌려주며 계속 실행됐습니다. `esp_restart()`가 부르는 이 지점에서
+이제 **리셋 요청을 기록하고 두 코어를 멈춥니다**(`soc.resetRequested`). 설정
+마법사를 끝까지 눌렀을 때 플래시를 유지한 채 다시 부팅하는 경로(호스트가
+`loadFlashSlots`로 새 SoC를 띄우는 방식)의 전제입니다.
+
+#### 6) 20단계 실기 `.bin` 결과 (정직한 범위)
+
+앱 + 실제 파티션 테이블, **코어당 30,000,000 명령** 예산, 앱 직부팅, 엔코더 정지:
+
+- **CPU0 29,997,686 + CPU1 29,982,976 명령**(총 60.0M, 28.7 s), UART 5,178 B + 로그 flood.
+- 통과: PSRAM · LittleFS · `lua selftest ok` · `encoder EC11 init` · `LovyanGFX init ok` ·
+  `sprite 320x170` · 패널 320×170 스플래시(`UI_BG 0x0862`) · `esp_wifi_init()` 반환 ·
+  **`phy_init: phy_version 712`** · **`pll_cal` 재시도 후 `Saving new calibration data`** ·
+  **`wifi:mode : sta (…) + softAP (…)` · `wifi:enable tsf`** ·
+  `esp_netif_lwip: DHCP server started`.
+- 정지: 그 다음 실기 Wi-Fi 블롭이 비컨 버퍼를 할당하지 못하고
+  (`wifi:alloc eb len=752 type=4 fail`) MAC TX/DMA 경로를 기다리는 상태로 남습니다
+  (패널은 스플래시를 지운 배경, `BOARD_RADIO_EN_GPIO`(15)는 아직 0, GPIO 폴링 없음 →
+  `setup_mode()`의 AP 시작 안).
+- 즉 **라디오 메인 화면과 엔코더 조작은 아직 이 뒤에 있습니다.** 이번 단계는 그
+  앞의 두 하드웨어 벽(PHY 캘리브레이션·MAC 전원)을 실제로 없앴습니다.
+
+검증: `tests/stage20.mjs` (46검사) — FE 캘리브레이션 비트/게인 read-back, MAC 전원
+요청·승인, `crc32_le`/`crc32_be`(표준 벡터 + ROM 스텁 경유), `software_reset`의
+코어 정지, NVS 이미지의 헤더·상태표·엔트리 CRC, 그리고 이미지가 있을 때만 도는
+실기 회귀(`phy_init` 완료·캘리브레이션 저장·AP 브링업·NVS 페이지 채택). `npm test` **0 FAIL**.
 
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
 
@@ -1046,6 +1151,7 @@ node tests/stage9.mjs                 # 9단계 회귀: RSIL 부작용 원자성
 node tests/multi-slot.mjs [app.bin] [partitions.bin] [bootloader.bin]
                                       # 멀티 슬롯 플래시 배치·부팅 경로·머지 이미지 자동 인식
 node tests/stage19.mjs                 # 19단계 회귀: 8080 버스 바이트 규약 · 창/오프셋 · SHA · PHY 표
+node tests/stage20.mjs                 # 20단계 회귀: FE 캘리브레이션 비트 · MAC 전원 승인 · crc32_le/be · NVS 이미지 · 실기 PHY 완료
 node tests/ui-smoke.mjs               # DOM 셰임으로 index.html UI 배선 검사(전역 키 · OK 음소거 없음 · 앱 .bin 0x10000)
 node tests/real-firmware-boot.mjs path/to/app.bin [maxInsns]
                                       # 실기 .bin 실행 트레이스(도달 범위·정지 지점·UART·ROM 호출)
@@ -1083,6 +1189,10 @@ src/soc/md5.js               ROM MD5Init/MD5Update/MD5Final (파티션 테이블
 src/soc/sha.js               ROM ets_sha_* (SHA-1/224/256, 앱 이미지 검증)
 src/peripherals/st7789.js    ST7789 명령 파서 + 프레임버퍼(모듈 창/오프셋·MADCTL)
 src/peripherals/sha.js       SHA 가속기(0x6003B000): SHA-1/224/256 한 블록 압축, START/CONTINUE
+src/peripherals/fe.js        RF 프런트엔드(0x60006000): 캘리브레이션 완료 비트·게인/코드 레지스터
+src/peripherals/wifi-mac.js  Wi-Fi MAC/모뎀 전원(0x60033000): 0x60033D14 요청/승인 핸드셰이크
+src/soc/crc32.js             ROM crc32_le/crc32_be (NVS 페이지·엔트리 체크섬)
+tools/nvs-image.mjs          NVS 파티션 이미지 생성기(프로비저닝 부팅)
 src/peripherals/si4732.js    SI4732 I2C 슬레이브 모델
 src/peripherals/wireless.js  가상 Wi-Fi / BLE 상태 머신
 src/peripherals/pinmap.js    V3/V4 프리셋 + 커스텀 핀맵(블록2)
@@ -1127,7 +1237,7 @@ ROM 주소는 ESP-IDF `esp32s3.rom.ld`·`esp32s3.rom.libc.ld`의 실제 주소�
 - **인터럽트는 1단계(레벨1)만** — `INTENABLE`/`INTERRUPT`/`INTCLEAR`, `PS.INTLEVEL`, 벡터(`VECBASE+0x300`)·`RFE`/`RFI`를 구현했고 SYSTIMER·TIMG0 알람을 CPU 인터럽트로 올립니다. 6단계에서 `_xtos_ints_on/off`·`xthal_get/set_ccompare`·`xthal_get_ccount`·`xthal_set_intclear` ROM 스텁, CCOMPARE 코어 타이머 인터럽트, 레벨 소스 추적(`_setLevelSource`)을 연결했고, 7단계에서 **코어 간 IPI**(`SYSTEM_CPU_INTR_FROM_CPU_0..3` → 매트릭스 소스 79..82)를 넣었습니다. 다만 앱의 레벨1 벡터 슬롯이 `break 1,0`으로 끝나 실제 핸들러 설치 경로는 아직 모델링하지 못했습니다(README 7단계 참고). 다중 레벨·NMI·디버그 예외는 없습니다.
 - **외부 메모리 창은 실제와 같은 32MB** — d-bus `0x3C000000`·I-bus `0x42000000` 각 512 × 64KB, 엔트리 단위로 플래시/PSRAM 페이지가 번역됩니다. 플래시는 16MB(W25Q128) 한 벌, PSRAM은 8MB 배열입니다.
 - **윈도우는 실리콘과 같은 16×4 링** — `WINDOWBASE`/`WINDOWSTART`가 실제 레지스터이고 `WindowOverflow/Underflow` 벡터(스필/리필)가 실행됩니다(8단계).
-- **ESP-IDF 완전 부팅은 아직** — 19단계 기준 실기 `GNBD_miniradio_1.2.33_app.bin`은 `app_main` → LittleFS 마운트/포맷 → `lua selftest ok` → `encoder init` → `display_init()` → **패널에 정상 스플래시(320×170 전체 프레임, `UI_BG 0x0862`)** → **`esp_wifi_init()` 반환** → `phy_init`까지 갑니다. 남은 관문: ① **PHY 전체 캘리브레이션** — RF 프런트엔드(FE) 블록 레지스터 `0x60006174`를 기다리는 루프에 머뭅니다. FE/BB 레지스터와 PLL 락을 모델링해야 라디오 메인 화면으로 넘어갑니다. ② NVS 초기화 실패(LittleFS와 별개, 알려진 미구현). ③ Wi-Fi/BLE는 여전히 가상 상태 머신입니다(실기 블롭은 초기화까지만 실행).
+- **ESP-IDF 완전 부팅은 아직** — 20단계 기준 실기 `GNBD_miniradio_1.2.33_app.bin`은 `app_main` → LittleFS 마운트/포맷 → `lua selftest ok` → `encoder init` → `display_init()` → 패널 스플래시 → `esp_wifi_init()` 반환 → **`phy_init` 전체 캘리브레이션 완료(캘리브레이션 표 저장)** → **`esp_wifi_start()`의 AP 브링업(`wifi:mode : sta … + softAP`, `enable tsf`)**까지 갑니다. 남은 관문: ① **Wi-Fi AP 시작 완료** — 그 다음(`esp_netif_lwip: DHCP server started`)에서 실기 블롭이 비컨 버퍼를 할당하지 못하고(`wifi:alloc eb len=752 type=4 fail`) MAC TX/DMA 경로를 기다리는 상태로 멈춥니다. 이 경로는 이 저장소가 모델링하지 않는 부분입니다. ② 이 AP 시작은 **첫 부팅 설정 마법사**(`setup_mode()` → `wifi_start_apsta()`)의 첫 동작이라, 메인 라디오 화면은 그 뒤에 있습니다. ③ 앱의 `storage_load_settings()`가 부팅 48 ms에 `nvs open` 실패를 남깁니다(아래 20단계 4절).
 - **병렬 LCD 검증 범위** — `LCD_CAM`(8080 i80) + GDMA 경로는 샘플 펌웨어와 **실기 `.bin`(19단계: 정상 스플래시)** 둘 다에서 확인했습니다. 실기 경로는 `Bus_Parallel8`의 바이트 규약(2-cycle 명령·`LCD_MISC` D/C·버스트 4바이트 헤더)과 170×320·offset 35·`MV|MY` 창 모델을 그대로 따릅니다. RGB/YUV 변환·카메라·AFIFO 백프레셔는 모델링하지 않습니다. LGFX의 `textWidth()`가 0을 돌려주는 바람에 `TC_DATUM` 글자가 가운데가 아니라 지정한 x에서 시작합니다(화면 내용은 읽을 수 있습니다).
 - **Xtensa 확장 미구현** — 단정밀도 FPU는 17단계에서 서브셋(`ADD/SUB/MUL/MADD/MSUB/…S`, `FLOAT/TRUNC`, `LSI/SSI`, 비교·조건 이동)을 구현했습니다. 그 밖의 FP(`RECIP0/SQRT0` 등)·MAC16·ESP32-S3 벡터(`ee.*`) 명령은 만나면 `Illegal instruction`으로 정지하고 PC/명령/이유를 표시합니다.
 - **Wi-Fi/BLE는 드라이버가 아님** — UI가 조작하는 가상 상태 머신이며, 펌웨어는 `0x600A0000` 가상 제어 블록으로 켜고 끌 수만 있습니다.

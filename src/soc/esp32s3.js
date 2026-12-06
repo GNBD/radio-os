@@ -11,6 +11,8 @@ import { ST7789 } from '../peripherals/st7789.js';
 import { LcdCam } from '../peripherals/lcd-cam.js';
 import { SI4732 } from '../peripherals/si4732.js';
 import { ShaAccel } from '../peripherals/sha.js';
+import { RfFrontEnd } from '../peripherals/fe.js';
+import { WifiMacPower } from '../peripherals/wifi-mac.js';
 import { VirtualWifi, VirtualBle } from '../peripherals/wireless.js';
 import { PinMap } from '../peripherals/pinmap.js';
 import { parseImage, parsePartitions, findAppPartition, classify } from './image.js';
@@ -18,6 +20,7 @@ import { ESP32S3_ROM, ESP32S3_ROM_BY_NAME } from '../chips/esp32s3/rom-table.js'
 import { ESP32S3_CHIP, ESP32S3_MAP, ESP32S3_PERIPHERALS } from '../chips/esp32s3/profile.js';
 import { BOARDS, DEFAULT_BOARD } from '../boards/ats-mini.js';
 import { Md5Context } from './md5.js';
+import { crc32le, crc32be } from './crc32.js';
 import { makeSha } from './sha.js';
 
 export { ESP32S3_MAP };
@@ -74,6 +77,8 @@ export class ESP32S3 {
     this.st7789 = parts.display; // kept: the UI and tests name the panel
     this.si4732 = parts.radio;
     this.sha = new ShaAccel();
+    this.fe = new RfFrontEnd();
+    this.wifiMac = new WifiMacPower();
     this.wifi = parts.wifi;
     this.ble = parts.ble;
     this.lcdCam = this._makeLcdCam();
@@ -992,6 +997,19 @@ export class ESP32S3 {
     this.mmio.set(P.SHA >>> 12, {
       read: (o) => this.sha.read(o),
       write: (o, v) => this.sha.write(o, v),
+    });
+    // Wi-Fi MAC / modem power (0x60033000): the clock-domain handshake the
+    // PHY bring-up waits on after calibration (see src/peripherals/wifi-mac.js).
+    this.mmio.set(P.WIFI_MAC >>> 12, {
+      read: (o) => this.wifiMac.read(o),
+      write: (o, v, mask) => this.wifiMac.write(o, v, mask),
+    });
+    // FE (0x60006000): the RF front-end the PHY calibrates through.  Only the
+    // calibration-step status is real (see src/peripherals/fe.js); the gain and
+    // code registers read back what the firmware wrote.
+    this.mmio.set(P.FE >>> 12, {
+      read: (o) => this.fe.read(o),
+      write: (o, v, mask) => this.fe.write(o, v, mask),
     });
     // TIMG0: timer group with the RTC calibration block the clock init polls.
     this.mmio.set(P.TIMG0 >>> 12, {
@@ -2113,6 +2131,32 @@ export class ESP32S3 {
     }
     this.romStubs.set(0x40000648, (cpu) => { this.uartTx(cpu.ar(2) & 0xff); return 0; }); // uart_tx_one_char
     this.romStubs.set(0x40000654, (cpu) => { this.uartTx(cpu.ar(2) & 0xff); return 0; }); // uart_tx_one_char2
+    // software_reset / software_reset_cpu: on silicon the core restarts from
+    // the ROM.  Here the request is recorded, both cores stop, and `run()`
+    // returns — the host (a test, the UI's RESET, or the stage-20 reboot
+    // helper) decides how to bring the chip up again.  A stub that merely
+    // returned 0 left esp_restart() spinning in its "should never return"
+    // loop and the boot looked hung at the end of the setup wizard.
+    for (const addr of [0x400006d8, 0x400006e4]) {
+      this.romStubs.set(addr, () => {
+        this.resetRequested = { pc: this.cpu.pc, fn: ROM_SYMBOLS[addr] || 'software_reset' };
+        this.note(`reset requested (${this.resetRequested.fn})`);
+        this.cpu.halted = true;
+        if (this.cpu1) this.cpu1.halted = true;
+        return 0;
+      });
+    }
+    // crc32_le / crc32_be: the running-value CRC-32 the ROM exports.  NVS
+    // stamps every page header and entry with crc32_le, so a stub that
+    // returned 0 made the emulated NVS validate everything against 0 (see
+    // src/soc/crc32.js for the trace).
+    const crcBytes = (addr, n) => {
+      const out = new Uint8Array(n >>> 0);
+      for (let i = 0; i < out.length; i++) out[i] = this.read8((addr + i) >>> 0);
+      return out;
+    };
+    this.romStubs.set(0x40001c98, (cpu) => crc32le(crcBytes(cpu.ar(3), cpu.ar(4)), cpu.ar(2))); // crc32_le
+    this.romStubs.set(0x40001ca4, (cpu) => crc32be(crcBytes(cpu.ar(3), cpu.ar(4)), cpu.ar(2))); // crc32_be
     this.romStubs.set(0x40000660, () => 0); // uart_rx_one_char
     this.romStubs.set(0x4000066c, () => 0); // uart_rx_one_char_block
     this.romStubs.set(0x40000600, (cpu) => { // ets_delay_us

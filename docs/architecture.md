@@ -29,7 +29,7 @@ src/soc/image.js                    ← ESP 이미지 / 파티션 테이블 파�
 | 보드 프로필 | `src/boards/ats-mini.js` | 핀맵(I2C·LCD 8080·엔코더·전원), 부품(`display: st7789/i80`, `radio: si4732`), 프리셋 이름 | 주소 공간, CPU 동작 |
 | SoC | `src/soc/esp32s3.js` | 버스 디코드, DRAM/PSRAM/RTC/플래시 윈도우, MMU 테이블, 캐시 컨트롤러, 인터럽트 매트릭스, MMIO 블록, ROM HLE 스텁, 플래시 슬롯 로더 | UI, 렌더링 |
 | CPU | `src/cpu/xtensa.js` | 명령 디코드/실행, 윈도우 레지스터, `LOOP`, 트랩 | 메모리 맵(버스에 위임) |
-| 주변장치 | `src/peripherals/*` | ST7789 명령 파서·프레임버퍼, SI4732 I2C 상태 머신, LCD_CAM+GDMA, 가상 Wi-Fi/BLE, Web Audio | CPU 내부 |
+| 주변장치 | `src/peripherals/*` | ST7789 명령 파서·프레임버퍼, SI4732 I2C 상태 머신, LCD_CAM+GDMA, SHA 가속기, RF 프런트엔드(FE), Wi-Fi MAC 전원, 가상 Wi-Fi/BLE, Web Audio | CPU 내부 |
 
 핵심 규칙: **SoC는 패널도 라디오도 직접 만들지 않습니다.** 보드 프로필이
 `parts.display.driver = 'st7789'` 처럼 선언하면 SoC가 그 드라이버만 인스턴스화하고,
@@ -406,6 +406,45 @@ LovyanGFX의 `Bus_Parallel8`(components/lovyan_gfx …/platforms/esp32s3/Bus_Par
 따라서 실기 창은 `CASET 0..319`(긴 축) · `RASET 35..204`(짧은 축, 35은 모듈이 가린 열)이고,
 `MY`는 이 모듈의 장착 방향이라 다시 뒤집지 않습니다. 회귀는 `tests/stage19.mjs`가
 드라이버와 같은 바이트 시퀀스로 320×170 전체를 채워 좌표를 검사합니다.
+
+### 20단계가 고친 것: PHY 캘리브레이션과 Wi-Fi MAC 전원 핸드셰이크
+
+PHY 블롭이 `phy_init`에서 기다리는 두 지점은 **"요청을 쓰고 상태 비트를 폴링"**하는 같은 모양입니다.
+둘 다 모델에 상태 비트가 없어서 부팅이 그 루프에 앉아 있었습니다.
+
+| 블록 | 레지스터 | 의미 | 모델 |
+|---|---|---|---|
+| RF 프런트엔드 `0x60006000` | `FE+0x140` bit26, `FE+0x144` bit20 | 캘리브레이션 인에이블 / 감쇠·게인 워드 적용 | 스텝을 시작한 쓰기 안에서 완료로 처리 |
+| | `FE+0x174` bit16 | 캘리브레이션 스텝 완료 (하드웨어가 세움) | 위 쓰기가 있으면 set |
+| | `FE+0x0CC`, `FE+0x0E0..0x0F4` | AGC/게인 표·시드 | 쓰기 값 read-back |
+| Wi-Fi MAC `0x60033000` | `0x60033D14` bit1 | 클럭/전원 도메인 요청 (드라이버가 씀) | 그대로 저장 |
+| | `0x60033D14` bit0 | 승인 (하드웨어가 세움) | 요청이 있으면 같은 읽기에서 set |
+
+`src/peripherals/fe.js`, `src/peripherals/wifi-mac.js`가 각각의 블록이고, 트레이스(PC·주소·값)는
+두 파일의 머리말에 적어 두었습니다. 이 두 비트 뒤에 부팅은 `esp_wifi_start()`의 AP 브링업까지
+진행합니다(그 다음은 MAC TX/DMA — 아직 모델링하지 않습니다).
+
+#### ROM `crc32_le`/`crc32_be` (`src/soc/crc32.js`)
+
+ROM `0x40001C98`/`0x40001CA4`는 러닝 값을 인자로 받고 앞뒤 반전이 없는 CRC-32입니다. 스텁이 0을
+돌려주던 동안 NVS는 자기가 쓴 페이지의 체크섬을 0으로 기록하고 0과 비교해 **우연히** 통과했습니다.
+실기 NVS 포맷(`tools/nvs-image.mjs`)으로 만든 이미지가 거부된 원인이 이것입니다. 이제 실기 펌웨어가
+직접 쓴 페이지의 헤더 CRC `0x1A7BE7A4`·엔트리 CRC `0xF0545CB6`와 같은 값을 냅니다.
+
+#### NVS 페이지 포맷 (`tools/nvs-image.mjs`)
+
+ESP-IDF v5.5 `components/nvs_flash/src/nvs_page.hpp`·`nvs_types.hpp`:
+
+```
++0x000  header 32 B: state u32(ACTIVE=0xFFFFFFFE), seq u32, version u8(0xFE),
+                     reserved[19]=0xFF, crc32 u32   (crc = crc32_le(bytes 4..27))
++0x020  entry state table 32 B: 2 bits/entry, EMPTY=0b11, WRITTEN=0b10, LE words
++0x040  entries 32 B: nsIndex u8, type u8, span u8, chunkIndex u8, crc32 u32,
+                      key[16], value[8]   (crc = crc32_le(ns..chunk) → key → value)
+```
+
+네임스페이스 레코드는 `nsIndex=0`·`type=U8`·키=네임스페이스 이름·값=그 인덱스(1부터)입니다.
+실기 펌웨어는 이 페이지를 그대로 받아들이고 자기 네임스페이스를 뒤에 덧붙입니다(인덱스 2·3).
 
 ### SHA 가속기 (0x6003B000) — `esp_wifi_init()` abort의 정체
 

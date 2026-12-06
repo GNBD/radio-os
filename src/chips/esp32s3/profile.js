@@ -69,6 +69,8 @@ export const ESP32S3_PERIPHERALS = {
   TIMG0: 0x6001f000,
   TIMG1: 0x60020000,
   I2S0: 0x6001d000,
+  FE: 0x60006000, // RF front-end (AGC codes, calibration control/status)
+  WIFI_MAC: 0x60033000, // Wi-Fi MAC + modem power/clock handshake
   EFUSE: 0x60007000,
   SENS: 0x60008800,
   RTC_IO: 0x60008400,
