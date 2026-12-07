@@ -16,7 +16,7 @@
     "test:profiles": "node tests/profiles.mjs",
     "test:cpu": "node tests/unit-cpu-extras.mjs",
     "test:stage19": "node tests/stage19.mjs",
-    "test:fw": "node tests/real-firmware-boot.mjs --slots ../repos/miniradio/docs/download/bm/ats-mini-bootloader-v4.bin ../repos/miniradio/docs/download/bm/ats-mini-partitions-v4.bin ../repos/miniradio/docs/download/GNBD_miniradio_1.2.33_app.bin --app --provision 21500000",
+    "test:fw": "node tests/real-firmware-boot.mjs --slots samples/ats-mini-bootloader-v4.bin samples/ats-mini-partitions-v4.bin samples/GNBD_miniradio_1.2.33_app.bin --app --provision 30000000",
     "test:stage20": "node tests/stage20.mjs",
     "test:stage21": "node tests/stage21.mjs",
     "test:stage22": "node tests/stage22.mjs",

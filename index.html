@@ -22,6 +22,13 @@
       <div class="lcd-glow"></div>
     </div>
 
+    <!-- 실기 펌웨어(샘플 부팅 2)는 첫 화면까지 수천만 명령이 도므로, 화면 바로 아래에
+         진행 막대를 둬서 "멈춘 것"으로 보이지 않게 합니다. -->
+    <div class="bootbar hidden" id="bootbar" role="progressbar" aria-label="실기 펌웨어 부팅 진행">
+      <i id="bootbar-fill"></i>
+      <span id="bootbar-text">—</span>
+    </div>
+
     <div class="controls" id="controls" tabindex="0">
       <div class="keypad">
         <button class="btn key" id="btn-left" aria-label="왼쪽 · 엔코더 반시계">◀</button>
@@ -33,7 +40,8 @@
       <div class="under-keys">
         <button class="btn" id="btn-mute" aria-pressed="false">🔊 소리</button>
         <button class="btn" id="btn-reset">RESET</button>
-        <button class="btn primary" id="btn-boot">샘플 부팅</button>
+        <button class="btn primary" id="btn-boot" title="이 저장소에서 생성한 가상 샘플 펌웨어">샘플 부팅 1</button>
+        <button class="btn" id="btn-boot-2" title="내장 실기 이미지 · GNBD miniradio 1.2.33 (10~40초)">샘플 부팅 2 (miniradio)</button>
       </div>
     </div>
 

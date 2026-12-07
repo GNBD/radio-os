@@ -18,6 +18,30 @@ let sampleBuilt = null;
 let audioMode = 'off';
 let appSource = '샘플 펌웨어';
 
+// ------------------------- 내장 실기 이미지 (샘플 부팅 2) -----------------
+// The release images the author actually flashes live in samples/ and are
+// served as plain static files (netlify.toml publishes the repository root), so
+// "boot the real firmware" is one fetch plus the same loadFlashSlots() call the
+// multi-slot flasher uses.  Booting the application directly (boot: 'app') and
+// provisioning the "settings" NVS partition is what makes the firmware skip its
+// first-boot wizard and land on the radio page.
+const FIRMWARE_SAMPLE = {
+  label: 'miniradio 1.2.33',
+  app: 'samples/GNBD_miniradio_1.2.33_app.bin',
+  partitions: 'samples/ats-mini-partitions-v4.bin',
+  bootloader: 'samples/ats-mini-bootloader-v4.bin',
+};
+// How far the real image has to run (both cores): ~17 M instructions to the
+// first panel pixels, ~30 M to the radio page.  The bar is instruction based,
+// so it reads the same on a desktop and on a phone, only slower.
+const FIRMWARE_BOOT_INSNS = 30_000_000;
+const FIRMWARE_BOOT_LIMIT = 60_000_000;
+// A boot that is in flight, or null.  Keeping it outside the run loop lets the
+// status line and the progress bar survive however many frames the boot takes.
+let firmwareBoot = null;
+let bootToken = 0; // bumped by every other boot path; a stale fetch checks it
+let firmwareImages = null; // fetched once per page load
+
 // ------------------------------- render -------------------------------
 function renderLCD() {
   if (soc.st7789.pixelsWritten === lastRender) return;
@@ -40,12 +64,16 @@ function renderLCD() {
 // inside the 6 ms of this frame — the rest simply resumes next frame.
 const STEP_CHUNK = 5000;
 const FRAME_BUDGET_MS = 6;
+// 실기 이미지(샘플 부팅 2)는 사용자가 일부러 기다리는 동안이므로 프레임 예산을 조금 더
+// 씁니다 — 그래도 매 프레임 requestAnimationFrame 으로 양보하므로 화면·버튼은 살아 있습니다.
+const BOOT_FRAME_BUDGET_MS = 12;
 
 function tick() {
   if (!running) return;
   const t0 = performance.now();
+  const budget = firmwareBoot ? BOOT_FRAME_BUDGET_MS : FRAME_BUDGET_MS;
   try {
-    while (performance.now() - t0 < FRAME_BUDGET_MS) {
+    while (performance.now() - t0 < budget) {
       const n = soc.run(STEP_CHUNK);
       if (!n || soc.cpu.halted) break;
     }
@@ -76,6 +104,11 @@ function stop() {
 }
 
 function showHalt(msg) {
+  // a halted CPU ends any 실기 부팅 that was being watched
+  firmwareBoot = null;
+  hideBootBar();
+  const btn = $('btn-boot-2');
+  if (btn) btn.disabled = false;
   const el = $('halt');
   if (el) {
     el.classList.remove('hidden');
@@ -98,6 +131,9 @@ function hideHalt() {
 // ------------------------------- boot ---------------------------------
 function bootSample() {
   stop();
+  bootToken++;
+  firmwareBoot = null;
+  hideBootBar();
   sampleBuilt = sampleBuilt || buildSampleFirmware();
   soc.loadBinary(sampleBuilt.image, { mode: 'app' });
   appSource = '샘플 펌웨어';
@@ -106,6 +142,169 @@ function bootSample() {
   lastRender = -1;
   start();
   setTimeout(() => { $('uart').scrollTop = $('uart').scrollHeight; }, 300);
+}
+
+// ---------------------- boot the real firmware (sample 2) -------------
+// Pipeline stages of the real image, taken from the UART lines it prints.  The
+// status line and the bar name the stage so a 20-second wait never looks dead.
+const FIRMWARE_STAGES = [
+  [/main: start band=/, '라디오 화면 그리는 중'],
+  [/si4732: init ok/, 'SI4732 초기화'],
+  [/audio: init ok|battery: init ok/, '배터리 · 오디오'],
+  [/display: .*(init ok|sprite)/, '패널 그리는 중'],
+  [/encoder: EC11 init/, '엔코더 · EIBI'],
+  [/eibi: LittleFS mounted|eibi: LittleFS total/, 'LittleFS 마운트'],
+  [/Calling app_main/, 'app_main()'],
+  [/main_task: Started/, 'main_task 시작'],
+  [/app_init: App version/, 'app_init · 힙 초기화'],
+  [/SPI SRAM memory test OK/, 'PSRAM 검사 완료'],
+  [/cpu_start: Multicore app/, '코어 기동 · PSRAM 검사'],
+];
+
+function firmwareStage(uart) {
+  for (const [re, name] of FIRMWARE_STAGES) if (re.test(uart)) return name;
+  return 'PSRAM 검사';
+}
+
+function bootBar(pct, text) {
+  const bar = $('bootbar');
+  const fill = $('bootbar-fill');
+  const label = $('bootbar-text');
+  if (bar) bar.classList.remove('hidden');
+  if (fill) fill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  if (label) label.textContent = text;
+}
+
+function hideBootBar() {
+  const bar = $('bootbar');
+  if (bar) bar.classList.add('hidden');
+}
+
+/** Where the real-firmware boot has got to: { pct, stage, secs, text }. */
+function firmwareProgress() {
+  if (firmwareBoot.state === 'loading') {
+    return {
+      pct: 0,
+      stage: '내장 이미지 불러오는 중',
+      secs: 0,
+      text: `실기 ${FIRMWARE_SAMPLE.label} 내장 이미지 불러오는 중… (${FIRMWARE_SAMPLE.app})`,
+    };
+  }
+  const total = soc.cpu.insns + soc.cpu1.insns;
+  const insns = Math.max(0, total - firmwareBoot.baseInsns);
+  const pct = Math.min(99, Math.floor((insns / FIRMWARE_BOOT_INSNS) * 100));
+  const stage = firmwareStage(soc.uartText());
+  const secs = (performance.now() - firmwareBoot.startedAt) / 1000;
+  return {
+    pct,
+    stage,
+    secs,
+    text: `실기 miniradio 부팅 중… ${pct}% · ${total.toLocaleString()} 명령 · ${stage} · ${secs.toFixed(1)}s`,
+  };
+}
+
+/**
+ * End the boot display once the radio page is on the panel (the firmware logs
+ * `main: start band=…` and then pushes the frame, ~246,500 px).  Returns true
+ * when it finished this call, so the caller can draw the normal status line.
+ */
+function checkFirmwareBoot() {
+  if (!firmwareBoot || firmwareBoot.state !== 'booting') return false;
+  const total = soc.cpu.insns + soc.cpu1.insns;
+  const insns = Math.max(0, total - firmwareBoot.baseInsns);
+  const uart = soc.uartText();
+  const radioPage = /main: start band=/.test(uart) && soc.st7789.pixelsWritten >= 240000;
+  const stalled = soc.cpu.halted || insns >= FIRMWARE_BOOT_LIMIT;
+  if (!radioPage && !stalled) return false;
+
+  const secs = (performance.now() - firmwareBoot.startedAt) / 1000;
+  firmwareBoot = null;
+  hideBootBar();
+  const btn = $('btn-boot-2');
+  if (btn) btn.disabled = false;
+  if (radioPage) {
+    appSource = `실기 ${FIRMWARE_SAMPLE.label}`;
+    $('load-status').textContent =
+      `실기 ${FIRMWARE_SAMPLE.label} · 부팅 완료 (${secs.toFixed(1)}초, ${total.toLocaleString()} 명령)`;
+    soc.note(`내장 실기 이미지 부팅 완료 — ${secs.toFixed(1)}초, ${total.toLocaleString()} 명령`);
+  } else {
+    $('load-status').textContent =
+      `실기 ${FIRMWARE_SAMPLE.label} · 아직 부팅 중 (${(insns / 1e6).toFixed(1)}M 명령) — UART 콘솔을 확인하세요`;
+  }
+  return true;
+}
+
+async function fetchSampleBin(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+/** 샘플 부팅 2 — 내장한 실기 릴리스 이미지를 불러와 그대로 부팅합니다. */
+async function bootFirmwareSample() {
+  const token = ++bootToken;
+  stop();
+  hideHalt();
+  const btn = $('btn-boot-2');
+  if (btn) btn.disabled = true;
+  firmwareBoot = { state: 'loading', baseInsns: 0, startedAt: performance.now() };
+  appSource = `실기 ${FIRMWARE_SAMPLE.label}`;
+  bootBar(0, '실기 이미지 불러오는 중…');
+  $('load-status').textContent = '내장 실기 이미지 불러오는 중…';
+  try {
+    // The images are re-used on every press: one 1.7 MB download per page load,
+    // not per boot.
+    if (!firmwareImages) {
+      $('flash-status').textContent = 'samples/ 에서 앱 · 파티션 테이블 · 부트로더를 불러옵니다';
+      const [app, partitions, bootloader] = await Promise.all([
+        fetchSampleBin(FIRMWARE_SAMPLE.app),
+        fetchSampleBin(FIRMWARE_SAMPLE.partitions),
+        fetchSampleBin(FIRMWARE_SAMPLE.bootloader),
+      ]);
+      firmwareImages = { app, partitions, bootloader };
+    }
+    if (token !== bootToken) return; // another boot took over while we fetched
+    const { app, partitions, bootloader } = firmwareImages;
+    if (btn) btn.disabled = false;
+
+    const report = soc.loadFlashSlots({ bootloader, partitions, app, boot: 'app', provision: true });
+
+    // reflect what was loaded in the multi-slot panel, so the flasher agrees
+    const names = {
+      bootloader: [FIRMWARE_SAMPLE.bootloader.split('/').pop(), bootloader.length],
+      partitions: [FIRMWARE_SAMPLE.partitions.split('/').pop(), partitions.length],
+      app: [FIRMWARE_SAMPLE.app.split('/').pop(), app.length],
+    };
+    for (const [slot, [name, size]] of Object.entries(names)) {
+      const el = $('slot-' + slot + '-name');
+      if (el) el.textContent = `내장 · ${name} · ${fmtBytes(size)}`;
+    }
+    $('slot-app-offset-label').textContent = `0x${APP_DEFAULT_OFFSET.toString(16)} (자동)`;
+
+    const placed = report.slots.map((s) => `${s.name} 0x${s.offset.toString(16)} (${s.size} B)`).join(' · ');
+    $('load-status').textContent =
+      `실기 ${FIRMWARE_SAMPLE.label} · ${fmtBytes(app.length)} · 부팅 중 (10~40초) — 화면이 서서히 채워집니다`;
+    $('flash-status').textContent = `부팅: 앱 직부팅 · 앱 0x${report.appOffset.toString(16)} · ${placed}`;
+
+    firmwareBoot = {
+      state: 'booting',
+      baseInsns: soc.cpu.insns + soc.cpu1.insns,
+      startedAt: performance.now(),
+    };
+    lastRender = -1;
+    start();
+  } catch (e) {
+    if (token !== bootToken) return;
+    firmwareBoot = null;
+    hideBootBar();
+    if (btn) btn.disabled = false;
+    const hint = /Failed to fetch|NetworkError|not ok/i.test(e.message) || e instanceof TypeError
+      ? ' — 내장 이미지는 http(s) 로 열어야 불러옵니다 (python3 -m http.server 8000)'
+      : '';
+    $('load-status').textContent = '내장 실기 이미지를 불러오지 못했습니다: ' + e.message + hint;
+    $('statusline').classList.add('warn');
+    $('statusline').textContent = '내장 실기 이미지 불러오기 실패: ' + e.message + hint;
+  }
 }
 
 // ------------------------------- panels -------------------------------
@@ -175,6 +374,16 @@ function updatePanels() {
 function updateStatusLine() {
   const el = $('statusline');
   if (!el || soc.cpu.halted) return;
+  // 실기 이미지 부팅 중에는 진행률 · 명령 수 · 단계 · 경과 시간을 계속 보여 줍니다.
+  if (firmwareBoot) {
+    if (!checkFirmwareBoot()) {
+      const p = firmwareProgress();
+      el.textContent = p.text;
+      bootBar(p.pct, `${p.pct}% · ${p.stage}${p.secs ? ` · ${p.secs.toFixed(1)}s` : ''}`);
+      return;
+    }
+    // the boot just finished this tick — draw the normal line below
+  }
   const uart = soc.uartText();
   const lastLine = uart.trim().split('\n').filter(Boolean).pop() || '';
   const lcd = soc.st7789;
@@ -433,6 +642,9 @@ function renderFlashMap(report) {
 
 function flashAndBoot() {
   stop();
+  bootToken++;
+  firmwareBoot = null;
+  hideBootBar();
   try {
     const asked = parseOffset($('slot-app-offset').value);
     // 0x0 and "empty" both mean "let the loader choose" for a single app image:
@@ -469,6 +681,9 @@ function flashAndBoot() {
 $('btn-flash').onclick = flashAndBoot;
 $('btn-flash-clear').onclick = () => {
   stop();
+  bootToken++;
+  firmwareBoot = null;
+  hideBootBar();
   mergedBytes = null;
   for (const k of Object.keys(slotBytes)) slotBytes[k] = null;
   for (const k of Object.keys(slotBytes)) {
@@ -483,6 +698,7 @@ $('btn-flash-clear').onclick = () => {
 
 $('btn-reset').onclick = reset;
 $('btn-boot').onclick = bootSample;
+$('btn-boot-2').onclick = () => { bootFirmwareSample(); };
 // the button sits inside <summary>, so keep the click from toggling the panel
 $('btn-clear').onclick = (e) => {
   if (e && e.stopPropagation) e.stopPropagation();

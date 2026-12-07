@@ -101,7 +101,43 @@ main {
 .btn.key.long { font-size: 12px; letter-spacing: 1.5px; }
 .btn.key.long:active { background: #3a2a12; border-color: var(--amber); }
 .key-hint { text-align: center; }
-.under-keys { display: grid; grid-template-columns: 1fr 1fr 1.2fr; gap: 8px; }
+/* 🔊 소리 / RESET / 샘플 부팅 1 / 샘플 부팅 2 — four buttons that wrap on a
+   narrow phone instead of squeezing the longer label. */
+.under-keys { display: flex; flex-wrap: wrap; gap: 8px; }
+.under-keys .btn { flex: 1 1 auto; min-width: 88px; white-space: nowrap; }
+.under-keys .btn.primary { flex-grow: 1.2; }
+#btn-boot-2 { flex-grow: 1.6; }
+
+/* 실기 펌웨어 부팅 진행 막대 (샘플 부팅 2) — the LCD stays black for the first
+   ~17 M instructions, so this is the thing that shows the page is alive. */
+.bootbar {
+  position: relative;
+  height: 24px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #0b1018;
+  overflow: hidden;
+}
+.bootbar i {
+  position: absolute;
+  left: 0; top: 0; bottom: 0;
+  width: 0;
+  background: linear-gradient(90deg, rgba(255,179,64,.45), rgba(255,179,64,.18));
+  transition: width .25s linear;
+}
+.bootbar span {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  padding: 0 8px;
+  font: 11px/1 var(--mono);
+  color: #ffd9a0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 .buttons { display: grid; gap: 8px; }
 .btn {

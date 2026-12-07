@@ -3,6 +3,7 @@
 //
 //   node tests/ui-smoke.mjs
 import fs from 'node:fs';
+import path from 'node:path';
 import { checkBrowserSafe } from './lib/browser-safe.mjs';
 
 let failures = 0;
@@ -110,6 +111,21 @@ globalThis.FileReader = class {
 };
 globalThis.performance = globalThis.performance || { now: () => Date.now() };
 globalThis.Audio = class {};
+
+// `fetch` is how 샘플 부팅 2 pulls the embedded images out of samples/.  The page
+// asks for them with a relative URL; here that is a file under the repo root.
+const fetchLog = [];
+globalThis.fetch = async (url) => {
+  fetchLog.push(String(url));
+  const file = path.join(process.cwd(), String(url));
+  if (!fs.existsSync(file)) return { ok: false, status: 404, async arrayBuffer() { return new ArrayBuffer(0); } };
+  const buf = fs.readFileSync(file);
+  return {
+    ok: true,
+    status: 200,
+    async arrayBuffer() { return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength); },
+  };
+};
 
 // set interval to a no-op collector so the process can exit
 const intervals = [];
@@ -236,6 +252,70 @@ ok(/앱 0x10000/.test(els.get('flash-status').textContent),
 const mapHtml = els.get('flash-map').innerHTML;
 ok(/class="gap"/.test(mapHtml) && /class="seg"/.test(mapHtml), 'flash map draws gap + segments');
 ok(!/margin-left/.test(mapHtml), 'flash map no longer uses margin-left (segments cannot overlap)');
+
+// ---- 샘플 부팅 2: the embedded real miniradio image -----------------------
+// The static images the button fetches have to exist, be the right kind of file
+// and be wired to the button — the fetch path is exercised below against them.
+{
+  const samples = [
+    ['samples/GNBD_miniradio_1.2.33_app.bin', 0xe9, '앱 이미지 (ESP 0xE9)'],
+    ['samples/ats-mini-partitions-v4.bin', 0xaa, '파티션 테이블 (0xAA50)'],
+    ['samples/ats-mini-bootloader-v4.bin', 0xe9, '2차 부트로더 (ESP 0xE9)'],
+  ];
+  for (const [file, magic, what] of samples) {
+    const exists = fs.existsSync(file);
+    const bytes = exists ? fs.readFileSync(file) : null;
+    ok(exists && bytes.length > 0, `${file} is shipped for the static site`,
+      exists ? `${(bytes.length / 1024).toFixed(1)} KB` : 'missing');
+    ok(!!bytes && bytes[0] === magic, `${file} starts like ${what}`,
+      bytes ? '0x' + bytes[0].toString(16) : 'missing');
+  }
+  const pt = fs.existsSync('samples/ats-mini-partitions-v4.bin')
+    ? fs.readFileSync('samples/ats-mini-partitions-v4.bin') : null;
+  ok(!!pt && pt[1] === 0x50, 'partition table magic is 0xAA50', pt ? '0x' + pt[0].toString(16) + pt[1].toString(16) : 'missing');
+}
+ok(ids.includes('btn-boot-2'), 'index.html has the 샘플 부팅 2 button');
+ok(els.get('btn-boot') && /샘플 부팅 1/.test(fs.readFileSync('index.html', 'utf8')),
+  'the original sample boot button is kept as 샘플 부팅 1');
+ok(typeof els.get('btn-boot-2').onclick === 'function', '샘플 부팅 2 button is wired');
+
+// click it: fetch the three images, programme every slot, start booting
+fetchLog.length = 0;
+els.get('btn-boot-2').onclick();
+for (let i = 0; i < 4; i++) await new Promise((r) => setTimeout(r, 0));
+ok(fetchLog.includes('samples/GNBD_miniradio_1.2.33_app.bin'), 'sample 2 fetches the app image', fetchLog.join(' '));
+ok(fetchLog.includes('samples/ats-mini-partitions-v4.bin'), 'sample 2 fetches the partition table');
+ok(fetchLog.includes('samples/ats-mini-bootloader-v4.bin'), 'sample 2 fetches the bootloader');
+ok(/실기 miniradio 1\.2\.33/.test(els.get('load-status').textContent), 'load status names the embedded image',
+  els.get('load-status').textContent);
+ok(/앱 직부팅/.test(els.get('flash-status').textContent) && /0x10000/.test(els.get('flash-status').textContent),
+  'sample 2 boots the app directly at 0x10000', els.get('flash-status').textContent);
+ok(/NVS settings \(provisioned\)/.test(els.get('flash-status').textContent),
+  'sample 2 provisions the settings partition', els.get('flash-status').textContent);
+ok(/partition table 0x8000/.test(els.get('flash-status').textContent)
+  && /bootloader 0x0/.test(els.get('flash-status').textContent),
+  'the partition table and bootloader are in the flash map too', els.get('flash-status').textContent);
+
+// status line + progress bar report the boot while it runs
+for (const fn of intervals) fn();
+ok(/실기 miniradio 부팅 중…/.test(els.get('statusline').textContent), 'status line says the real firmware is booting',
+  els.get('statusline').textContent);
+ok(/명령/.test(els.get('statusline').textContent), 'status line shows the instruction count');
+ok(!els.get('bootbar').classList.contains('hidden'), 'progress bar is visible while booting');
+ok(typeof els.get('bootbar-text').textContent === 'string' && els.get('bootbar-text').textContent.length > 0,
+  'progress bar carries a stage label', els.get('bootbar-text').textContent);
+for (let i = 0; i < 60 && rafQueue.length; i++) rafQueue.shift()();
+for (const fn of intervals) fn();
+const insnsNow = Number((/([\d,]+) 명령/.exec(els.get('statusline').textContent) || [])[1]?.replace(/,/g, '') || 0);
+ok(insnsNow > 0, 'the emulated CPU is executing the fetched image', `${insnsNow} insns`);
+ok(/PSRAM|코어|main_task|app_init|패널|LittleFS|SI4732|라디오/.test(els.get('bootbar-text').textContent),
+  'progress bar names a real boot stage', els.get('bootbar-text').textContent);
+
+// RESET leaves the real-firmware boot and goes back to 샘플 부팅 1
+els.get('btn-reset').onclick();
+ok(els.get('bootbar').classList.contains('hidden'), 'RESET hides the progress bar');
+ok(/샘플 펌웨어|샘플 이미지/.test(els.get('load-status').textContent), 'RESET boots the built-in sample again',
+  els.get('load-status').textContent);
 
 console.log(failures ? `\n${failures} FAILED` : '\nALL PASSED');
 process.exit(failures ? 1 : 0);

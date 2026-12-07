@@ -38,12 +38,13 @@ python3 -m http.server 8000
 # 브라우저에서 http://localhost:8000/index.html
 ```
 
-페이지를 열면 내장 샘플 펌웨어가 자동으로 부팅합니다. **샘플 부팅** 버튼으로 언제든 다시 부팅할 수 있습니다.
+페이지를 열면 저장소에서 생성한 내장 샘플 펌웨어가 자동으로 부팅합니다. **샘플 부팅 1** 은 그 가상 샘플을,
+**샘플 부팅 2 (miniradio)** 는 저장소에 **내장한 실기 릴리스 이미지**(`GNBD miniradio 1.2.33`)를 그대로 불러와 부팅합니다(아래 「샘플 부팅 2 — 실기 miniradio 내장」).
 
 화면은 한 눈에 보이는 부분과 접어 둔 부분으로 나뉩니다.
 
 - **보이는 것**: 320×170 LCD · 큰 **◀ OK ▶ LONG** 네 버튼 · **.bin 올리기** · **상태 한 줄** ·
-  **🔊 소리 / RESET / 샘플 부팅**.
+  **🔊 소리 / RESET / 샘플 부팅 1 / 샘플 부팅 2 (miniradio)**.
 - **접힌 것** (`+` 를 눌러 펼침): 가상 플래시 멀티 슬롯 · CPU 레지스터 · UART0 콘솔 · 가상 SI4732 ·
   가상 무선 · 핀맵 · 주변장치/로그.
 
@@ -61,6 +62,25 @@ python3 -m http.server 8000
 5. **오디오 소스** — FM 방송 / CW / RTTY / SSTV / MP3 중 선택(Web Audio 합성). MP3는 로컬 파일을 고릅니다.
 6. **가상 무선** — Wi-Fi 켬/끔·스캔·연결, BLE 켬/끔·광고. 상태는 CPU와 무관한 가상 상태 머신입니다(아래 한계 참고).
 7. **커스텀 핀맵 · 블록2** — LCD/I2C/엔코더/오디오(ADC GPIO11 또는 I2S 12·13·14) 핀을 바꾸고 저장하면 가상 주변장치가 그 핀을 따라갑니다(localStorage).
+
+### 샘플 부팅 2 — 실기 miniradio 내장
+
+**샘플 부팅 2 (miniradio)** 를 누르면 `samples/` 에 들어 있는 실기 릴리스 이미지를 `fetch()` 로 받아
+16 MB 가상 플래시에 굽고, **앱 직부팅 + `settings` NVS 프로비저닝**으로 바로 라디오 화면까지 갑니다
+(부트로더는 플래시 맵을 실기와 같게 두려고 `0x0` 에 함께 기록).
+
+| 파일 | 오프셋 | 크기 |
+|---|---|---|
+| `samples/GNBD_miniradio_1.2.33_app.bin` | `0x10000` (앱 `factory`) | 1,775,152 B |
+| `samples/ats-mini-partitions-v4.bin` | `0x8000` | 3,072 B |
+| `samples/ats-mini-bootloader-v4.bin` | `0x0` | 20,000 B |
+
+- 이미지는 `GNBD/miniradio` 릴리스에서 가져온 그대로이며, SHA-256 은 [`samples/README.md`](samples/README.md) 에 적어 두었습니다. 빌드 단계가 없으므로(`publish = "."`) 이 폴더도 사이트에 정적으로 함께 배포됩니다.
+- 실기 이미지는 **첫 화면(스플래시)까지 약 1,700만 명령, 라디오 화면까지 약 3,000만 명령**이 돕니다. 데스크톱에서 10~20초, 폰에서 30~40초 걸리므로 그동안 화면 아래 **진행 막대**와 상태줄이 `실기 miniradio 부팅 중… 42% · 12,345,678 명령 · 패널 그리는 중 · 8.4s` 처럼 **명령 수와 UART 단계**를 계속 보여 줍니다(멈춘 것으로 보이지 않게).
+- 부팅 중에는 프레임 예산을 6 ms → 12 ms 로 늘려 조금 더 빨리 진행하되, 매 프레임 양보하므로 버튼과 화면은 살아 있습니다.
+- 부팅이 끝나면 상태줄이 `실기 miniradio 1.2.33` · `SI4732 97.50 MHz` 를 보여 주고, ◀ ▶ 로 엔코더를 돌리면 실제 펌웨어가 `FM_TUNE_FREQ` 를 보내 주파수가 바뀝니다(97.50 → 97.60 MHz).
+- 두 번째 누를 때는 이미 받아 둔 이미지를 그대로 써서 다시 내려받지 않습니다.
+- `index.html` 을 `file://` 로 열면 브라우저가 `fetch` 를 막으므로, 내장 이미지는 `python3 -m http.server` 같은 정적 서버로 열어야 합니다(실패하면 상태줄이 그 이유를 알려 줍니다).
 
 ## 1-1. 문서
 
@@ -1405,11 +1425,14 @@ node tests/multi-slot.mjs [app.bin] [partitions.bin] [bootloader.bin]
                                       # 멀티 슬롯 플래시 배치·부팅 경로·머지 이미지 자동 인식
 node tests/stage19.mjs                 # 19단계 회귀: 8080 버스 바이트 규약 · 창/오프셋 · SHA · PHY 표
 node tests/stage20.mjs                 # 20단계 회귀: FE 캘리브레이션 비트 · MAC 전원 승인 · crc32_le/be · NVS 이미지 · 실기 PHY 완료
-node tests/ui-smoke.mjs               # DOM 셰임으로 index.html UI 배선 검사(전역 키 · OK 음소거 없음 · 앱 .bin 0x10000)
+node tests/ui-smoke.mjs               # DOM 셰임으로 index.html UI 배선 검사(전역 키 · OK 음소거 없음 · 앱 .bin 0x10000 · 샘플 부팅 2 fetch/슬롯 배치)
 node tests/real-firmware-boot.mjs path/to/app.bin [maxInsns]
                                       # 실기 .bin 실행 트레이스(도달 범위·정지 지점·UART·ROM 호출)
 node tests/real-firmware-boot.mjs --slots bootloader.bin partitions.bin app.bin [--app] [maxInsns]
                                       # 슬롯 3개를 굽고 부트로더 또는 앱부터 실행 (--app = 앱 직부팅)
+node tests/real-firmware-boot.mjs --slots samples/ats-mini-bootloader-v4.bin \
+  samples/ats-mini-partitions-v4.bin samples/GNBD_miniradio_1.2.33_app.bin --app --provision 30000000
+                                      # 샘플 부팅 2 가 쓰는 내장 이미지 그대로 — 라디오 화면(246,500 px)까지
 ```
 
 `boot-test`가 확인하는 것:
@@ -1453,6 +1476,7 @@ src/peripherals/audio.js     Web Audio 합성(방송/CW/RTTY/SSTV/MP3)
 src/tools/asm.js             미니 Xtensa 어셈블러(샘플 펌웨어 생성용)
 src/tools/firmware-gen.js    내장 샘플 .bin 생성기
 src/tools/splash.js          샘플 부팅 화면 렌더러(호스트 측)
+samples/                     내장 실기 이미지(샘플 부팅 2): miniradio 1.2.33 앱 · V4 파티션/부트로더
 tests/…                      인코딩 코퍼스 + 부팅 테스트 + UI 스모크 + 실기 .bin 트레이스
 tools/frame-dump.mjs         프레임버퍼 → PPM
 ```
@@ -1504,4 +1528,6 @@ ROM 주소는 ESP-IDF `esp32s3.rom.ld`·`esp32s3.rom.libc.ld`의 실제 주소�
 
 ## 7. 라이선스
 
-이 저장소의 코드는 프로젝트 라이선스를 따릅니다. 샘플 펌웨어/스플래시는 이 저장소에서 생성한 것이고, 실기 펌웨어 바이너리는 포함하지 않습니다.
+이 저장소의 코드는 프로젝트 라이선스를 따릅니다. 샘플 펌웨어/스플래시는 이 저장소에서 생성한 것입니다.
+`samples/` 의 실기 이미지는 이 저장소의 저자(@GNBD)가 배포하는 `GNBD/miniradio` 릴리스와 ATS-Mini V4
+부트로더/파티션 테이블을 **샘플 부팅 2 용으로 그대로** 넣은 것이며, 다른 펌웨어 바이너리는 포함하지 않습니다.
