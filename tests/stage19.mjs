@@ -298,7 +298,7 @@ console.log('== real firmware (only when the image is present) ==');
     soc.loadFlashSlots({ partitions: new Uint8Array(fs.readFileSync(part)),
       app: new Uint8Array(fs.readFileSync(fw)), boot: 'app' });
     let stop = 'budget';
-    try { soc.run(9_600_000); } catch (e) { stop = e.message; }
+    try { soc.run(12_000_000); } catch (e) { stop = e.message; }
     const uart = soc.uartText();
     ok(/display: LovyanGFX init ok/.test(uart), 'display_init() passes');
     ok(/sprite 320x170/.test(uart), 'the PSRAM sprite is created');

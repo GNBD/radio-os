@@ -17,6 +17,7 @@ import { Pcnt, PCNT_BASE } from '../peripherals/pcnt.js';
 import { ShaAccel } from '../peripherals/sha.js';
 import { RfFrontEnd } from '../peripherals/fe.js';
 import { WifiMacPower } from '../peripherals/wifi-mac.js';
+import { UsbSerialJtag, USB_SERIAL_JTAG_BASE } from '../peripherals/usb-serial-jtag.js';
 import { VirtualWifi, VirtualBle } from '../peripherals/wireless.js';
 import { PinMap } from '../peripherals/pinmap.js';
 import { parseImage, parsePartitions, findAppPartition, classify } from './image.js';
@@ -83,6 +84,9 @@ export class ESP32S3 {
     this.sha = new ShaAccel();
     this.fe = new RfFrontEnd();
     this.wifiMac = new WifiMacPower();
+    // USB CDC console (0x60038000): the Arduino core with CDCOnBoot=cdc sends
+    // every log line and `Serial.print` here instead of UART0.
+    this.usbjtag = new UsbSerialJtag(this);
     this.wifi = parts.wifi;
     this.ble = parts.ble;
     this.lcdCam = this._makeLcdCam();
@@ -143,8 +147,11 @@ export class ESP32S3 {
     this.extmemRegs[0x060 >>> 2] = 0x000003; // ICACHE_CTRL: ENABLE | SIZE_MODE
     this.sysregs = new Uint32Array(0x1000 / 4);
     this.intrRegs = new Uint32Array(0x1000 / 4);
+    // Rows the firmware has actually programmed (a 0 there is interrupt 0).
+    this.intrProg = new Uint8Array(0x1000 / 4);
     this.pending = [0, 0]; // asserted CPU interrupt numbers, per core (bit mask)
-    this.levelSrc = new Uint8Array(128); // last level of each matrix source
+    this.levelSrc = new Uint8Array(128);
+    this.coreSrcLevel = new Map(); // per-core matrix source levels (cross-core IPI)
     this.systimer = {
       target: [0n, 0n, 0n],   // TARGETn: the value the firmware programs
       realTarget: [0n, 0n, 0n], // REAL_TARGET: what the comparator actually uses
@@ -1013,7 +1020,17 @@ export class ESP32S3 {
     });
     this.mmio.set(P.INTR >>> 12, {
       read: (o) => this._intrRead(o),
-      write: (o, v) => { this.intrRegs[o >>> 2] = v >>> 0; },
+      write: (o, v) => {
+        const idx = o >>> 2;
+        this.intrRegs[idx] = v >>> 0;
+        this.intrProg[idx] = 1;
+        // A source whose level was already asserted before the firmware
+        // programmed its row (esp_intr_alloc() runs after the first IPIs) must
+        // still be delivered now that the row is real.
+        const core = idx >= 0x200 ? 1 : 0;
+        const src = idx & 0x1ff;
+        this._reapplySource(core, src);
+      },
     });
     // I2C_ANA_MST (0x6000E000): the analog I2C master used to program the PHY
     // and BBPLL.  There is no radio behind it here, so a command is complete as
@@ -1082,6 +1099,12 @@ export class ESP32S3 {
     this.mmio.set(P.SHA >>> 12, {
       read: (o) => this.sha.read(o),
       write: (o, v) => this.sha.write(o, v),
+    });
+    // USB Serial/JTAG (0x60038000): the USB-CDC console block, a terminal with
+    // an always-attached host (see src/peripherals/usb-serial-jtag.js).
+    this.mmio.set(USB_SERIAL_JTAG_BASE >>> 12, {
+      read: (o) => this.usbjtag.read(o),
+      write: (o, v) => this.usbjtag.write(o, v),
     });
     // Wi-Fi MAC / modem power (0x60033000): the clock-domain handshake the
     // PHY bring-up waits on after calibration (see src/peripherals/wifi-mac.js).
@@ -1836,13 +1859,60 @@ export class ESP32S3 {
     }
     if (o >= 0x030 && o <= 0x03c && (o & 3) === 0) {
       // SYSTEM_CPU_INTR_FROM_CPU_0..3 (0x600C0030..3C): the cross-core IPI
-      // mailboxes.  Writing 1 raises the matching matrix source on that core,
-      // the receiving core clears it by writing 0 — this is exactly what IDF's
-      // crosscore_int_ll_trigger/clear_interrupt do, and what FreeRTOS uses
-      // for portYIELD / esp_ipc wake-ups.
+      // mailboxes, one register per *target core*.
+      //
+      //   crosscore_int_ll_trigger_interrupt(core_id):
+      //       WRITE_PERI_REG(SYSTEM_CPU_INTR_FROM_CPU_<core_id>, 1)
+      //   crosscore_int_ll_clear_interrupt(core_id):
+      //       WRITE_PERI_REG(SYSTEM_CPU_INTR_FROM_CPU_<core_id>, 0)
+      //
+      // so register n belongs to core n: it raises the interrupt *on that core
+      // only*, and that core clears it by writing 0 back to the same register
+      // (see components/esp_system/crosscore_int.c: esp_crosscore_isr() first
+      // calls crosscore_int_ll_clear_interrupt(esp_cpu_get_core_id())).
+      //
+      // Stage 7 modelled this as one matrix source per register asserted on
+      // *both* cores.  With FreeRTOS SMP that deadlocks the scheduler: a core
+      // that pokes the other one raises the level in its own matrix too, its
+      // ISR then clears the register of its own core id (a different source),
+      // and the line never deasserts.  Interrupt 6 stayed pending forever and
+      // `prvSelectHighestPriorityTaskSMP()` never handed the CPU to a task it
+      // had just made ready.
       const core = (o - 0x030) >> 2;
+      // The mailbox registers are one per source (SYSTEM_CPU_INTR_FROM_CPU_n
+      // raises matrix source FROM_CPU_INTRn); both cores' matrices may map it,
+      // and each core masks it through its own INTENABLE.
       this._setLevelSource(FROM_CPU_INTR_SOURCE + core, v !== 0);
     }
+  }
+
+  /**
+   * Drive one interrupt-matrix source on a single core.  Peripheral sources
+   * that are visible from both cores use `_setLevelSource`; this one is for the
+   * cross-core mailboxes, where the register selects the receiving core.
+   */  _reapplySource(core, src) {
+    const idx = src + core * 0x200;
+    if (!this.intrProg[idx]) return;
+    const n = this.intrRegs[idx] & 0x1f;
+    if (n >= 32) return;
+    const asserted = (this.coreSrcLevel.get(core * 128 + src) || 0) === 1
+      || (this.levelSrc[src] || 0) === 1;
+    const bit = (1 << n) >>> 0;
+    if (asserted) this.pending[core] = (this.pending[core] | bit) >>> 0;
+    else this.pending[core] = (this.pending[core] & ~bit) >>> 0;
+  }
+
+  _raiseCoreSource(core, src, level) {
+    const key = core * 128 + src;
+    const now = level ? 1 : 0;
+    if ((this.coreSrcLevel.get(key) || 0) === now) return;
+    this.coreSrcLevel.set(key, now);
+    const reg = this.intrRegs[src + core * 0x200] >>> 0;
+    const n = reg & 0x1f;
+    if (((this.intrProg[src + core * 0x200] || 0) === 0) || n >= 32) return;
+    const bit = (1 << n) >>> 0;
+    if (now) this.pending[core] = (this.pending[core] | bit) >>> 0;
+    else this.pending[core] = (this.pending[core] & ~bit) >>> 0;
   }
 
   // =====================  interrupt matrix  ===========================
@@ -1982,8 +2052,14 @@ export class ESP32S3 {
   // =====================  interrupt controller  =========================
   /** CPU interrupt number mapped to a peripheral's matrix slot (or -1). */
   mappedIntr(regOffset) {
-    const n = (this.intrRegs[regOffset >>> 2] >>> 0) & 0x1f;
-    return this.intrRegs[regOffset >>> 2] === 0 && n === 0 ? -1 : n;
+    // A row that the firmware has written is a real mapping even when the
+    // value is 0: CPU interrupt 0 is a legitimate target, and IDF's
+    // esp_intr_alloc() did hand it out on CPU1 (FROM_CPU_INTR1 -> interrupt 0).
+    // Reading "0 means unmapped" kept that IPI from ever being delivered.
+    const i = regOffset >>> 2;
+    if (((this.intrProg[i] || 0) === 0)) return -1;
+    const n = (this.intrRegs[i] >>> 0) & 0x1f;
+    return n >= 32 ? -1 : n;
   }
 
   raisePeripheral(regOffset) {
@@ -1999,6 +2075,18 @@ export class ESP32S3 {
   }
 
   _refreshInterrupts() {
+    // USB frames: the Serial/JTAG controller sees one SOF per 1 ms frame while
+    // a host is attached, which is what `HWCDC::isPlugged()` reads.  Drive it
+    // off the CPU clock so the cadence does not depend on how often the
+    // interrupt model is refreshed.
+    if (this.usbjtag) {
+      const frame = Math.floor(this.clockCycles / 80000); // 1 ms at the board's 80 MHz CPU clock
+      if (frame !== this._usbFrame) {
+        const n = Math.min(8, frame - (this._usbFrame || 0));
+        this._usbFrame = frame;
+        for (let i = 0; i < n; i++) { if (!this.opts.noUsbTick) this.usbjtag.onTick(1, 1); }
+      }
+    }
     // SYSTIMER comparators, modeled the way the silicon works and the way
     // FreeRTOS's SYSTICK port uses them (port_systick.c, CONFIG_FREERTOS_SYSTICK_USES_SYSTIMER):
     //   * CONF bit (24-i) is the alarm's work enable (systimer_ll_enable_alarm),
@@ -2058,9 +2146,10 @@ export class ESP32S3 {
     if (now === prev) return;
     this.levelSrc[src] = now;
     for (let core = 0; core < 2; core++) {
-      const reg = this.intrRegs[((src * 4) + core * 0x800) >>> 2] >>> 0;
+      const idx = src + core * 0x200;
+      const reg = this.intrRegs[idx] >>> 0;
       const n = reg & 0x1f;
-      if (reg === 0 || n >= 32) continue;
+      if (((this.intrProg[idx] || 0) === 0) || n >= 32) continue;
       if (now) this.pending[core] = (this.pending[core] | ((1 << n) >>> 0)) >>> 0;
       else this.pending[core] = (this.pending[core] & ~((1 << n) >>> 0)) >>> 0;
     }
@@ -2414,7 +2503,12 @@ export class ESP32S3 {
       const source = cpu.ar(3) >>> 0;
       const num = cpu.ar(4) >>> 0;
       const off = (source * 4 + (core ? 0x800 : 0)) >>> 0;
-      if (off < 0x1000) this.intrRegs[off >>> 2] = num & 0x1f;
+      if (off < 0x1000) {
+        const idx = off >>> 2;
+        this.intrRegs[idx] = num & 0x1f;
+        this.intrProg[idx] = 1;
+        this._reapplySource(core ? 1 : 0, source & 0x1ff);
+      }
       return 0;
     });
     this.romStubs.set(0x4000186c, () => 0); // Cache_Disable_ICache

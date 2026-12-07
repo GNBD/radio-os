@@ -1,4 +1,4 @@
-# ATS-Mini Web Emulator — stage 23
+# ATS-Mini Web Emulator — stage 24
 
 ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터입니다.
 순수 ES Modules + Canvas + Web Audio로만 되어 있어 **빌드 도구가 필요 없습니다.**
@@ -102,6 +102,7 @@ python3 -m http.server 8000
 | SI4732 | ✅ I2C0(주소 0x11/0x63) `POWER_UP`/`GET_REV`/`SET_PROPERTY`/`FM/AM_TUNE_FREQ`/`*_STATUS`/`GET_FREQ` 응답. 21단계부터 **IDF 5.5 `i2c_master` 드라이버**(주소 위상·`TRANS_COMPLETE` 인터럽트·RX/TX FIFO)로 실기 펌웨어가 직접 초기화 | `si4732: init ok`, `start band=VHF mode=FM freq=97500000 Hz` |
 | Mask ROM | ⚠️ 2,223개 심볼 테이블(ESP-IDF v5.2.3 `esp32s3.rom*.ld`) + 주요 함수 HLE 스텁(`ets_printf`, `uart_tx_one_char`, `Cache_*`, libc, **libgcc 64비트 연산**, **regi2c**, `esp_rom_opiflash_exec_cmd` …) | `src/chips/esp32s3/rom-table.js`, `src/soc/esp32s3.js` |
 | 병렬 LCD | ✅ `LCD_CAM` 8비트 8080(명령/데이터 위상) + `GDMA` IN 디스크립터 체인 → ST7789 프레임버퍼. GPIO 토글(bit-bang) 경로도 같은 패널로 연결 | `tests/lcd-i80-test.mjs` (16×8 스트립 0픽셀 오차) |
+| USB Serial/JTAG | ✅ `0x60038000` CDC 콘솔: EP1 FIFO, `EP1_CONF`(IN free/`WR_DONE`), `INT_RAW/ST/ENA/CLR`, SOF 프레임 카운터 → Arduino `HWCDC`의 `Serial` 출력을 그대로 받습니다 | `tests/stage24.mjs`, DBFM 부팅 로그 |
 | SHA 가속기 | ✅ `SHA_MODE/TEXT/START/CONTINUE/BUSY/H` — 한 블록 압축(SHA-1/224/256)을 OpenSSL 결과와 대조. SHA-384/512는 블록만 세고 상태는 계산하지 않습니다 | `tests/stage19.mjs` |
 | Wi-Fi / BLE | ⚠️ 가상 상태 머신(스캔·연결·광고·IP). 실기 블롭은 `esp_wifi_init()`·PHY 캘리브레이션·AP 브링업까지 실제로 실행되지만 NimBLE 브링업은 아래 한계 참고 | UI 패널 · `tests/real-firmware-boot.mjs` |
 | PCNT | ✅ 4유닛 × 2채널, `CONF0/CONF1/CONF2/CNT/CTRL`·상/하한 포화, GPIO 매트릭스 입력 라우팅으로 EC11 4X 디코딩 | `tests/stage21.mjs`, 실기 `CONF0=0x46490450` |
@@ -1316,6 +1317,45 @@ const off = (((op2 << 4) | op1) << 2);   // imm8 전체 × 4
 (숫자와 `MHz`의 x 분리, 헤더 상태줄이 222..310 안에 완전히 들어옴, 세 줄이 x=180에서
 시작해 255px 이상 뻗음, 라벨/값 간격 ≥5px). 22단계의 "픽셀 43개 변화" 비교로는 잡히지
 않던 회귀입니다.
+
+### 24단계: Arduino/DBFM 펌웨어가 부팅합니다 — USB-CDC 콘솔과 코어 간 메일박스
+
+`ats-mini-recovery-4.3.6.bin`(DBFM, 듀얼부트 펌웨어 매니저)은 **Arduino-ESP32 3.3.12 /
+ESP-IDF 5.5.5**로 빌드된 스케치입니다(FQBN `CDCOnBoot=cdc,USBMode=hwcdc,CPUFreq=80,PSRAM=opi`).
+miniradio(순수 IDF 앱)와 달리 이 이미지는 **콘솔이 UART0가 아니라 USB Serial/JTAG(0x60038000)**이고,
+`setup()`이 코어 1에 고정된 `loopTask`에서 돕니다. 부팅을 막고 있던 것은 세 가지였습니다.
+
+| # | 원인 | 증상 | 고친 곳 |
+|---|---|---|---|
+| 1 | **USB Serial/JTAG 블록 없음** — `CDCOnBoot=cdc`면 Arduino `Serial`·`ESP_EARLY_LOG`가 이 컨트롤러로 나갑니다. 모델이 없어 레지스터 읽기가 0이었습니다 | `UART0: 0 bytes`, 스케치 로그·부팅 화면 전무. CDC ISR이 `INT_RAW`(0x08)를 읽고 `INT_CLR`(0x14)만 반복 | `src/peripherals/usb-serial-jtag.js` |
+| 2 | **인터럽트 매트릭스 행 값 0을 "미설정"으로 취급** — `esp_intr_alloc()`이 CPU1의 `FROM_CPU_INTR1` 핸들러에 **CPU 인터럽트 0번**을 배정했습니다. 실리콘에서는 정상 배정이지만 모델은 `reg === 0`을 미매핑으로 봐 IPI를 전부 버렸습니다 | CPU1이 자기 자신에게 보내는 yield IPI가 전달되지 않아 `ipc1` 태스크가 무한 루프, `loopTask`가 영원히 스케줄되지 않음 | `src/soc/esp32s3.js` (`mappedIntr`, `_setLevelSource`, `intrProg`) |
+| 3 | **ROM `intr_matrix_set()` 스텁이 프로그래밍 여부를 남기지 않음** — 첫 IPI가 행이 프로그래밍되기 *전에* 걸리면 레벨만 기록되고 전달되지 않았습니다 | 같은 증상(코어1 정지) | 같은 곳 (`intrProg` + `_reapplySource`) |
+
+24단계에서 실제로 도달한 곳(릴리스 `.bin` 그대로, 앱 직부팅, 1,200만 명령):
+
+```
+E (662) esp_ota_ops: Running firmware is factory          ← UART0 (ESP_LOG)
+=== RECOVERY BOOT (reset reason 1) ===                    ← USB-CDC 콘솔 (Arduino Serial)
+active boot slot: App0
+self check: bootloader crc 0x4B2022DE (ok)
+self check: pass in 1102 ms
+step: 1s encoder check
+```
+
+- 패널: `displayOn`, `madctl=0xa0`(회전 3 = `MV|MY`), 창 `0..319 × 35..204`, **한 프레임 전체(54,400px)**
+- 화면: `DBFM` 로고 + `github.com/GNBD/ats-mini-dualboot` + `Current slot: App0` + `v4.3.6 (DES)`
+  (`downloads/ats-mini-emulator-stock.png`, `downloads/ats-mini-emulator-dbfm.png`)
+- `setup()`의 앞부분(부팅 슬롯 판독 → `esp_ota_mark_app_valid_cancel_rollback()` → 파티션 self check)이
+  모두 실행됩니다. 이후 1초 엔코더 확인 루프(`delay(10)` 폴링)에서 태스크가 스케줄되지 않아
+  **메뉴·엔코더 조작 단계는 아직 검증하지 못했습니다** — 다음 단계의 블로커입니다.
+
+부수적으로 `tests/stage19.mjs`의 실기 예산을 9.6M → 12M 명령으로 올렸습니다. USB-CDC 콘솔이
+살아나면서 miniradio의 secondary console(모든 로그를 UART와 USB에 동시 출력)이 실제로 전송을
+하게 되어, 같은 프레임에 도달하는 명령 수가 늘었습니다(29M 예산의 `test:fw`는 그대로 통과).
+
+검증: `tests/stage24.mjs` (31검사) — USB-CDC 레지스터 규약(IN free, `WR_DONE` → `SERIAL_IN_EMPTY`,
+`INT_CLR` ack), 매트릭스 행 0 = 인터럽트 0번, 행이 나중에 프로그래밍돼도 걸려 있던 레벨이 전달되는지,
+메일박스 1/0의 set/clear, 그리고 실기 릴리스 이미지의 부팅 로그·패널 상태·프레임 결정성.
 
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
 

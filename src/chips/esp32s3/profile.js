@@ -90,6 +90,7 @@ export const ESP32S3_PERIPHERALS = {
   AES: 0x6003a000,
   SHA: 0x6003b000, // SHA-1/224/256 accelerator (Wi-Fi blob hashes one block at init)
   LCD_CAM: 0x60041000,
+  USB_SERIAL_JTAG: 0x60038000, // USB CDC console (CDCOnBoot=cdc / USBMode=hwcdc)
   WIFI_CTRL: 0x600a0000, // virtual control block documented in README
 };
 
