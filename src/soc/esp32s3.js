@@ -20,6 +20,7 @@ import { WifiMacPower } from '../peripherals/wifi-mac.js';
 import { UsbSerialJtag, USB_SERIAL_JTAG_BASE } from '../peripherals/usb-serial-jtag.js';
 import { VirtualWifi, VirtualBle } from '../peripherals/wireless.js';
 import { PinMap } from '../peripherals/pinmap.js';
+import { Adc } from '../peripherals/adc.js';
 import { parseImage, parsePartitions, findAppPartition, classify } from './image.js';
 import { ESP32S3_ROM, ESP32S3_ROM_BY_NAME } from '../chips/esp32s3/rom-table.js';
 import { ESP32S3_CHIP, ESP32S3_MAP, ESP32S3_PERIPHERALS } from '../chips/esp32s3/profile.js';
@@ -82,6 +83,10 @@ export class ESP32S3 {
     this.st7789 = parts.display; // kept: the UI and tests name the panel
     this.si4732 = parts.radio;
     this.sha = new ShaAccel();
+    // SAR ADCs (ADC1 GPIO 1..10, ADC2 GPIO 11..20) behind the SENS registers.
+    // The inputs are whatever the board wires to the pad; a test can pin a level
+    // or play a waveform with setAdcSample()/setAdcWave().
+    this.adc = new Adc({ now: () => Math.round(this.clockCycles / this.cpuFreqMHz()) });
     this.fe = new RfFrontEnd();
     this.wifiMac = new WifiMacPower();
     // USB CDC console (0x60038000): the Arduino core with CDCOnBoot=cdc sends
@@ -1202,16 +1207,29 @@ export class ESP32S3 {
    * in a sane range.
    */
   _sensRead(o) {
+    if (o === 0x0c || o === 0x30) return this.adc.read(o);
     return this.sensRegs[o >>> 2] >>> 0;
+  }
+
+  /** Pin a 12-bit level on an ADC pad, e.g. a microphone's DC offset. */
+  setAdcSample(gpio, value) {
+    return this.adc.setSample(gpio, value);
+  }
+
+  /** Play a waveform on an ADC pad: fn(microseconds) -> 12-bit level. */
+  setAdcWave(gpio, fn) {
+    return this.adc.setWave(gpio, fn);
   }
 
   _sensWrite(o, v) {
     v >>>= 0;
     const i = o >>> 2;
     this.sensRegs[i] = v;
-    if ((o === 0x0c || o === 0x30) && (v & (1 << 17))) {
-      const sample = 0x800; // mid-scale 12-bit sample
-      this.sensRegs[i] = (((v | (1 << 16)) & 0xffff0000) | sample) >>> 0;
+    if (o === 0x0c || o === 0x30) {
+      // SAR_MEASn_CTRL2: a software one-shot conversion (started by the driver
+      // through this register) hands back the level on the selected pad.
+      this.adc.write(o, v);
+      this.sensRegs[i] = this.adc.read(o);
     }
     if (o === 0x50 && (v & (1 << 22))) {
       // SENS_SAR_TSENS_CTRL: bit 22 tsens_power_up, bit 23 power_up_force,

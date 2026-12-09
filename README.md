@@ -106,6 +106,7 @@ python3 -m http.server 8000
 | SHA 가속기 | ✅ `SHA_MODE/TEXT/START/CONTINUE/BUSY/H` — 한 블록 압축(SHA-1/224/256)을 OpenSSL 결과와 대조. SHA-384/512는 블록만 세고 상태는 계산하지 않습니다 | `tests/stage19.mjs` |
 | Wi-Fi / BLE | ⚠️ 가상 상태 머신(스캔·연결·광고·IP). 실기 블롭은 `esp_wifi_init()`·PHY 캘리브레이션·AP 브링업까지 실제로 실행되지만 NimBLE 브링업은 아래 한계 참고 | UI 패널 · `tests/real-firmware-boot.mjs` |
 | PCNT | ✅ 4유닛 × 2채널, `CONF0/CONF1/CONF2/CNT/CTRL`·상/하한 포화, GPIO 매트릭스 입력 라우팅으로 EC11 4X 디코딩 | `tests/stage21.mjs`, 실기 `CONF0=0x46490450` |
+| SAR ADC | ✅ ADC1(GPIO 1~10)·ADC2(GPIO 11~20)의 RTC 원샷 변환: `SAR_MEASn_CTRL2`의 `EN_PAD`(bit 30:19)로 채널 선택, `START_SAR`(bit 17)로 시작하면 같은 쓰기에서 `DONE_SAR`(bit 16)와 12비트 값이 자리합니다. 패드에 걸린 레벨은 `setAdcSample(pin, value)`로 고정하거나 `setAdcWave(pin, fn)`로 파형(테스트가 톤을 넣습니다)을 줄 수 있고, 아무것도 걸지 않으면 중간값입니다. 변환 기록은 `adc.adc1.state()`/`adc.adc2.state()` | `tests/unit-cpu-extras.mjs` (변환 4건 + 주입 3건) |
 | 오디오 | ⚠️ 브라우저 합성음(방송/CW/RTTY/SSTV/MP3). 펌웨어가 만든 PCM이 아님 | `src/peripherals/audio.js` |
 
 ### 실제 펌웨어로 확인한 결과 (정직한 범위)
@@ -1583,7 +1584,7 @@ node tests/engine-worker.mjs          # 25단계: Worker 메시지 프로토콜 
 node tests/worker-thread.mjs          # 25단계: 진짜 워커 스레드에서 soc-worker.js 구동(부팅 중 입력 응답)
 node tests/ui-worker-smoke.mjs        # 25단계: Worker 모드로 index.html UI 배선 검사(프레임·패널·키 → gpio 명령·부팅 2)
 node tests/input-path.mjs             # 입력 경로: 핀맵 기본값 → 포인터 → 핀 레벨 → PCNT, Worker/로컬 두 모드
-node tests/unit-cpu-extras.mjs        # 6단계 회귀: SSL/SSR+SLL/SRL · SEXT · RUR/WUR · SPI_MEM W0(0x58)
+node tests/unit-cpu-extras.mjs        # 6단계 회귀: SSL/SSR+SLL/SRL · SEXT · RUR/WUR · SPI_MEM W0(0x58) · MOVF/MOVT · SAR ADC 원샷
 node tests/boot-test.mjs              # 내장 샘플 부팅 (이미지→UART→LCD→SI4732)
 node tests/lcd-i80-test.mjs           # LCD_CAM + GDMA 8비트 병렬 LCD (샘플 스트립)
 node tests/stage7.mjs                 # 7단계 회귀: MD5/SHA 벡터, 32MB d-bus 창, 코어 간 IPI, SFDP/flashchip
@@ -1643,6 +1644,7 @@ src/soc/crc32.js             ROM crc32_le/crc32_be (NVS 페이지·엔트리 체
 tools/nvs-image.mjs          NVS 파티션 이미지 생성기(프로비저닝 부팅)
 src/peripherals/si4732.js    SI4732 I2C 슬레이브 모델
 src/peripherals/wireless.js  가상 Wi-Fi / BLE 상태 머신
+src/peripherals/adc.js       SAR ADC 원샷 변환 + 패드 입력(고정값/파형) 주입
 src/peripherals/pinmap.js    V3/V4 프리셋 + 커스텀 핀맵(블록2)
 src/peripherals/audio.js     Web Audio 합성(방송/CW/RTTY/SSTV/MP3)
 src/tools/asm.js             미니 Xtensa 어셈블러(샘플 펌웨어 생성용)

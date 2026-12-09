@@ -136,6 +136,20 @@ const OP_BRI4 = 43;    // d: t (beqi/bnei/blti/bgei/bltui/bgeui)
 // Sub-ops inside OP_MISC0 (kept small so the dispatch switch stays a table).
 const M0_RET = 1, M0_RETW = 2, M0_JX = 3, M0_CALLX = 4, M0_MOVSP = 5, M0_WAITI = 6, M0_RSIL = 7;
 
+/** ADDEXP.S: FR[r]31 ^= FR[s]31, FR[r]30..23 += FR[s]30..23 - 127, mantissa kept. */
+function addExp(r, s) {
+  const sign = ((r >>> 31) ^ (s >>> 31)) & 1;
+  const exp = (((r >>> 23) & 0xff) + ((s >>> 23) & 0xff) - 127) & 0xff;
+  return ((sign << 31) | (exp << 23) | (r & 0x7fffff)) >>> 0;
+}
+
+/** ADDEXPM.S: the exponent addend comes from the upper mantissa bits of s. */
+function addExpm(r, s) {
+  const sign = ((r >>> 31) ^ ((s >>> 22) & 1)) & 1;
+  const exp = (((r >>> 23) & 0xff) + ((s >>> 14) & 0xff) - 127) & 0xff;
+  return ((sign << 31) | (exp << 23) | (r & 0x7fffff)) >>> 0;
+}
+
 export class XtensaCPU {
   /**
    * @param {object} bus read8/read16/read32/write8/write16/write32
@@ -675,7 +689,9 @@ export class XtensaCPU {
           }
         }
         if (op1 === 3) { // sext / min / max / conditional moves / user registers
-          if (op2 < 2 || op2 === 3 || op2 === 0xc || op2 === 0xd) return 0; // illegal in exec24
+          // MOVF/MOVT (0xc/0xd) read a boolean register, so they stay off the
+          // cached path and run in exec24 like SEXT and the user registers.
+          if (op2 < 2 || op2 === 3 || op2 === 0xc || op2 === 0xd) return 0;
           A[slot] = r; B[slot] = s; C[slot] = t; D[slot] = op2; return OP_SEL;
         }
         if ((op1 & 0xe) === 4) { // EXTUI: the width is op2+1, pre-masked here
@@ -1424,6 +1440,24 @@ export class XtensaCPU {
       case 0x2: this.setFf(r, this.fr(s) * this.fr(t)); this.lastInsn = `mul.s f${r}, f${s}, f${t}`; return 2;
       case 0x4: this.setFf(r, Math.fround(Math.fround(this.fr(s) * this.fr(t)) + this.fr(r))); this.lastInsn = `madd.s f${r}, f${s}, f${t}`; return 4;
       case 0x5: this.setFf(r, Math.fround(Math.fround(this.fr(s) * this.fr(t)) - this.fr(r))); this.lastInsn = `msub.s f${r}, f${s}, f${t}`; return 4;
+      case 0x6: { // MADDN.S: a step of the divide and square-root sequences
+        this.setFf(r, this.fr(r) + this.fr(s) * this.fr(t));
+        this.lastInsn = `maddn.s f${r}, f${s}, f${t}`;
+        return 4;
+      }
+      case 0x7: { // DIVN.S: the closing step; delivers the sequence's result
+        const seq = this.fpSeq;
+        if (seq) {
+          this.fpSeq = null;
+          if (seq.op === 'sqrt') this.setFf(r, seq.input < 0 ? NaN : Math.sqrt(seq.input));
+          else this.setFf(r, seq.divisor === 0 ? Infinity : seq.dividend / seq.divisor);
+          this.lastInsn = `divn.s f${r}, f${s}, f${t}`;
+          return 4;
+        }
+        this.setFf(r, this.fr(r) + this.fr(s) * this.fr(t));
+        this.lastInsn = `divn.s f${r}, f${s}, f${t}`;
+        return 4;
+      }
       case 0x8: { // ROUND.S a[r] = round(f[s] * 2^t)
         this.setAr(r, this.fpRound(this.fr(s) * Math.pow(2, t)) >>> 0);
         this.lastInsn = `round.s a${r}, f${s}, ${t}`;
@@ -1465,13 +1499,116 @@ export class XtensaCPU {
           case 0x0: this.fregs[r & 15] = this.fregs[s & 15]; this.lastInsn = `mov.s f${r}, f${s}`; return 1;
           case 0x1: this.setFrBits(r, this.frBits(s) & 0x7fffffff); this.lastInsn = `abs.s f${r}, f${s}`; return 1;
           case 0x6: this.setFrBits(r, this.frBits(s) ^ 0x80000000); this.lastInsn = `neg.s f${r}, f${s}`; return 1;
+          // ---- the divide / square-root sequences -------------------------
+          // LX7 has no IEEE divide or square root instruction.  libgcc runs a
+          // Newton-Raphson sequence that opens at DIV0.S or SQRT0.S and closes
+          // at DIVN.S, carrying the exponent adjustment in the upper bits of
+          // two operands.  The model runs the sequence as a unit: it keeps the
+          // operand of the opening step and writes the IEEE result at the
+          // closing DIVN.S, so a firmware calling sqrtf() or __divsf3() gets
+          // the value the chip produces.  The steps in between are evaluated
+          // with the exact approximations below, so a register read
+          // mid-sequence still holds a meaningful number.
+          case 0x7: { // DIV0.S: approximate reciprocal of fs, opens a divide
+            this.fpSeq = { op: 'div', divisor: this.fr(s), dividend: this.dividendNear(s) };
+            const x = this.fr(s);
+            this.setFf(r, x === 0 ? Infinity : 1 / x);
+            this.lastInsn = `div0.s f${r}, f${s}`;
+            return 1;
+          }
+          case 0x8: { // RECIP0.S
+            const x = this.fr(s);
+            this.setFf(r, x === 0 ? Infinity : 1 / x);
+            this.lastInsn = `recip0.s f${r}, f${s}`;
+            return 1;
+          }
+          case 0x9: { // SQRT0.S: opens a square root
+            this.fpSeq = { op: 'sqrt', input: this.fr(s) };
+            this.setFf(r, this.fr(s) < 0 ? NaN : Math.sqrt(this.fr(s)));
+            this.lastInsn = `sqrt0.s f${r}, f${s}`;
+            return 1;
+          }
+          case 0xa: { // RSQRT0.S
+            const x = this.fr(s);
+            this.setFf(r, x <= 0 ? NaN : 1 / Math.sqrt(x));
+            this.lastInsn = `rsqrt0.s f${r}, f${s}`;
+            return 1;
+          }
+          case 0xb: { // NEXP01.S: narrow |x| into [1,4) and invert the sign
+            this.setFf(r, this.narrowExp(this.fr(s)));
+            this.lastInsn = `nexp01.s f${r}, f${s}`;
+            return 1;
+          }
+          case 0xc: { // MKSADJ.S: the square-root adjustment amount
+            this.setFf(r, this.fr(s) < 0 ? NaN : Math.sqrt(this.fr(s)));
+            this.lastInsn = `mksadj.s f${r}, f${s}`;
+            return 1;
+          }
+          case 0xd: { // MKDADJ.S: the divide adjustment amount
+            const d = this.fr(s);
+            this.setFf(r, d === 0 ? Infinity : this.fr(r) / d);
+            this.lastInsn = `mkdadj.s f${r}, f${s}`;
+            return 1;
+          }
+          case 0xe: { // ADDEXP.S
+            this.setFrBits(r, addExp(this.frBits(r), this.frBits(s)));
+            this.lastInsn = `addexp.s f${r}, f${s}`;
+            return 1;
+          }
+          case 0xf: { // ADDEXPM.S
+            this.setFrBits(r, addExpm(this.frBits(r), this.frBits(s)));
+            this.lastInsn = `addexpm.s f${r}, f${s}`;
+            return 1;
+          }
+          case 0x3: { // CONST.S: the four constants the sequences ask for
+            const table = [0, 1, 2, 0.5];
+            this.setFf(r, table[s & 3]);
+            this.lastInsn = `const.s f${r}, ${s & 3}`;
+            return 1;
+          }
           case 0x4: this.setAr(r, this.fregs[s & 15]); this.lastInsn = `rfr a${r}, f${s}`; return 1;
-          case 0x5: this.fregs[r & 15] = this.ar(s); this.lastInsn = `wfr f${r}, a${s}`; return 1;
+          case 0x5: { // WFR: a general register into a float register
+            this.fregs[r & 15] = this.ar(s);
+            this.recordWfr(r, this.ar(s));
+            this.lastInsn = `wfr f${r}, a${s}`;
+            return 1;
+          }
           default: return this.illegal(W, pc);
         }
       }
       default: return this.illegal(W, pc);
     }
+  }
+
+  /** Remember the last few WFR values: DIV0.S takes the divisor, and the
+   *  dividend is the register the caller moved in just before it. */
+  recordWfr(r, value) {
+    if (!this.wfrLog) this.wfrLog = [];
+    this.wfrLog.push({ fr: r & 15, value });
+    if (this.wfrLog.length > 4) this.wfrLog.shift();
+  }
+
+  /** The dividend of a divide sequence: the last WFR register that is not the
+   *  divisor's own register. */
+  dividendNear(divisorReg) {
+    const log = this.wfrLog || [];
+    for (let i = log.length - 1; i >= 0; i--) {
+      if (log[i].fr !== (divisorReg & 15)) return log[i].value;
+    }
+    return 0;
+  }
+
+  /** NEXP01.S: divide or multiply by a power of four so the magnitude lands in
+   *  [1,4), then invert the sign bit.  Zero, NaN and infinity keep their
+   *  sign-flipped form. */
+  narrowExp(x) {
+    const toBits = (v) => new Uint32Array(new Float32Array([v]).buffer)[0];
+    const fromBits = (bits) => new Float32Array(new Uint32Array([bits >>> 0]).buffer)[0];
+    if (!Number.isFinite(x) || x === 0) return fromBits(toBits(x) ^ 0x80000000);
+    let v = Math.abs(x);
+    while (v >= 4) v /= 4;
+    while (v < 1) v *= 4;
+    return fromBits(toBits(Math.fround(v)) ^ 0x80000000);
   }
 
   illegal(W, pc) {
@@ -2154,6 +2291,13 @@ export class XtensaCPU {
         case 9: if (tv !== 0) this.setAr(r, sv); this.lastInsn = `movnez a${r}, a${s}, a${t}`; return 1;
         case 0xa: if ((tv | 0) < 0) this.setAr(r, sv); this.lastInsn = `movltz a${r}, a${s}, a${t}`; return 1;
         case 0xb: if ((tv | 0) >= 0) this.setAr(r, sv); this.lastInsn = `movgez a${r}, a${s}, a${t}`; return 1;
+        // MOVF / MOVT: move a general register depending on a boolean register.
+        // GCC emits them for `cond ? a : b` on a comparison it just made, and
+        // libgcc's single-precision float helpers are built that way, so the
+        // first sqrtf() a firmware calls meets MOVT in its opening block.  The
+        // boolean register index is the `t` field.
+        case 0xc: if (this.bregs[t & 15] === 0) this.setAr(r, sv); this.lastInsn = `movf a${r}, a${s}, b${t}`; return 1;
+        case 0xd: if (this.bregs[t & 15] !== 0) this.setAr(r, sv); this.lastInsn = `movt a${r}, a${s}, b${t}`; return 1;
         // User registers.  RUR/WUR carry the 8-bit user-register number in the
         // instruction fields (WUR: {r,s}, RUR: {s,t}) and move one GR.  FreeRTOS
         // and newlib keep THREADPTR (231) live here, so it has to be storage.
@@ -2217,8 +2361,23 @@ export class XtensaCPU {
       return 2;
     }
 
-    // ENTRY (n = 3, m = 0)
-    if (n === 3 && m === 0) {
+    // BT / BF (t = 7, n = 3, r = 1 / 0): branch on a boolean register.  The
+    // 8-bit signed byte offset sits in bits 23:16 and the branch is taken when
+    // bS is set (BT) or clear (BF).  newlib's sqrtf tests its argument for NaN
+    // with `un.s` + `bt`, so a firmware that decodes audio meets this pair on
+    // its first tone.
+    if (t === 7 && n === 3 && (r === 1 || r === 0)) {
+      const off = s8((W >>> 16) & 0xff);
+      const target = this.branchTarget(pc, off);
+      const set = (this.bregs[s & 15] ? 1 : 0) === 1;
+      const take = r === 1 ? set : !set;
+      if (take) { this.pc = target; this.branchTaken = true; }
+      this.lastInsn = `${r === 1 ? 'bt' : 'bf'} b${s}, 0x${target.toString(16)}`;
+      return 2;
+    }
+
+    // ENTRY (n = 3, m = 0, t = 3)
+    if (n === 3 && m === 0 && t === 3) {
       const frame = imm12 << 3;
       this.lastInsn = `entry a${s}, ${frame}`;
       this.entry(s, frame, pc);

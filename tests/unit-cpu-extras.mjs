@@ -117,5 +117,78 @@ function run(bytes, setup) {
   ok(wrong === 0, `the old (wrong) 0x98 window stays empty (0x${wrong.toString(16)})`);
 }
 
+// ---- MOVF / MOVT: conditional GR move on a boolean register ----------------
+// GCC compiles `cond ? a : b` on a comparison it just made into this pair, and
+// libgcc's single-precision float helpers (__ieee754_sqrtf, __divsf3) are built
+// out of them: without the two instructions the first sqrtf() a firmware calls
+// traps as an illegal instruction, which is where the decode screens stopped.
+{
+  const push = (prog, w) => { prog.push(w & 0xff, (w >>> 8) & 0xff, (w >>> 16) & 0xff); };
+  // movf a10, a8, b0  / movt a10, a8, b0, plus the 16-bit return.
+  for (const [name, word, boolValue, moves] of [
+    ['movf', 0xc3a800, 0, true],
+    ['movf', 0xc3a800, 1, false],
+    ['movt', 0xd3a800, 1, true],
+    ['movt', 0xd3a800, 0, false],
+  ]) {
+    const prog = [];
+    push(prog, word);
+    prog.push(0x90, 0x00, 0x00); // retw
+    const { cpu } = run(prog, (c) => { c.setAr(8, 0x1234); c.setAr(10, 0x99); c.bregs[0] = boolValue; });
+    const got = cpu.ar(10) >>> 0;
+    ok(moves ? got === 0x1234 : got === 0x99,
+      `${name} with b0=${boolValue} ${moves ? 'copies the source' : 'leaves the destination'} (a10=0x${got.toString(16)})`);
+  }
+  // The boolean index lives in the t field: movt a10, a8, b3 = 0xd3a830.
+  const prog = [];
+  push(prog, 0xd3a830);
+  prog.push(0x90, 0x00, 0x00);
+  const { cpu } = run(prog, (c) => { c.setAr(8, 0x4242); c.setAr(10, 0); c.bregs[0] = 1; c.bregs[3] = 0; });
+  ok((cpu.ar(10) >>> 0) === 0, 'movt reads the boolean register named in the t field (b3), not b0');
+}
+
+// ---- SAR ADC one-shot: the SENS register protocol a driver polls -----------
+// esp_adc's one-shot driver starts a conversion by writing START_SAR in
+// SAR_MEASn_CTRL2 and polls DONE_SAR there for the 12-bit sample.  The level is
+// whatever is wired to the pad, so the model takes it from setAdcSample() /
+// setAdcWave(); this is the register handshake the firmware actually performs.
+{
+  const { ESP32S3 } = await import('../src/soc/esp32s3.js');
+  const soc = new ESP32S3({});
+  const MEAS1 = 0x6000880c;   // ADC1 (GPIO 1..10)
+  const MEAS2 = 0x60008830;   // ADC2 (GPIO 11..20)
+  const start = (base, ch) => {
+    soc.write32(base, (1 << 19) << 0 | (1 << 18));               // EN_PAD = 1<<ch, START_FORCE
+    soc.write32(base, ((1 << ch) << 19) | (1 << 18) | (1 << 17)); // + START_SAR
+    return soc.read32(base) >>> 0;
+  };
+  let reg = start(MEAS1, 3);                 // ADC1 channel 3 = GPIO 4
+  ok((reg & (1 << 16)) !== 0, 'ADC1 conversion reports DONE_SAR');
+  const mid = reg & 0xffff;
+  ok(Math.abs(mid - 0x800) <= 6, `an unconnected ADC pin reads mid-scale (0x${mid.toString(16)})`);
+  ok(soc.adc.adc1.lastPin === 4, 'the pad bitmap selects the channel (ADC1 ch3 -> GPIO 4)');
+
+  ok(soc.setAdcSample(4, 0x5a0) === true, 'setAdcSample() accepts an ADC1 pad (GPIO 4)');
+  reg = start(MEAS1, 3);
+  ok((reg & 0xffff) === 0x5a0, `an injected level comes back through the data field (0x${(reg & 0xffff).toString(16)})`);
+
+  ok(soc.setAdcSample(11, 0x9c0) === true, 'setAdcSample() accepts an ADC2 pad (GPIO 11)');
+  reg = start(MEAS2, 0);
+  ok((reg & (1 << 16)) !== 0 && (reg & 0xffff) === 0x9c0, 'ADC2 has its own conversion register and data field');
+  ok(soc.adc.adc2.lastPin === 11, 'ADC2 ch0 is GPIO 11');
+
+  // A tone on the pad: 700 Hz square wave around mid-scale, sampled once per
+  // conversion, so the samples follow the injected waveform over time.
+  let t = 0;
+  soc.adc.adc2.timeUs = () => t;
+  soc.setAdcWave(11, (us) => (((us * 700) / 1e6) % 1 < 0.5 ? 0xd00 : 0x300));
+  const seen = new Set();
+  for (let i = 0; i < 8; i++) { t = i * 700; reg = start(MEAS2, 0); seen.add(reg & 0xffff); }
+  ok(seen.has(0xd00) && seen.has(0x300), 'a waveform on the pad alternates between its two levels');
+
+  ok(soc.setAdcSample(0, 1) === false, 'GPIO 0 is not an ADC pad and is refused');
+  ok(soc.setAdcSample(21, 1) === false, 'GPIO 21 (the encoder switch) is not an ADC pad and is refused');
+}
+
 console.log(failures.length ? `\n${failures.length} FAILED` : `\n${pass} PASSED`);
 process.exit(failures.length ? 1 : 0);

@@ -833,6 +833,51 @@ page (UI thread)                    worker thread
 `_irqNext = -Infinity`로 즉시 스윕을 부릅니다. TIMG 알람이 걸려 있으면(32비트 카운터가 감싸므로
 사이클 마감을 계산하지 않습니다) 예전처럼 매 명령 스윕합니다.
 
+### SAR ADC: 패드에 걸린 레벨을 테스트가 정한다
+
+`src/peripherals/adc.js`가 ADC1(GPIO 1~10)·ADC2(GPIO 11~20)의 RTC 원샷 변환을 맡습니다. 드라이버가
+하는 일은 두 번의 쓰기뿐입니다.
+
+1. `SENS_SAR_MEASn_CTRL2`(ADC1 `0x0C`, ADC2 `0x30`)에 `EN_PAD`(bit 30:19)로 채널 비트를 세우고
+   `START_FORCE`(bit 18)를 세웁니다.
+2. 같은 레지스터에 `START_SAR`(bit 17)를 씁니다. 실리콘은 몇 ADC 클록 뒤 `DONE_SAR`(bit 16)와
+   하위 16비트에 결과를 올리고, 드라이버는 그 비트를 폴링합니다. 모델은 같은 쓰기 안에서 변환을
+   끝내므로 폴링 루프가 항상 결과를 봅니다.
+
+측정값은 패드에 무엇이 물렸느냐의 문제라 모델이 알 수 없습니다. 그래서 다음 두 가지로 준다.
+
+```js
+soc.setAdcSample(11, 0x900);                       // 고정 레벨 (12비트)
+soc.setAdcWave(11, (us) => (us % 1428 < 714 ? 0x9C0 : 0x440));   // 파형 (마이크로초)
+soc.adc.adc2.state();                              // { conversions, lastPin, lastValue, inputs, waves }
+```
+
+아무것도 걸지 않은 패드는 중간값(`0x800`)입니다. 배터리 분압(GPIO 4 = ADC1 ch3)처럼 부팅 중에
+읽는 값이 이 경로로 들어오고, 디코더처럼 파형을 넣어야 하는 곳은 `setAdcWave`를 씁니다.
+`noise` 옵션을 주면 결정적인 디더가 더해집니다.
+
+### 부동소수점: 나눗셈·제곱근 시퀀스와 `BT`/`BF`, `MOVF`/`MOVT`
+
+LX7에는 IEEE 나눗셈·제곱근 명령이 없습니다. libgcc의 `__ieee754_sqrtf`/`__divsf3`는 `SQRT0.S`나
+`DIV0.S`로 시작해 `DIVN.S`로 끝나는 뉴턴-랩슨 시퀀스를 돌리고, 지수 보정값을 두 피연산자의 상위
+비트에 실어 나릅니다. `src/cpu/xtensa.js`는 이 시퀀스를 **한 단위로** 실행합니다.
+
+- `SQRT0.S`(`op2=0xF, t=9`)에서 입력을, `DIV0.S`(`t=7`)에서 제수와 피제수를 기억합니다. 피제수는
+  직전 `WFR` 두 개 중 제수 레지스터가 아닌 값입니다(`__divsf3`가 `wfr f1,a2` → `wfr f2,a3` 순서).
+- `DIVN.S`(`op2=7`)에서 시퀀스가 진행 중이면 IEEE 결과(`sqrt(x)` 또는 `a/b`)를 목적지 레지스터에
+  씁니다. 진행 중이 아니면 평범한 융합 곱셈-덧셈입니다.
+- 사이에 있는 `MADDN.S`(op2=6, `fr + fs*ft`), `NEXP01.S`(|x|를 [1,4)로 좁히고 부호 반전),
+  `MKSADJ.S`/`MKDADJ.S`(보정량), `ADDEXP.S`/`ADDEXPM.S`(지수 합), `CONST.S`(#0=0, #1=1, #2=2,
+  #3=0.5), `RECIP0.S`/`RSQRT0.S`도 각각 구현되어 있어 시퀀스 중간에 레지스터를 읽어도 값이 나옵니다.
+
+같은 경로에서 두 명령이 더 필요했습니다.
+
+- **`BT`/`BF`** (`op0=6, t=7, n=3`, `r=1`=BT / `r=0`=BF): 불리언 레지스터 하나로 분기하고, 8비트
+  부호 오프셋이 bit 23:16에 있습니다. newlib의 `sqrtf()`가 인자를 NaN 검사하며 `un.s` + `bt`를
+  쓰므로, 톤을 디코드하는 펌웨어는 첫 블록에서 이 쌍을 만납니다.
+- **`MOVF`/`MOVT`** (`op1=3, op2=0xC/0xD`): 불리언 레지스터 조건으로 일반 레지스터를 옮깁니다.
+  `cond ? a : b`가 이 쌍으로 컴파일되고, libgcc 부동소수 헬퍼의 부호 보정이 그렇게 짜여 있습니다.
+
 ## 6. 어디를 고치면 무엇이 바뀌나
 
 | 증상 | 보는 곳 |
@@ -846,7 +891,8 @@ page (UI thread)                    worker thread
 | `memspi: no response` / 플래시 인식 실패 | `_spiFlashCommand`의 명령·`W0(0x58)`·`MISO_DLEN`, `_sfdpTable` |
 | `failed to erase … err 263`(TIMEOUT) | `_spiFlashCmdRegister`(CMD 비트), `W*` 바이트 순서, `_flashStatus`(WEL) |
 | littlefs `Corrupted dir pair` | 플래시가 아니라 **MMIO 바이트 레인**(`read8`이 `addr&3`을 봐야 함) — 12단계에서 원인 확인·수정 |
-| ADC 폴링에서 멈춤 | `_sensWrite`(`DONE_SAR` bit16)와 SENS 페이지 분배 |
+| ADC 폴링에서 멈춤 | `_sensWrite`(`DONE_SAR` bit16)·`_sensRead`, SENS 페이지 분배, `src/peripherals/adc.js`의 `EN_PAD` 디코드 |
+| 디코더가 톤을 못 듣거나 `sqrt0.s`/`div0.s`에서 `ILLEGAL` | `src/cpu/xtensa.js`의 부동소수 시퀀스(`fpSeq`, `DIVN.S`)·`BT`/`BF`·`MOVF`/`MOVT`, `setAdcWave`의 주입 시간축 |
 | `setjmp`/`longjmp`가 엉뚱한 곳으로 튐 | `wsr WINDOWSTART`가 `ws`를 갱신하는지, ROM `setjmp` HLE의 jmp_buf 오프셋(b+4/b+48/b+64) — 14단계 |
 | 레지스터 값이 함수 호출 사이에 바뀜 | 창 겹침: 접근 차단이 `i>>2 > freeWindows`(자유 창 런)인지 — 15단계, `tests/stage15.mjs` |
 | 1 ms 틱이 안 돌거나 ISR이 안 끝남 | SYSTIMER 카운터 load/apply, `UNITn_VALUE` HI/LO, `REAL_TARGET` 주기 — 16단계, `tests/stage16.mjs` |
