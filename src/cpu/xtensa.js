@@ -1439,7 +1439,13 @@ export class XtensaCPU {
       case 0x1: this.setFf(r, this.fr(s) - this.fr(t)); this.lastInsn = `sub.s f${r}, f${s}, f${t}`; return 3;
       case 0x2: this.setFf(r, this.fr(s) * this.fr(t)); this.lastInsn = `mul.s f${r}, f${s}, f${t}`; return 2;
       case 0x4: this.setFf(r, Math.fround(Math.fround(this.fr(s) * this.fr(t)) + this.fr(r))); this.lastInsn = `madd.s f${r}, f${s}, f${t}`; return 4;
-      case 0x5: this.setFf(r, Math.fround(Math.fround(this.fr(s) * this.fr(t)) - this.fr(r))); this.lastInsn = `msub.s f${r}, f${s}, f${t}`; return 4;
+      // MSUB.S accumulates into the *first* operand, so it computes
+      // f[r] - f[s]*f[t] (not f[s]*f[t] - f[r]): the pair MADD.S/MSUB.S is
+      // "+=" and "-=" of the product.  Goertzel filters (tone_mag in the CW
+      // decoder) write `p = s1*s1 + s2*s2 - c*s1*s2` as madd + msub; with the
+      // operands the wrong way round p came out negated, was clamped to 0 by
+      // `if (p < 0) p = 0`, and no tone was ever measured.
+      case 0x5: this.setFf(r, Math.fround(this.fr(r) - Math.fround(this.fr(s) * this.fr(t)))); this.lastInsn = `msub.s f${r}, f${s}, f${t}`; return 4;
       case 0x6: { // MADDN.S: a step of the divide and square-root sequences
         this.setFf(r, this.fr(r) + this.fr(s) * this.fr(t));
         this.lastInsn = `maddn.s f${r}, f${s}, f${t}`;

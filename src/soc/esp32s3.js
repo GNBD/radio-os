@@ -2370,10 +2370,26 @@ export class ESP32S3 {
    */
   waitForInterrupt(cpu, level) {
     const core = this.coreOf(cpu);
+    const other = cpu === this.cpu ? this.cpu1 : this.cpu;
     const limit = this.tickCycles || 240000; // one 1 kHz tick at CPU speed
     let spent = 0;
+    cpu.parked = true;
+    try {
     while (spent < limit) {
       const step = 1000;
+      // A parked core does not run ahead of the clock the busy core keeps:
+      // while the other core executes, this one waits at that core's cycle
+      // count instead of carrying virtual time forward by itself.  Otherwise
+      // an idle core makes the clock pass tens of times faster than the
+      // instructions the running core retires, and a firmware loop that paces
+      // itself with esp_timer (the decoder's 8 kHz sampler) samples far too
+      // slowly.  Both cores parked still advances time, so a sleep or a delay
+      // fast-forwards as before.
+      const otherBusy = other && !other.halted && !other.parked;
+      if (otherBusy && cpu.cycles + step > other.cycles) {
+        if (cpu.cycles < other.cycles) cpu.cycles = other.cycles;
+        break;
+      }
       cpu.cycles += step;
       spent += step;
       // These are the only interrupt sources whose state depends on time.
@@ -2382,6 +2398,7 @@ export class ESP32S3 {
       const mask = (this.pending[core] & (cpu.sregs[SREG.INTENABLE] >>> 0)) >>> 0;
       if (mask) return spent;
     }
+    } finally { cpu.parked = false; }
     return spent;
   }
 
@@ -2674,6 +2691,64 @@ export class ESP32S3 {
       for (let i = 0; i < out.length; i++) out[i] = this.read8((addr + i) >>> 0);
       return out;
     };
+    // ---- libgcc soft-float (Mask ROM) -----------------------------------
+    // The ROM exports the compiler's software float helpers, and the Xtensa
+    // build calls them for everything the LX7 has no instruction for: the core
+    // adds, subtracts and multiplies in hardware but cannot divide, so `a / b`
+    // in C goes through __divsf3.  A ROM address with no stub answers 0, which
+    // turned every firmware division into 0 -- tone_mag()'s `2*pi*f/8000`
+    // included, so the CW decoder measured no tone at all.
+    //
+    // The arguments are already in the window the CALL rotated in (a2, a3 hold
+    // the caller's a10, a11), which is exactly where the libgcc ABI puts them
+    // for call8.  A single comes back in a2 and a double in a2:a3, so a stub
+    // that returns a double hands back { lo, hi } (see beforeStep).
+    const f32buf = new Float32Array(1);
+    const u32buf = new Uint32Array(f32buf.buffer);
+    const bitsF = (v) => { f32buf[0] = v; return u32buf[0] >>> 0; };
+    const valF = (b) => { u32buf[0] = b >>> 0; return f32buf[0]; };
+    const f64buf = new Float64Array(1);
+    const u32pair = new Uint32Array(f64buf.buffer);
+    const valD = (lo, hi) => { u32pair[0] = lo >>> 0; u32pair[1] = hi >>> 0; return f64buf[0]; };
+    const pairD = (v) => { f64buf[0] = v; return { lo: u32pair[0], hi: u32pair[1] }; };
+    const sf = (cpu, n) => valF(cpu.ar(n));
+    const df = (cpu, n) => valD(cpu.ar(n), cpu.ar(n + 1));
+    const sf3 = (addr, fn) => this.romStubs.set(addr, (cpu) => bitsF(fn(sf(cpu, 2), sf(cpu, 3))));
+    const sf1 = (addr, fn) => this.romStubs.set(addr, (cpu) => bitsF(fn(sf(cpu, 2))));
+    const df3 = (addr, fn) => this.romStubs.set(addr, (cpu) => pairD(fn(df(cpu, 2), df(cpu, 4))));
+    const df1 = (addr, fn) => this.romStubs.set(addr, (cpu) => pairD(fn(df(cpu, 2))));
+    sf3(0x40002190, (a, b) => a + b);                    // __addsf3
+    sf3(0x40002508, (a, b) => a - b);                    // __subsf3
+    sf3(0x4000243c, (a, b) => a * b);                    // __mulsf3
+    sf3(0x40002274, (a, b) => a / b);                    // __divsf3
+    sf1(0x40002490, (a) => -a);                          // __negsf2
+    this.romStubs.set(0x40002340, (cpu) => bitsF(cpu.ar(2) | 0));   // __floatsisf
+    this.romStubs.set(0x40002370, (cpu) => bitsF(cpu.ar(2) >>> 0)); // __floatunsisf
+    this.romStubs.set(0x400022ec, (cpu) => (sf(cpu, 2) | 0) >>> 0);       // __fixsfsi
+    this.romStubs.set(0x40002310, (cpu) => (sf(cpu, 2) >>> 0));           // __fixunssfsi
+    df3(0x40002184, (a, b) => a + b);                    // __adddf3
+    df3(0x400024fc, (a, b) => a - b);                    // __subdf3
+    df3(0x40002418, (a, b) => a * b);                    // __muldf3
+    df3(0x40002250, (a, b) => a / b);                    // __divdf3
+    df1(0x40002478, (a) => -a);                          // __negdf2
+    this.romStubs.set(0x40002334, (cpu) => pairD(cpu.ar(2) | 0));   // __floatsidf
+    this.romStubs.set(0x40002364, (cpu) => pairD(cpu.ar(2) >>> 0)); // __floatunsidf
+    this.romStubs.set(0x400022d4, (cpu) => (df(cpu, 2) | 0) >>> 0);       // __fixdfsi
+    this.romStubs.set(0x400022f8, (cpu) => (df(cpu, 2) >>> 0));           // __fixunsdfsi
+    this.romStubs.set(0x400022a4, (cpu) => pairD(sf(cpu, 2)));            // __extendsfdf2
+    this.romStubs.set(0x4000252c, (cpu) => bitsF(df(cpu, 2)));            // __truncdfsf2
+    // Comparisons answer 0 / 1 / -1 in a2 the way libgcc does; a NaN compares
+    // as "unordered" (1), which is what sqrtf()'s guard tests for.
+    const cmpf = (addr, fn) => this.romStubs.set(addr, (cpu) => {
+      const a = sf(cpu, 2), b = sf(cpu, 3);
+      return (fn(a, b) | 0) >>> 0;
+    });
+    cmpf(0x40002298, (a, b) => (a === b && a === a) ? 0 : 1);   // __eqsf2
+    cmpf(0x400024b4, (a, b) => (a !== b || a !== a) ? 1 : 0);   // __nesf2
+    cmpf(0x400023e8, (a, b) => a < b ? -1 : (a === b ? 0 : 1)); // __ltsf2
+    cmpf(0x400023c4, (a, b) => a <= b ? -1 : (a === b ? 0 : 1));// __lesf2
+    cmpf(0x400023ac, (a, b) => a > b ? 1 : (a === b ? 0 : -1)); // __gtsf2
+    cmpf(0x40002394, (a, b) => a >= b ? 1 : (a === b ? 0 : -1));// __gesf2
     this.romStubs.set(0x40001c98, (cpu) => crc32le(crcBytes(cpu.ar(3), cpu.ar(4)), cpu.ar(2))); // crc32_le
     this.romStubs.set(0x40001ca4, (cpu) => crc32be(crcBytes(cpu.ar(3), cpu.ar(4)), cpu.ar(2))); // crc32_be
     this.romStubs.set(0x40000660, () => 0); // uart_rx_one_char
@@ -3550,7 +3625,16 @@ export class ESP32S3 {
         ret = 0;
       }
       const ra = cpu.ar(0);
-      if (ret !== undefined && ret !== null) cpu.setAr(2, ret >>> 0);
+      if (ret !== undefined && ret !== null) {
+        if (typeof ret === 'object' && ret.lo !== undefined) {
+          // A double comes back in a2:a3 (lo, hi) -- the libgcc ABI for a
+          // 64-bit float return.
+          cpu.setAr(2, ret.lo >>> 0);
+          cpu.setAr(3, ret.hi >>> 0);
+        } else {
+          cpu.setAr(2, ret >>> 0);
+        }
+      }
       if (inc) cpu.windowLeave(inc);
       // A stub may redirect control instead of returning to the caller
       // (the ROM longjmp entry restores a saved frame and jumps into it).

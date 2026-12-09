@@ -280,10 +280,13 @@ console.log('== real firmware: settings read, radio screen, encoder (when the im
       routes.join(' '));
     const A = a.soc.pinmap.get('encoder.a');
     const B = a.soc.pinmap.get('encoder.b');
+    // The four edges of one detent arrive back to back, a few microseconds
+    // apart, and the PCNT counts them as they land; the firmware's encoder
+    // task reads and clears the counter every 10 ms, so the detent is injected
+    // and read here without stepping the firmware in between.
     const detent = (cw) => {
       for (const [x, y] of (cw ? [[0, 1], [0, 0], [1, 0], [1, 1]] : [[1, 0], [0, 0], [0, 1], [1, 1]])) {
         a.soc.setGpioInput(A, x); a.soc.setGpioInput(B, y);
-        try { a.soc.run(4000); } catch (e) { /* the run may already have stopped */ }
       }
     };
     detent(true);

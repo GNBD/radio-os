@@ -165,12 +165,16 @@ if (!fs.existsSync(fw) || !fs.existsSync(part)) {
   const freqBefore = s.si4732.state().freqMHz;
   const pxBefore = s.st7789.pixelsWritten;
   const fbBefore = Uint16Array.from(s.st7789.fb);
+  // One detent is four edges a few microseconds apart; the firmware's encoder
+  // task reads and clears the counter every 10 ms, so the four edges are
+  // injected back to back and read before stepping the firmware.
   for (const [x, y] of [[0, 1], [0, 0], [1, 0], [1, 1]]) {
     s.setGpioInput(A, x); s.setGpioInput(B, y);
-    s.run(3000);
   }
   ok(s.pcnt.count[0] === 4, 'the EC11 detent lands in PCNT unit 0 as +4 pulses', `${s.pcnt.count[0]}`);
-  s.run(4_000_000);
+  // The main loop refreshes EIBI once a second; at the model's instruction rate
+  // that is well past 4M instructions.
+  s.run(8_000_000);
 
   const freqAfter = s.si4732.state().freqMHz;
   ok(Math.abs(freqAfter - (freqBefore + 0.1)) < 1e-6,
