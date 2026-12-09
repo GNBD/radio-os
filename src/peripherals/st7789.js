@@ -47,6 +47,11 @@ export class ST7789 {
     this.sleep = true;
     this.pixelLo = -1;
     this.pixelsWritten = 0;
+    // Frame instrumentation: one RAMWR = one window transfer.  `windowPixels`
+    // is the area the firmware addressed (what the panel actually had to take),
+    // so a partial update shows up as a small window instead of a full screen.
+    this.ramwrCount = 0;
+    this.windowPixels = 0;
     this.commands = []; // log of commands for the UI
     this.unknownCommands = new Map();
     this.ramwrActive = false;
@@ -189,6 +194,8 @@ export class ST7789 {
         break;
       case 0x2c: // RAMWR
         this.ramwrActive = true;
+        this.ramwrCount++;
+        this.windowPixels += (this.x1 - this.x0 + 1) * (this.y1 - this.y0 + 1);
         this.cx = this.x0;
         this.cy = this.y0;
         this.pixelLo = -1;
@@ -249,6 +256,8 @@ export class ST7789 {
       madctl: this.madctl,
       inverted: this.inverted,
       pixels: this.pixelsWritten,
+      ramwr: this.ramwrCount,
+      windowPixels: this.windowPixels,
       lastCommand: this.lastCommand,
       window: [this.x0, this.y0, this.x1, this.y1],
       unknown: [...this.unknownCommands.keys()],
