@@ -92,9 +92,14 @@ const rafQueue = [];
 globalThis.requestAnimationFrame = (fn) => { rafQueue.push(fn); return rafQueue.length; };
 globalThis.cancelAnimationFrame = () => {};
 const windowKeyHandlers = [];
+const windowHandlers = new Map();
 globalThis.window = {
   AudioContext: undefined, webkitAudioContext: undefined,
-  addEventListener: (type, fn) => { if (type === 'keydown') windowKeyHandlers.push(fn); },
+  addEventListener: (type, fn) => {
+    if (!windowHandlers.has(type)) windowHandlers.set(type, []);
+    windowHandlers.get(type).push(fn);
+    if (type === 'keydown') windowKeyHandlers.push(fn);
+  },
 };
 globalThis.localStorage = {
   store: new Map(),
@@ -183,16 +188,29 @@ ok(els.get('cpu-cycles').textContent.includes('/'), 'CPU panel shows cycles/inst
 ok(els.get('lcd-pixels').textContent.replace(/,/g, '') === '54528', 'LCD panel shows 54528 pixels', els.get('lcd-pixels').textContent);
 ok(els.get('si-signal').textContent.includes('/'), 'SI4732 panel shows RSSI/SNR', els.get('si-signal').textContent);
 
-// ◀ / ▶ keys drive the encoder pins (one quadrature detent each)
+// ◀ / ▶ keys drive the encoder pins (one quadrature detent each).  The page
+// listens for pointerdown/pointerup, the way a finger or a mouse reports a key.
+const fire = (el, type, ev = {}) => {
+  const f = el.listeners.get(type);
+  if (f) f({ preventDefault() {}, ...ev });
+};
+const pressKeyButton = (id) => fire(els.get(id), 'pointerdown', { button: 0 });
+const releaseKeyButton = (id) => fire(els.get(id), 'pointerup', {});
+
 const freqBefore = els.get('si-freq').textContent;
-els.get('btn-right').onclick();
+pressKeyButton('btn-right');
 ok(els.get('si-freq').textContent !== freqBefore, '▶ key rotates the encoder', els.get('si-freq').textContent);
-els.get('btn-left').onclick();
+releaseKeyButton('btn-right');
+pressKeyButton('btn-left');
 ok(/9[0-9]\.\d|10[0-9]\.\d/.test(els.get('si-freq').textContent), '◀ key rotates back', els.get('si-freq').textContent);
+releaseKeyButton('btn-left');
 
 // keyboard binding is global: #controls no longer has to hold focus
 ok(windowKeyHandlers.length > 0, 'window owns the keyboard handler');
-const pressKey = (key, target = { tagName: 'BODY' }) => windowKeyHandlers.forEach((fn) => fn({ key, target, preventDefault() {} }));
+const pressKey = (key, target = { tagName: 'BODY' }) => {
+  for (const fn of windowHandlers.get('keydown') || []) fn({ key, target, preventDefault() {} });
+  for (const fn of windowHandlers.get('keyup') || []) fn({ key, target, preventDefault() {} });
+};
 pressKey('ArrowRight');
 ok(/9[0-9]\.\d|10[0-9]\.\d/.test(els.get('si-freq').textContent), '← → binding retunes', els.get('si-freq').textContent);
 const freqTyping = els.get('si-freq').textContent;
@@ -207,12 +225,16 @@ ok(swPin, 'OK button wired');
 els.get('btn-mute').onclick();                       // mute on
 const mutedNow = els.get('btn-mute').getAttribute('aria-pressed');
 ok(mutedNow === 'true', 'mute button reports the muted state', String(mutedNow));
-els.get('btn-ok').onclick();
+els.get('btn-ok') && pressKeyButton('btn-ok');
 ok(/OK/.test(els.get('audio-note').textContent), 'OK key reports a short press', els.get('audio-note').textContent);
 ok(els.get('btn-mute').getAttribute('aria-pressed') === mutedNow, 'OK no longer toggles mute');
+releaseKeyButton('btn-ok');
+// the switch stays down for the shortest press, so the next key waits it out
+await new Promise((r) => setTimeout(r, 150));
 els.get('btn-mute').onclick();                       // mute off again
-els.get('btn-long').onclick();
+pressKeyButton('btn-long');
 ok(/LONG/.test(els.get('audio-note').textContent), 'LONG key reports a long press', els.get('audio-note').textContent);
+releaseKeyButton('btn-long');
 
 // the flash panel exists and reports a state
 ok(typeof els.get('btn-flash').onclick === 'function', 'flash button wired');

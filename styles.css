@@ -95,6 +95,13 @@ main {
   font-size: 22px;
   border-radius: 14px;
   box-shadow: 0 4px 0 #131a24, 0 6px 12px rgba(0,0,0,.4);
+  /* a held key is a long press of a physical switch: no text selection, no
+     callout, no tap highlight, and the press does not pan the page */
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
 }
 .btn.key:active { transform: translateY(2px); box-shadow: 0 2px 0 #131a24; }
 .btn.key.ok { font-size: 16px; letter-spacing: 1px; }

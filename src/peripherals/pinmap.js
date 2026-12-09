@@ -142,10 +142,19 @@ export class PinMap {
     return { preset: this.preset, map: clone(this.map) };
   }
 
+  /**
+   * A pin map from its JSON form.  A missing or unknown preset means "this
+   * board's map" — the same default `new PinMap()` uses — so `fromJSON({})`
+   * is the ATS-Mini V4 map and never the Custom preset: the encoder, the panel
+   * and the radio have to sit on the pins the board profile wires them to, or
+   * every key press lands on a GPIO nothing reads.
+   */
   static fromJSON(obj) {
-    const p = new PinMap(obj.preset && ATS_PRESETS[obj.preset] ? obj.preset : 'custom');
-    if (obj.map) p.map = clone(obj.map);
-    if (obj.preset) p.preset = obj.preset;
+    const o = obj || {};
+    const preset = o.preset && ATS_PRESETS[o.preset] ? o.preset : DEFAULT_PRESET;
+    const p = new PinMap(preset);
+    if (o.map) p.map = clone(o.map);
+    if (o.preset && ATS_PRESETS[o.preset]) p.preset = o.preset;
     return p;
   }
 }

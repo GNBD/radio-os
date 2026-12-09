@@ -116,6 +116,9 @@ export class SocEngine {
       case 'gpio':
         soc.setGpioInput(msg.pin, msg.value);
         break;
+      case 'gpioHold':
+        soc.pulseGpioInput(msg.pin, msg.value, msg.ms);
+        break;
       case 'si4732':
         if (msg.freq !== undefined) soc.si4732.setFrequency(msg.freq);
         soc.si4732.updateSignal();

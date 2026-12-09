@@ -3,6 +3,7 @@ import { buildSampleFirmware } from './tools/firmware-gen.js';
 import { AudioEngine } from './peripherals/audio.js';
 import { PinMap, ATS_PRESETS, PIN_ROLES } from './peripherals/pinmap.js';
 import { EngineClient } from './engine/engine-client.js';
+import { EncoderKeys, LONG_PRESS_MS, SHORT_PRESS_MS } from './ui/keys.js';
 import { rgb565ToRGBA } from './peripherals/st7789.js';
 
 const $ = (id) => document.getElementById(id);
@@ -172,8 +173,9 @@ function bootSample() {
   firmwareBoot = null;
   hideBootBar();
   sampleBuilt = sampleBuilt || buildSampleFirmware();
-  engine.setPinmap(soc.pinmap.toJSON());
+  applyPinmap();
   engine.loadBinary(sampleBuilt.image, { mode: 'app' });
+  sampleApp = true;
   appSource = '샘플 펌웨어';
   $('load-status').textContent =
     `샘플 이미지 ${sampleBuilt.image.length} B (code ${sampleBuilt.codeSize} B, data ${sampleBuilt.dataSize} B)`;
@@ -326,6 +328,7 @@ async function bootFirmwareSample() {
   const btn = $('btn-boot-2');
   if (btn) btn.disabled = true;
   firmwareBoot = { state: 'loading', baseInsns: 0, startedAt: performance.now() };
+  sampleApp = false;
   appSource = `실기 ${FIRMWARE_SAMPLE.label}`;
   bootBar(0, '실기 이미지 불러오는 중…');
   $('load-status').textContent = '내장 실기 이미지 불러오는 중…';
@@ -345,7 +348,7 @@ async function bootFirmwareSample() {
     const { app, partitions, bootloader } = firmwareImages;
     if (btn) btn.disabled = false;
 
-    engine.setPinmap(soc.pinmap.toJSON());
+    applyPinmap();
     engine.loadFlashSlots({ bootloader, partitions, app, boot: 'app', provision: true }, (report) => {
       if (token !== bootToken) return;
       finishFirmwareBootSample(report, { app, partitions, bootloader });
@@ -468,87 +471,61 @@ function escapeHtml(s) {
 // ------------------------------- encoder keys -------------------------
 // Four keys instead of a rotary dial: ◀ / OK / ▶ / LONG.  Each key drives the
 // real encoder pins of the board profile — ◀ and ▶ emit one quadrature cycle on
-// ENC_A/ENC_B, OK pulls ENC_SW low for a short press, LONG holds it past the
-// firmware's long-press threshold.
+// ENC_A/ENC_B, OK and LONG pull ENC_SW low for as long as they are held.
+//
+// The pins come from the pin map, and the pin map has to be the board the
+// firmware was written for: with an encoder on GPIO 4/5/6 instead of the V4's
+// 2/1/21 the keys moved pins that nothing on the board reads, so the page looked
+// dead while every click was in fact delivered.
 let tune = 98.9;
-let quad = 0; // current (A<<1 | B)
+// The built-in sample firmware has no encoder loop of its own (its UART says so:
+// "encoder, audio and Wi-Fi UI live in the emulator"), so the page keeps its tune
+// register.  A real image owns the SI4732 over I2C and the page never writes it.
+let sampleApp = true;
 
 function encoderPins() {
-  const a = soc.pinmap.get('encoder.a');
-  const b = soc.pinmap.get('encoder.b');
-  const sw = soc.pinmap.get('encoder.btn');
-  return { a, b, sw };
-}
-
-function driveEncoder(a, b) {
-  const { a: pinA, b: pinB } = encoderPins();
-  if (pinA < 0 || pinB < 0) return;
-  soc.setGpioInput(pinA, a);
-  soc.setGpioInput(pinB, b);
-  quad = (a << 1) | b;
-}
-
-/** One encoder detent: A/B walk a Gray cycle (00 → 01 → 11 → 10) or back. */
-function rotate(dir) {
-  const seq = dir > 0 ? [[0, 1], [1, 1], [1, 0], [0, 0]] : [[1, 0], [1, 1], [0, 1], [0, 0]];
-  let i = 0;
-  const step = () => {
-    if (i >= seq.length) return;
-    driveEncoder(seq[i][0], seq[i][1]);
-    i++;
-    setTimeout(step, 2);
+  return {
+    a: soc.pinmap.get('encoder.a'),
+    b: soc.pinmap.get('encoder.b'),
+    sw: soc.pinmap.get('encoder.btn'),
   };
-  step();
-  // the sample firmware keeps a simple tune register the UI can show
+}
+
+const keys = new EncoderKeys({
+  pins: encoderPins,
+  setInput: (pin, value) => soc.setGpioInput(pin, value),
+  // A press is a pulse in the chip's own time: see the note in src/ui/keys.js.
+  pulse: (pin, value, ms) => soc.pulseGpioInput(pin, value, ms),
+  onNote: (text) => { const el = $('audio-note'); if (el) el.textContent = text; },
+});
+
+/** One encoder detent, then the sample firmware's tune register. */
+function rotate(dir) {
+  keys.rotate(dir);
+  if (!sampleApp) return;
   tune = Math.max(87.5, Math.min(108, +(tune + dir * 0.1).toFixed(1)));
   soc.si4732.setFrequency(tune);
   soc.si4732.updateSignal();
   $('si-freq').textContent = `${tune.toFixed(1)} MHz`;
 }
 
-/** ENC_SW press: hold it low for `ms`, then release. */
-function pressEncoderSwitch(ms, label) {
-  const { sw } = encoderPins();
-  if (sw < 0) return;
-  soc.setGpioInput(sw, 0);
-  $('audio-note').textContent = label;
-  setTimeout(() => soc.setGpioInput(sw, 1), ms);
-}
-
 // OK is a short press of the encoder switch — nothing else.  It used to also
 // toggle mute, so every press of OK silenced (or un-silenced) the audio.
 function shortPress() {
-  pressEncoderSwitch(90, 'OK · 짧게 누름 (SW low 90 ms)');
+  keys.switchPulse(SHORT_PRESS_MS, `OK · 짧게 누름 (SW low ${SHORT_PRESS_MS} ms)`);
 }
 
 function longPress() {
-  pressEncoderSwitch(800, 'LONG · 길게 누름 (SW low 800 ms)');
+  keys.switchPulse(LONG_PRESS_MS, `LONG · 길게 누름 (SW low ${LONG_PRESS_MS} ms)`);
 }
 
-$('btn-left').onclick = () => rotate(-1);
-$('btn-right').onclick = () => rotate(1);
-$('btn-ok').onclick = shortPress;
-$('btn-long').onclick = longPress;
-
-// The keys only work when #controls has focus, which is easy to lose (any click
-// on the page took it away).  Bind on window instead and leave typing alone:
-// a focused input/select/textarea keeps its keys.
-function isTypingTarget(el) {
-  if (!el || !el.tagName) return false;
-  const t = el.tagName.toUpperCase();
-  return t === 'INPUT' || t === 'SELECT' || t === 'TEXTAREA' || el.isContentEditable === true;
-}
-
-function onGlobalKey(e) {
-  if (isTypingTarget(e.target)) return;
-  if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); rotate(1); }
-  else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); rotate(-1); }
-  else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); shortPress(); }
-  else if (e.key === 'l' || e.key === 'L') { e.preventDefault(); longPress(); }
-}
-if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('keydown', onGlobalKey);
-// keep the container focusable for keyboard users and let a click restore it
-if ($('controls')) $('controls').addEventListener('click', () => $('controls').focus && $('controls').focus());
+keys.attach($('btn-left'), { down: () => rotate(-1) });
+keys.attach($('btn-right'), { down: () => rotate(1) });
+keys.attach($('btn-ok'), { down: shortPress });
+keys.attach($('btn-long'), { down: longPress });
+// Keyboard: ← → spin, Enter/Space press while held, L is a long press.  Bound on
+// window so the keys never need focus, and a focused input keeps its own keys.
+keys.attachKeyboard(typeof window !== 'undefined' ? window : null, { onRotate: rotate });
 
 let muted = false;
 function setMuted(on) {
@@ -610,6 +587,7 @@ function readFile(file) {
       note = '';
     }
     appSource = filesummary(file.name, bytes.length, isMerged);
+    sampleApp = false;
     $('load-status').textContent =
       `${file.name} · ${fmtBytes(bytes.length)} · ${isMerged ? 'merged (부트로더+파티션+앱)' : '앱 이미지'}${note}`;
     flashAndBoot();
@@ -710,7 +688,8 @@ function flashAndBoot() {
     const appOffset = (asked === null || asked === 0) ? undefined : asked;
     const extraOffset = parseOffset($('slot-extra-offset').value) ?? 0x290000;
     const token = bootToken;
-    engine.setPinmap(soc.pinmap.toJSON());
+    sampleApp = false;
+    applyPinmap();
     engine.loadFlashSlots({
       merged: mergedBytes,
       bootloader: slotBytes.bootloader,
@@ -845,12 +824,37 @@ function renderPinmap() {
   }
 }
 renderPinmap();
+updateKeyHint();
+
+/**
+ * Which GPIO the four keys are driving right now.  The keys are only as good as
+ * the pin map under them, so the answer is on the page instead of inside the
+ * folded pin-map panel.
+ */
+function updateKeyHint() {
+  const el = $('key-hint');
+  if (!el) return;
+  const { a, b, sw } = encoderPins();
+  el.textContent = `엔코더 GPIO ${a} / ${b} / ${sw} (${soc.pinmap.preset}) · ` +
+    '키보드 ← → Enter L — 입력창에 커서가 있을 때는 그대로 입력됩니다';
+}
 
 // The pin map is plain data owned by this thread; the engine keeps its own copy
 // (it has to know which pin is the encoder, the panel bus, the radio's I2C…) and
 // is told about every change.
 function syncPinmap() {
+  applyPinmap();
+  updateKeyHint();
+}
+
+/**
+ * Hand the engine the pin map the keys, the panel and the radio use, and leave
+ * the encoder lines on their idle level: the board pulls them up, and a detent
+ * that starts from an idle encoder is what the firmware's decoder counts.
+ */
+function applyPinmap() {
   engine.setPinmap(soc.pinmap.toJSON());
+  keys.idle();
 }
 
 $('preset').onchange = (e) => {

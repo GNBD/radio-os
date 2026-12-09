@@ -79,16 +79,17 @@ globalThis.performance = globalThis.performance || { now: () => Date.now() };
 globalThis.Audio = class {};
 
 // --------------------------- stand-in Worker ---------------------------
+let lastWorker = null;
 class FakeWorker {
   constructor() {
+    lastWorker = this;
     this.onmessage = null;
     this.onerror = null;
     this.engine = new SocEngine();
     this.commands = [];
     this.pending = [];
     this.timer = null;
-  }
-  postMessage(msg) {
+  }  postMessage(msg) {
     this.commands.push(msg.t);
     this.engine.handle(msg);
     this.collect();
@@ -134,10 +135,21 @@ ok(/^0x[0-9a-f]{8}$/.test(els.get('cpu-pc').textContent), 'the CPU panel follows
 ok(/실행 중|정지/.test(els.get('statusline').textContent), 'the status line is live',
   els.get('statusline').textContent.slice(0, 60));
 
-// an encoder key must reach the worker as a command
-els.get('btn-right').onclick();
+// an encoder key must reach the worker as a command.  The page binds
+// pointerdown/pointerup, so a key press is dispatched the way a pointer does.
+const fire = (el, type, ev = {}) => {
+  const f = el.listeners.get(type);
+  if (f) f({ preventDefault() {}, ...ev });
+};
+fire(els.get('btn-right'), 'pointerdown', { button: 0 });
+fire(els.get('btn-right'), 'pointerup', {});
 await wait(60);
 ok(frames > 0, 'the page keeps painting after input');
+ok(lastWorker.commands.includes('gpio'), 'the key reaches the worker as a gpio command',
+  [...new Set(lastWorker.commands)].join(' '));
+ok(lastWorker.engine.soc.pinmap.get('encoder.btn') === 21,
+  'the page handed the worker the V4 encoder switch',
+  String(lastWorker.engine.soc.pinmap.get('encoder.btn')));
 const freq = els.get('si-freq').textContent;
 ok(/9[0-9]\.\d|10[0-9]\.\d|—/.test(freq) || freq === '', 'the radio panel reacts to the encoder', freq);
 

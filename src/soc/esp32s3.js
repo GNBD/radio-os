@@ -102,6 +102,9 @@ export class ESP32S3 {
     this.stats = { unmappedReads: 0, unmappedWrites: 0, mmioWrites: 0 };
 
     this.gpio = { out: 0, out1: 0, enable: 0, enable1: 0, in: 0, in1: 0, func: new Map() };
+    // Inputs driven from outside that let go again after a while (an encoder
+    // switch press): { pin, value, at } with `at` in clock cycles.
+    this.inputPulses = [];
     this.spiRegs = new Uint32Array(0x1000 / 4);
     this.spiLog = [];
     this.i2cRegs = new Uint32Array(0x1000 / 4);
@@ -748,6 +751,7 @@ export class ESP32S3 {
     this.i2cRegs.fill(0);
     this.i2c = { tx: [], rx: [], intrRaw: 0, intrEna: 0, cmdCount: 0, transfers: 0, nacks: 0 };
     this.pcnt = new Pcnt();
+    this.inputPulses.length = 0;
     this.gpioMatrixIn.fill(-1);
     this.gpioMatrixInv.fill(0);
     this.bootMode = 'idle';
@@ -1334,6 +1338,38 @@ export class ESP32S3 {
     if (pin < 0) return 0;
     if (pin < 32) return ((this.gpio.out >>> pin) & 1);
     return ((this.gpio.out1 >>> (pin - 32)) & 1);
+  }
+
+  /**
+   * Drive a pin from outside and let it go again after `ms` of emulated time.
+   *
+   * A press of the encoder switch has to be long enough for the firmware to see
+   * it, and the firmware measures with the chip's clock: button_poll() debounces
+   * for 30 ms and calls a press of 800 ms a long one.  The emulated core runs
+   * many times faster than real time, so a wall-clock timer of 90 ms is a
+   * fraction of an emulated millisecond and the switch looks untouched.  The
+   * release is therefore scheduled in clock cycles, which is the clock the
+   * firmware itself reads.
+   */
+  pulseGpioInput(pin, value, ms) {
+    this.setGpioInput(pin, value);
+    if (!(ms > 0) || pin < 0) return;
+    const at = this.clockCycles + Math.round(ms * 1000 * this.cpuFreqMHz());
+    this.inputPulses.push({ pin, value: value ? 0 : 1, at });
+  }
+
+  /** Release the pulses whose emulated time is up. */
+  _applyInputPulses() {
+    const q = this.inputPulses;
+    if (q.length === 0) return;
+    const now = this.clockCycles;
+    let keep = 0;
+    for (let i = 0; i < q.length; i++) {
+      const p = q[i];
+      if (p.at <= now) this.setGpioInput(p.pin, p.value);
+      else q[keep++] = p;
+    }
+    q.length = keep;
   }
 
   setGpioInput(pin, val) {
@@ -3541,6 +3577,7 @@ export class ESP32S3 {
     let done = 0;
     let idleCpu0 = 0;
     while (done < target) {
+      this._applyInputPulses();
       const q = Math.min(quantum, target - done);
       const a = c0.halted ? 0 : c0.run(q);
       if (c0.halted) idleCpu0 = 1;
@@ -3558,6 +3595,7 @@ export class ESP32S3 {
       }
       done += Math.max(a, b);
     }
+    this._applyInputPulses();
     this._runDebt = Math.max(0, done - target);
     return done;
   }

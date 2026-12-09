@@ -84,6 +84,7 @@ export class SocMirror {
 
   // ---- the same imperative surface the UI uses on the real SoC ----------
   setGpioInput(pin, value) { this.client.send({ t: 'gpio', pin, value }); }
+  pulseGpioInput(pin, value, ms) { this.client.send({ t: 'gpioHold', pin, value, ms }); }
   run() { return 0; }
   reset() { this.client.send({ t: 'reset' }); }
   loadBinary(bytes, opts) { return this.client.send({ t: 'loadBinary', bytes, opts }); }
