@@ -779,7 +779,30 @@ page (UI thread)                    worker thread
   onMessage({t:'frame'})      ◀─────   {t:'frame', fb:Uint16Array(320x170), y0,y1}  (transfer)
   onMessage({t:'state'})      ◀─────   {t:'state', insns, regs, uart, si, wifi, pinmap}  (5/s)
   engine.send({t:'gpio'})     ─────▶   handle → soc.setGpioInput(pin, v)  (즉시)
+  engine.send({t:'gpioHold'}) ─────▶   handle → soc.pulseGpioInput(pin, v, ms)
 ```
+
+### 키 → 엔코더 핀 (`src/ui/keys.js`)
+
+네 키는 모두 **보드 핀맵의 엔코더 핀**을 움직입니다. 핀맵은 페이지가 소유하고 부팅할 때마다
+엔진에 넘기며, 프리셋이 없는 핀맵(`PinMap.fromJSON({})`)은 **보드 기본값**(ATS-Mini V4)입니다.
+
+| 키 | 하는 일 |
+|---|---|
+| ◀ / ▶ | `ENC_A`/`ENC_B` 쿼드러처 한 디텐트: 휴지 11 → 01 → 00 → 10 → 11 (반대는 11 → 10 → 00 → 01 → 11). 시작·끝을 휴지 레벨로 맞춰 디텐트마다 PCNT 가 정확히 ±4 |
+| OK | `ENC_SW` 를 **250 ms(에뮬레이션 시간)** 로우로 — 펌웨어의 30 ms 디바운스를 넘기고 0.8초에는 못 미치는 짧은 누름 |
+| LONG | 같은 핀을 **1100 ms** 로우로 — 0.8초 임계값 + 루프가 누름과 뗌을 볼 여유 |
+
+누름 길이를 페이지 시간이 아니라 **칩 클럭**으로 정하는 이유: 펌웨어의 `button_poll()` 은 자기
+클럭으로 30 ms 를 디바운스하고 800 ms 를 긴 누름으로 보는데, 에뮬레이터 코어는 에뮬레이션 1초에
+명령 약 100만 개를 처리합니다. 메인 루프가 100 ms 에 몇 번만 스위치를 보므로 페이지의 벽시계
+타이머는 다음 관찰 전에 사라집니다. 그래서 핀을 로우로 내린 뒤 `inputPulses` 큐에
+`clockCycles + ms·cpuFreq` 를 넣고, `run()` 이 양자 사이에서 그 시각이 된 펄스를 풀어 줍니다
+(`soc.pulseGpioInput`). 결과는 에뮬레이터 속도와 무관하고, 포인터업·키업이 유실돼도 눌린 채
+남는 상태가 없습니다.
+
+부팅 시점에는 세 핀 모두 **하이(풀업)** 입니다. `ENC_SW` 가 로우면 펌웨어는 노브를 누른 채로
+보고 엔코더 회전을 자릿수 선택으로 쓰기 때문에, 핀맵을 넘길 때마다 `idle()` 로 A·B·SW 를 올립니다.
 
 `Worker`가 없으면 같은 `SocEngine`을 페이지 스레드에서 rAF로 돌리고, `engine-client.js`는 `soc`로
 진짜 `ESP32S3`를 노출합니다. 그래서 `src/main.js`는 두 경우에 같은 코드를 씁니다(로드 결과만 콜백으로 받습니다).
@@ -832,4 +855,5 @@ page (UI thread)                    worker thread
 | 화면이 안 나옴 | `pixelsWritten`, `lcdCam`/`st7789` 모델, 핀맵 `lcd.*` |
 | Wi-Fi `callx8 0` / ROM 데이터가 덮임 | `_initRomData`의 `ets_rom_layout_t` 두 값(0x3FCE9710 / 0x3FCEEE34) — 18단계 |
 | `RETW`가 `a0=1`로 `ILLEGAL` | `MOVSP`가 스필 영역 16바이트를 옮기는지 — 18단계(`tests/stage18.mjs`) |
-| 엔코더가 안 먹음 | `pinmap.encoder.*`, `setGpioInput` 경로, 펌웨어의 디바운스/인터럽트 설정 |
+| 엔코더가 안 먹음 | `pinmap.encoder.*`(키 아래 줄에 표시되는 GPIO 가 보드와 같은지), `setGpioInput`/`gpioHold` 경로, 부팅 시 `ENC_SW` 레벨, 펌웨어의 디바운스 설정 |
+| OK / LONG 이 안 먹음 | `src/ui/keys.js` 의 펄스 길이(에뮬레이션 ms)와 `soc.pulseGpioInput` → `run()` 의 `_applyInputPulses` |
