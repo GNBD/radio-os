@@ -1,15 +1,37 @@
 // ATS-Mini web emulator — UI glue.
-import { ESP32S3 } from './soc/esp32s3.js';
 import { buildSampleFirmware } from './tools/firmware-gen.js';
 import { AudioEngine } from './peripherals/audio.js';
 import { PinMap, ATS_PRESETS, PIN_ROLES } from './peripherals/pinmap.js';
+import { EngineClient } from './engine/engine-client.js';
+import { rgb565ToRGBA } from './peripherals/st7789.js';
 
 const $ = (id) => document.getElementById(id);
 
-const soc = new ESP32S3();
+// The SoC runs in a Web Worker when the browser has one (src/engine/soc-worker.js):
+// a boot of the real firmware is ~30 million instructions per core, and running
+// them on this thread is what used to make every button press during a boot feel
+// dead.  Where a Worker cannot be created the same engine runs here instead, and
+// `soc` is then the SoC object itself, so the rest of this file does not care.
+const engine = new EngineClient({
+  workerUrl: typeof document !== 'undefined' ? new URL('./engine/soc-worker.js', import.meta.url) : null,
+  onMessage: onEngineMessage,
+});
+const soc = engine.soc;
 const audio = new AudioEngine();
 const ctx2d = $('lcd').getContext('2d');
 const screen = ctx2d.createImageData(320, 170);
+
+function onEngineMessage(msg) {
+  if (msg.t === 'frame') {
+    renderLCD();
+  } else if (msg.t === 'halt') {
+    running = false;
+    showHalt(msg.reason || 'halted');
+  } else if (msg.t === 'engine-error') {
+    running = false;
+    showHalt(msg.message);
+  }
+}
 
 let running = false;
 let lastRender = -1;
@@ -44,6 +66,19 @@ let firmwareImages = null; // fetched once per page load
 
 // ------------------------------- render -------------------------------
 function renderLCD() {
+  if (engine.isWorker) {
+    // The Worker ships an RGB565 copy of the panel plus the rows that changed;
+    // only those rows are converted and painted.
+    const p = soc.st7789;
+    if (!p.fb || p.pixelsWritten === lastRender) return;
+    lastRender = p.pixelsWritten;
+    const y0 = Math.max(0, p.y0);
+    const y1 = Math.min(p.height - 1, p.y1);
+    if (y1 < y0) return;
+    rgb565ToRGBA(p.fb, p.width, screen.data, y0, y1);
+    ctx2d.putImageData(screen, 0, 0, 0, y0, p.width, y1 - y0 + 1);
+    return;
+  }
   if (soc.st7789.pixelsWritten === lastRender) return;
   lastRender = soc.st7789.pixelsWritten;
   screen.data.set(soc.st7789.toRGBA());
@@ -94,11 +129,13 @@ function start() {
   if (running) return;
   running = true;
   hideHalt();
+  if (engine.isWorker) { engine.start(); return; }
   rafId = requestAnimationFrame(tick);
 }
 
 function stop() {
   running = false;
+  if (engine.isWorker) engine.stop();
   if (rafId) cancelAnimationFrame(rafId);
   rafId = null;
 }
@@ -135,7 +172,8 @@ function bootSample() {
   firmwareBoot = null;
   hideBootBar();
   sampleBuilt = sampleBuilt || buildSampleFirmware();
-  soc.loadBinary(sampleBuilt.image, { mode: 'app' });
+  engine.setPinmap(soc.pinmap.toJSON());
+  engine.loadBinary(sampleBuilt.image, { mode: 'app' });
   appSource = '샘플 펌웨어';
   $('load-status').textContent =
     `샘플 이미지 ${sampleBuilt.image.length} B (code ${sampleBuilt.codeSize} B, data ${sampleBuilt.dataSize} B)`;
@@ -234,6 +272,46 @@ function checkFirmwareBoot() {
   return true;
 }
 
+/**
+ * The images are on the flash: paint the slot panel and let the core run.
+ * Called with the loader's report, which in Worker mode arrives a message later.
+ */
+function finishFirmwareBootSample(report, images) {
+  const { app, partitions, bootloader } = images;
+  try {
+    const btn = $('btn-boot-2');
+    if (btn) btn.disabled = false;
+    const names = {
+      bootloader: [FIRMWARE_SAMPLE.bootloader.split('/').pop(), bootloader.length],
+      partitions: [FIRMWARE_SAMPLE.partitions.split('/').pop(), partitions.length],
+      app: [FIRMWARE_SAMPLE.app.split('/').pop(), app.length],
+    };
+    for (const [slot, [name, size]] of Object.entries(names)) {
+      const el = $('slot-' + slot + '-name');
+      if (el) el.textContent = `내장 · ${name} · ${fmtBytes(size)}`;
+    }
+    $('slot-app-offset-label').textContent = `0x${APP_DEFAULT_OFFSET.toString(16)} (자동)`;
+
+    const placed = report.slots.map((s) => `${s.name} 0x${s.offset.toString(16)} (${s.size} B)`).join(' · ');
+    $('load-status').textContent =
+      `실기 ${FIRMWARE_SAMPLE.label} · ${fmtBytes(app.length)} · 부팅 중 (10~40초) — 화면이 서서히 채워집니다`;
+    $('flash-status').textContent = `부팅: 앱 직부팅 · 앱 0x${report.appOffset.toString(16)} · ${placed}`;
+    renderFlashMap(report);
+
+    firmwareBoot = {
+      state: 'booting',
+      baseInsns: soc.cpu.insns + soc.cpu1.insns,
+      startedAt: performance.now(),
+    };
+    lastRender = -1;
+    start();
+  } catch (e) {
+    firmwareBoot = null;
+    hideBootBar();
+    $('load-status').textContent = '내장 실기 이미지 부팅 준비 실패: ' + e.message;
+  }
+}
+
 async function fetchSampleBin(url) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
@@ -267,32 +345,11 @@ async function bootFirmwareSample() {
     const { app, partitions, bootloader } = firmwareImages;
     if (btn) btn.disabled = false;
 
-    const report = soc.loadFlashSlots({ bootloader, partitions, app, boot: 'app', provision: true });
-
-    // reflect what was loaded in the multi-slot panel, so the flasher agrees
-    const names = {
-      bootloader: [FIRMWARE_SAMPLE.bootloader.split('/').pop(), bootloader.length],
-      partitions: [FIRMWARE_SAMPLE.partitions.split('/').pop(), partitions.length],
-      app: [FIRMWARE_SAMPLE.app.split('/').pop(), app.length],
-    };
-    for (const [slot, [name, size]] of Object.entries(names)) {
-      const el = $('slot-' + slot + '-name');
-      if (el) el.textContent = `내장 · ${name} · ${fmtBytes(size)}`;
-    }
-    $('slot-app-offset-label').textContent = `0x${APP_DEFAULT_OFFSET.toString(16)} (자동)`;
-
-    const placed = report.slots.map((s) => `${s.name} 0x${s.offset.toString(16)} (${s.size} B)`).join(' · ');
-    $('load-status').textContent =
-      `실기 ${FIRMWARE_SAMPLE.label} · ${fmtBytes(app.length)} · 부팅 중 (10~40초) — 화면이 서서히 채워집니다`;
-    $('flash-status').textContent = `부팅: 앱 직부팅 · 앱 0x${report.appOffset.toString(16)} · ${placed}`;
-
-    firmwareBoot = {
-      state: 'booting',
-      baseInsns: soc.cpu.insns + soc.cpu1.insns,
-      startedAt: performance.now(),
-    };
-    lastRender = -1;
-    start();
+    engine.setPinmap(soc.pinmap.toJSON());
+    engine.loadFlashSlots({ bootloader, partitions, app, boot: 'app', provision: true }, (report) => {
+      if (token !== bootToken) return;
+      finishFirmwareBootSample(report, { app, partitions, bootloader });
+    });
   } catch (e) {
     if (token !== bootToken) return;
     firmwareBoot = null;
@@ -652,7 +709,9 @@ function flashAndBoot() {
     // layout this project uses), never at 0 — that is where the bootloader lives.
     const appOffset = (asked === null || asked === 0) ? undefined : asked;
     const extraOffset = parseOffset($('slot-extra-offset').value) ?? 0x290000;
-    const report = soc.loadFlashSlots({
+    const token = bootToken;
+    engine.setPinmap(soc.pinmap.toJSON());
+    engine.loadFlashSlots({
       merged: mergedBytes,
       bootloader: slotBytes.bootloader,
       partitions: slotBytes.partitions,
@@ -663,16 +722,22 @@ function flashAndBoot() {
       // 마법사를 한 번 마친 기기의 "settings" 파티션(NVS: setup=1 + 설정 blob).
       // 이게 없으면 실기 펌웨어는 첫 부팅 설정 마법사로 빠집니다.
       provision: $('chk-provision') ? $('chk-provision').checked : false,
+    }, (report, error) => {
+      if (token !== bootToken) return;
+      if (error || !report) {
+        $('flash-status').textContent = '플래시 실패: ' + (error || '이미지를 읽지 못했습니다');
+        return;
+      }
+      const placed = report.slots.map((s) => `${s.name} 0x${s.offset.toString(16)} (${s.size} B)`).join(' · ');
+      $('flash-status').textContent =
+        `부팅: ${report.boot === 'bootloader' ? '2차 부트로더부터' : '앱 직부팅'}` +
+        (report.appOffset !== null ? ` · 앱 0x${report.appOffset.toString(16)}` : '') +
+        (placed ? ` · ${placed}` : '') + (report.warning ? ` · ${report.warning}` : '');
+      if (report.appOffset !== null) $('slot-app-offset-label').textContent = '0x' + report.appOffset.toString(16);
+      renderFlashMap(report);
+      lastRender = -1;
+      start();
     });
-    const placed = report.slots.map((s) => `${s.name} 0x${s.offset.toString(16)} (${s.size} B)`).join(' · ');
-    $('flash-status').textContent =
-      `부팅: ${report.boot === 'bootloader' ? '2차 부트로더부터' : '앱 직부팅'}` +
-      (report.appOffset !== null ? ` · 앱 0x${report.appOffset.toString(16)}` : '') +
-      (placed ? ` · ${placed}` : '') + (report.warning ? ` · ${report.warning}` : '');
-    if (report.appOffset !== null) $('slot-app-offset-label').textContent = '0x' + report.appOffset.toString(16);
-    renderFlashMap(report);
-    lastRender = -1;
-    start();
   } catch (e) {
     $('flash-status').textContent = '플래시 실패: ' + e.message;
   }
@@ -690,8 +755,7 @@ $('btn-flash-clear').onclick = () => {
     const el = $('slot-' + k + '-name');
     if (el) el.textContent = '없음';
   }
-  soc.reset();
-  soc.flash.fill(0xff);
+  engine.clearFlash();
   $('flash-status').textContent = '가상 플래시를 지웠습니다 (16 MB 전부 0xFF).';
   $('flash-map').innerHTML = '';
 };
@@ -702,7 +766,7 @@ $('btn-boot-2').onclick = () => { bootFirmwareSample(); };
 // the button sits inside <summary>, so keep the click from toggling the panel
 $('btn-clear').onclick = (e) => {
   if (e && e.stopPropagation) e.stopPropagation();
-  soc.uart.bytes.length = 0;
+  engine.clearUart();
   $('uart').textContent = '';
 };
 
@@ -782,13 +846,22 @@ function renderPinmap() {
 }
 renderPinmap();
 
+// The pin map is plain data owned by this thread; the engine keeps its own copy
+// (it has to know which pin is the encoder, the panel bus, the radio's I2C…) and
+// is told about every change.
+function syncPinmap() {
+  engine.setPinmap(soc.pinmap.toJSON());
+}
+
 $('preset').onchange = (e) => {
   soc.pinmap.setPreset(e.target.value);
   $('audio-mode').value = soc.pinmap.map.audio.mode;
+  syncPinmap();
   renderPinmap();
 };
 $('audio-mode').onchange = (e) => {
   soc.pinmap.setAudioMode(e.target.value);
+  syncPinmap();
   renderPinmap();
 };
 $('btn-pin-save').onclick = () => {
@@ -797,6 +870,7 @@ $('btn-pin-save').onclick = () => {
     if (Number.isFinite(v)) soc.pinmap.set(inp.dataset.path, v);
   }
   localStorage.setItem('atsmini.pinmap', JSON.stringify(soc.pinmap.toJSON()));
+  syncPinmap();
   soc.note(`pin map 저장: ${soc.pinmap.preset}`);
   renderPinmap();
 };

@@ -6,7 +6,13 @@
 
 ```
 index.html + src/main.js            ← 브라우저 UI (글루)
-        │  loadBinary / loadFlashSlots / run
+        │  engine.loadFlashSlots / start / gpio / sync      (25단계)
+        ▼
+src/engine/engine-client.js         ← 페이지 쪽 손잡이: Worker 또는 같은 스레드 + 상태 미러
+        │  postMessage / 직접 호출
+        ▼
+src/engine/soc-engine.js  (+ soc-worker.js)  ← 명령→메시지 코어, Worker 실행 루프
+        │  loadFlashSlots / run
         ▼
 src/soc/esp32s3.js                  ← SoC: 버스·메모리·MMIO·플래시·인터럽트·ROM HLE
         │  profile 주입                     │
@@ -17,7 +23,7 @@ src/chips/esp32s3/profile.js   src/boards/ats-mini.js   src/peripherals/*
                                                         GPIO, UART, I2C, SPI, 무선)
         │
         ▼
-src/cpu/xtensa.js                   ← Xtensa LX7 명령 해석기 (16/24비트)
+src/cpu/xtensa.js                   ← Xtensa LX7 명령 해석기 (16/24비트) + 디코드 캐시
 src/soc/image.js                    ← ESP 이미지 / 파티션 테이블 파서
 ```
 
@@ -760,6 +766,49 @@ const off = (((op2 << 4) | op1) << 2);   // imm8 전체 × 4
 작은 변위 회귀), 실기 프레임의 배치(숫자와 `MHz`의 x 분리, 헤더 상태줄이
 222..310 안에 완전히 들어옴, 세 줄이 x=180에서 시작해 255px 이상 뻗음,
 라벨/값 사이 간격 ≥5px). 22단계의 픽셀 비교만으로는 잡히지 않던 회귀입니다.
+
+## 5-25. 디코드 캐시와 Web Worker (25단계)
+
+### 실행 파이프라인
+
+```
+page (UI thread)                    worker thread
+  engine.loadFlashSlots(...)  ─────▶  SocEngine.handle({t:'loadFlash', slots})
+  engine.start()              ─────▶  {t:'start'}  → running = true
+                                      loop: SocEngine.step(10ms, 40k) → flush()
+  onMessage({t:'frame'})      ◀─────   {t:'frame', fb:Uint16Array(320x170), y0,y1}  (transfer)
+  onMessage({t:'state'})      ◀─────   {t:'state', insns, regs, uart, si, wifi, pinmap}  (5/s)
+  engine.send({t:'gpio'})     ─────▶   handle → soc.setGpioInput(pin, v)  (즉시)
+```
+
+`Worker`가 없으면 같은 `SocEngine`을 페이지 스레드에서 rAF로 돌리고, `engine-client.js`는 `soc`로
+진짜 `ESP32S3`를 노출합니다. 그래서 `src/main.js`는 두 경우에 같은 코드를 씁니다(로드 결과만 콜백으로 받습니다).
+
+### 명령 실행: 두 경로, 하나의 의미
+
+| 경로 | 언제 | 하는 일 |
+|---|---|---|
+| `execFast(op, pc, slot)` | `decode()`가 연산 번호를 붙인 형태 | 캐시된 피연산자로 바로 실행. `ar()`/`setAr()`의 창 검사와 **레지스터를 읽는 순서**까지 인터프리터와 같게 유지(윈도 오버플로가 같은 명령에서 걸려야 재실행이 같습니다) |
+| `exec16` / `exec24` | 연산 번호 0(부동소수점·`s32c1i`·L32E/S32E·TLB·`rer`/`wer`·미구현 `sext`/`mul` 형태), 그리고 캐시가 꺼진 코어 | 기존 그대로. **기준 구현**이며 `lastInsn`도 여기서 만들어집니다 |
+
+### 무효화 계약
+
+디코드 캐시가 틀리지 않으려면 "이 주소의 바이트가 바뀌었다"를 아는 두 주체가 모두 알려야 합니다.
+
+- **CPU**: `write8/16/32` → `_evictCode(addr, len)`. 2바이트 정렬·최대 3바이트 길이이므로 덮일 수 있는
+  시작 주소는 `[addr-2, addr+len-1]`뿐이고, 직접 매핑이라 슬롯 몇 개만 보면 됩니다. 코드 범위
+  (`cPcMin..cPcMax`) 밖의 스택/힙 쓰기는 비교 두 번으로 끝납니다.
+- **버스(SoC)**: `markCode(pc)`로 64 KiB 페이지를 표시하고, `write8/16/32`·PSRAM 창 쓰기·플래시
+  소거/프로그램·MMU 테이블 쓰기가 그 페이지에 닿으면 `flushCode()` — 세대 카운터 하나를 올려 두 코어의
+  캐시를 한 번에 무효화합니다. `reset()`도 같은 일을 합니다.
+
+### 인터럽트 스윕 게이트
+
+`checkInterrupts()`는 이제 매 명령 `_refreshInterrupts()`를 부르지 않습니다. 스윕은
+`_irqNext`(다음 USB SOF 프레임, 다음 SYSTIMER 비교기 도달 사이클)까지만 기다렸다가 돌고,
+`pending & INTENABLE` 검사는 매 명령 그대로입니다. 타이머 레지스터 쓰기·CPU 클럭 변경·리셋은
+`_irqNext = -Infinity`로 즉시 스윕을 부릅니다. TIMG 알람이 걸려 있으면(32비트 카운터가 감싸므로
+사이클 마감을 계산하지 않습니다) 예전처럼 매 명령 스윕합니다.
 
 ## 6. 어디를 고치면 무엇이 바뀌나
 

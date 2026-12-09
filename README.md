@@ -1,4 +1,4 @@
-# ATS-Mini Web Emulator — stage 24
+# ATS-Mini Web Emulator — stage 25
 
 ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터입니다.
 순수 ES Modules + Canvas + Web Audio로만 되어 있어 **빌드 도구가 필요 없습니다.**
@@ -25,7 +25,7 @@ ATS-Mini(ESP32-S3 + SI4732)를 브라우저에서 흉내내는 에뮬레이터�
 - 21단계: **실기 펌웨어가 라디오 메인 화면(`page_radio()`)을 그립니다** — NVS가 열리지 않던 진짜 원인은 ① 설정이 `nvs`가 아니라 **`settings` 파티션**에 있고 ② NVS 엔트리 키의 16바이트 필드가 **0xFF가 아니라 0x00 패딩**(아이템 해시에 그대로 들어감)이라는 두 가지였습니다. `loadFlashSlots({ provision: true })`가 마법사를 마친 기기의 `settings` 파티션(네임스페이스 `miniradio`: `setup`=1 + 92바이트 설정 blob)을 씁니다. **IDF 5.5 `i2c_master` 드라이버**(명령 1개 단위 전송 + 인터럽트)를 모델링해 가상 SI4732가 실제로 ACK하고 `si4732: init ok` → **`start band=VHF mode=FM freq=97500000 Hz`**까지 갑니다. **PCNT(펄스 카운터)**와 GPIO 매트릭스 입력 라우팅을 모델링해 EC11 엔코더가 디텐트당 4펄스로 셉니다. 부팅은 화면을 그린 뒤 **BLE/NimBLE 브링업**에서 멈춥니다(아래 21단계 참고)
 - 22단계: **메인 루프가 돌고, 엔코더가 실제로 주파수를 바꿉니다** — `BLE_INIT: Malloc failed`는 힙 부족이 아니라 ① **BT 컨트롤러가 ROM에 묻는 SDK 설정**(`r_sdk_config_get_opts`, 13번 바이트 × 68바이트)을 스텁이 0으로 돌려줘 **0바이트 할당**이 된 것, ② ESP32-S3의 BLE 컨트롤러가 **Mask ROM 코드**라 이 모델에 존재할 수 없다는 것이었습니다. ROM 설정을 데이터로 채우고 버퍼 풀 ROM 항목이 실패를 알리게 하자 `esp_bt_controller_init -9` → `nimble_port_init failed 257` → `app_main()`의 `while(1)`로 **펌웨어 자신의 오류 경로**를 타고 넘어갑니다. 그 상태에서 EC11 디텐트 한 칸이 **97.50 → 97.60 MHz**, `FM_TUNE_FREQ` 전송, 패널 246,500 → 300,900픽셀 재그리기까지 끝-단으로 확인됩니다. 함께: **INVON 색 반전 제거**(IPS 극성 보정은 색 변환이 아님), **`src/soc/nvs-image.js` 분리**(브라우저가 `node:fs`를 끌어와 로딩이 죽던 문제) + **import 그래프 브라우저 안전성 테스트**, **모바일 먹통 수정**(`tick()` 5,000명령/6 ms 예산), RTC RAM을 S3 창 `0x600FE000`으로
 - 23단계: **글자 배치가 실기대로 나옵니다 — `textWidth()`의 진짜 원인은 LSI/SSI 변위 필드** — 22단계 화면은 읽을 수는 있었지만 `MHz`가 `97.50` 위에 겹치고, 헤더 `VOL 40 BRT 100`이 `VO`만 남고, 파라미터 칸이 `A100K`/`+A4M`/`-60FF`로 뭉쳤습니다. 원인은 LGFX가 아니라 **명령 해석기**였습니다: LSI/SSI(opcode 3)의 변위는 RRI8과 같은 **8비트 필드**(×4)인데 해석기는 5비트만 읽어 **128바이트 이상이 `off-128`로 감겼습니다**. `int32_t sx = 65536 * _text_style.size_x;`가 `lsi f0, a7, 152`로 컴파일되므로 `size_x`를 `a7+24`(0인 필드)에서 읽어 **0.0** → `sx=0` → **모든 `textWidth()`가 0**이 됐고, 우측 정렬은 오른쪽 끝에서 시작하고 `adv_kv()`는 라벨/값을 같은 x에 겹쳐 그렸습니다(글자 모양은 `drawChar()`가 자기 반환값으로 커서를 넘겨서 멀쩡했습니다). 한 줄 수정 `((op2<<4)|op1)<<2` 뒤: `MHz`는 x=80에, 헤더는 222..310에 완전히 들어오고, 세 줄이 `BW AUTO ST 100K`(180..268)·`BFO +0 AGC AUTO SM 4`(180..286)·`AFC -- AVC 63 SQ OFF`(180..298)로 나옵니다. **`tests/stage23.mjs`** (26검사) 추가
-
+- 25단계: **명령 처리량 2.7배 — 디코드 캐시 + Web Worker** — 인터프리터가 **매 사이클 명령어를 다시 읽고 다시 쪼개고** 있었고, **인터럽트 스윕이 명령마다 BigInt로 SYSTIMER를 세고** 있었습니다. `src/cpu/xtensa.js`에 **PC별 디코드 캐시**(직접 매핑 16K, 세대 카운터 무효화)를 넣어 필드 분해·길이·역어셈블 문자열을 한 번만 만들고, 흔한 형태는 **캐시된 피연산자로 바로 실행**(`execFast`)하며 흔치 않은 형태(부동소수점·원자 연산·L32E/S32E·TLB·RER/WER)는 기존 `exec16`/`exec24`가 그대로 기준 구현으로 남습니다. 코드를 덮는 쓰기는 **CPU 스토어에서 인접 엔트리를 즉시 제거**하고, 로더·DMA·플래시 프로그램·MMU 재매핑은 SoC가 64 KiB 코드 페이지 비트맵으로 캐시를 비웁니다. SYSTIMER 비교기는 **다음 도달 사이클**을 미리 계산해 숫자 비교 하나로 바꾸고, 그 사이클 전에는 인터럽트 스윕 자체를 건너뜁니다. 그리고 **SoC를 Web Worker로 옮겨**(`src/engine/`) 페이지 스레드가 펌웨어 명령을 하나도 실행하지 않게 했습니다 — 버튼·엔코더·파일 드롭이 부팅 중에도 즉시 먹고, Worker는 rAF에 묶이지 않고 최대 속도로 돕니다. 실기 miniradio 부팅(5,996만 명령) **24.0 s → 9.1 s (2.45 → 6.60 MIPS)**, 전체 테스트 **181 s → 72 s**
 ![부팅 화면](docs/screenshot.png)
 
 ---
@@ -1357,6 +1357,82 @@ step: 1s encoder check
 `INT_CLR` ack), 매트릭스 행 0 = 인터럽트 0번, 행이 나중에 프로그래밍돼도 걸려 있던 레벨이 전달되는지,
 메일박스 1/0의 set/clear, 그리고 실기 릴리스 이미지의 부팅 로그·패널 상태·프레임 결정성.
 
+### 25단계: 명령 처리량 2.7배 — 디코드 캐시와 Web Worker
+
+부팅이 느린 이유는 두 가지였고, 둘 다 "같은 일을 매 명령마다 다시 한다"였습니다.
+
+1. **디코드**: `step()`이 명령마다 코드 바이트 3개를 버스로 읽고(IROM은 MMU 조회까지), 필드를 다시 쪼개고,
+   `lastInsn` 역어셈블 문자열을 템플릿으로 새로 만들었습니다. 실기 펌웨어는 같은 3,000여 개 주소를
+   계속 재실행하므로 이 작업은 전부 낭비였습니다.
+2. **인터럽트 스윕**: `checkInterrupts()`가 **명령마다** `_refreshInterrupts()`를 불렀고, 그 안에서
+   SYSTIMER 비교기 3개를 `BigInt`로 변환해 비교했습니다(`(load + elapsed) & 0xffffffffffffn`).
+   명령당 BigInt 할당 9개가 GC까지 만들었습니다.
+
+#### 디코드 캐시 (`src/cpu/xtensa.js`)
+
+PC로 바로 찾는 직접 매핑 캐시(16K 슬롯)에 **명령 워드·길이·연산 번호·피연산자(t/s/r·즉치·분기 목적지)·
+역어셈블 문자열**을 저장합니다. `decode()`가 채우는 필드는 `exec16`/`exec24`의 해당 분기를 **그대로 옮긴 것**이고,
+자주 나오는 형태(`l32i.n`/`s32i.n`/`add.n`/`addi.n`/`movi.n`/`ret.n`/`retw.n`, `l32r`, `l8ui`~`s32i`,
+`addi`/`addmi`/`movi`, `call`/`j`/분기 3종, `entry`, `loop`, `extui`, `rsr`/`wsr`/`xsr`, ALU·시프트·곱셈,
+`ret`/`retw`/`jx`/`callx`/`movsp`/`waiti`/`rsil`)는 `execFast`가 캐시된 피연산자로 실행합니다.
+부동소수점·`s32c1i`·L32E/S32E·TLB·`rer`/`wer`·`sext`/`min`/`max`/`mul` 중 미구현 형태는 연산 번호가 0으로 남아
+**기존 인터프리터가 그대로 실행**합니다 — 즉 `exec16`/`exec24`는 여전히 기준 구현입니다.
+
+역어셈블 문자열은 **한 번만** 만듭니다. 값에 의존하지 않는 순수 함수(레지스터 번호·즉치·분기 목적지)이므로,
+부작용이 없는 별도 코어(읽기는 전부 0, 쓰기는 무시, `isBacked`만 실제 버스에 위임)에서 한 번 재생해
+인터프리터가 쓰는 것과 같은 줄을 얻습니다. MMIO 읽기가 부작용을 갖는 블록(I2C FIFO 등)을 두 번 읽지 않도록
+읽기까지 막은 것이 핵심입니다.
+
+정확성은 **무효화**로 보장합니다. 코드 바이트를 바꿀 수 있는 경로는 두 가지뿐입니다.
+
+| 경로 | 처리 |
+|---|---|
+| CPU 자신의 스토어(자기 수정 코드, 패치, 창 벡터) | `write8/16/32`가 `[addr-2, addr+len-1]`의 엔트리만 제거 — 2바이트 정렬·최대 3바이트 길이에서 덮일 수 있는 시작 주소는 그 범위뿐입니다. 코드 범위 밖 스택/힙 쓰기는 비교 두 번으로 끝납니다 |
+| 로더·DMA·PSRAM 창 쓰기·플래시 프로그램·MMU 재매핑 | SoC가 64 KiB 페이지 비트맵(`markCode`/`codeTouched`)으로 판단해 두 코어의 캐시를 **한 정수 증가**로 무효화합니다 |
+
+`decodeCache: false`로 끄면 예전 경로 그대로입니다. `tests/decode-cache.mjs`가 인코딩 코퍼스 전 항목을
+캐시 on/off 두 코어에서 실행해 **PC·레지스터·특수레지스터·사이클·메모리·역어셈블·트랩**이 모두 같은지 확인하고,
+자기 수정 코드 3경우(한 바이트 패치, 24비트 명령의 셋째 바이트 패치, 16비트→24비트 교체)를 실제 스토어 명령으로 검증합니다.
+
+#### 인터럽트 스윕
+
+SYSTIMER 카운터는 `load + floor((cycles - baseCycles) / divider)`이므로 비교기가 목표에 닿는 **최초 사이클**을
+`baseCycles + divider × (target − load)`로 미리 계산할 수 있습니다. 이 값을 `st.nextCycle[i]`에 두고
+`cycles >= nextCycle[i]`일 때만 정확한 BigInt 비교를 합니다. 타이머 레지스터 쓰기나 CPU 클럭 변경(80→240 MHz)은
+표를 무효화해 다시 계산합니다. 여기에 TIMG 알람이 꺼져 있으면 즉시 반환, CCOMPARE 세 개를 OR 한 번으로
+"걸린 타이머 없음" 판정, 그리고 **아무 폴링 소스도 변할 수 없는 사이클까지 스윕 전체를 건너뛰는 게이트**를 넣었습니다
+(USB SOF 다음 프레임, 비교기 다음 마감). 게이트는 `pending & INTENABLE` 검사를 그대로 두므로 이미 걸린
+인터럽트를 늦추지 않습니다. 6,000만 명령 실행에서 스윕 횟수는 6,000만 → 129만으로 줄었습니다.
+
+#### Web Worker (`src/engine/`)
+
+| 파일 | 역할 |
+|---|---|
+| `src/engine/soc-engine.js` | 명령→메시지 코어. `handle(msg)`로 부팅·입력·핀맵·무선 명령을 받고 `frame`(320×170 RGB565 + 바뀐 행 범위)·`state`(레지스터·UART·주변장치·핀맵)·`loaded`·`halt`를 큐에 넣습니다. DOM도 Node도 모릅니다 |
+| `src/engine/soc-worker.js` | Worker 진입점. `MessageChannel` 태스크로 ~10 ms 슬라이스를 이어 돌리고(16번째는 `setTimeout`으로 다른 태스크 소스에 양보), 페이지가 보낸 메시지를 먼저 처리합니다 |
+| `src/engine/engine-client.js` | 페이지 쪽 손잡이. `Worker`가 있으면 Worker를 띄우고 `soc`로 **미러**(`cpu`·`st7789`·`si4732`·`wifi`·`ble`·`uartText()`)를 노출, 없으면 같은 엔진을 이 스레드에서 돌리고 `soc`는 진짜 SoC입니다 |
+
+`src/main.js`는 두 경우에 같은 코드를 씁니다: `soc`가 실제 SoC이거나 미러이고, 부팅/플래시 로드는
+`engine.loadFlashSlots(slots, opts, done)`의 콜백으로 결과를 받습니다(로컬 모드는 `done`이 **동기**로 불려
+예전과 똑같이 동작합니다). 프레임은 16 ms에 한 번, 패널이 바뀐 경우에만 RGB565 복사본을 **transfer**하고
+바뀐 행 범위만 RGBA로 변환해 `putImageData` 합니다.
+
+측정(같은 스크립트, 내장 miniradio 이미지, 라디오 화면까지 5,996만 명령):
+
+| | 이전 | 이후 |
+|---|---|---|
+| `npm run test:fw` (5,996만 명령) | 23.9 s (2.45 MIPS) | **9.1 s (6.60 MIPS)** |
+| UI와 같은 5,000명령 슬라이스 | 2.51 MIPS | **6.65 MIPS** |
+| 전체 `npm test` | 181 s | **72 s** |
+| 디코드 캐시 on/off | — | 명령 수·UART·프레임 **완전히 동일** |
+
+이전 빌드와 비교하면 명령 수가 60M 중 **12개** 다릅니다(인터럽트를 관찰하는 사이클 단위가 달라져
+틱 하나가 한 명령 일찍 걸리는 경우). UART·패널 픽셀 수·엔코더 반응은 모두 동일하고, 캐시 on/off는 비트 단위로 같습니다.
+
+검증: `tests/decode-cache.mjs` (9검사), `tests/engine-worker.mjs` (36검사 — 엔진 프로토콜 + 메인 스레드의 미러 경로),
+`tests/worker-thread.mjs` (11검사 — 진짜 워커 스레드에서 `src/engine/soc-worker.js`를 돌려 부팅 중에도 메시지가
+149 ms 안에 응답하는지).
+
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
 
 `bm/ats-mini-bootloader-v4.bin`(20,000 B, entry `0x403C88B8`)을 `0x0`, 파티션 테이블을 `0x8000`, 앱을 `0x10000`에 굽고 **2차 부트로더부터** 부팅하면 실제 부트로더 코드가 실행됩니다.
@@ -1455,6 +1531,9 @@ I (0) esp_psram: Speed: 80MHz
 
 ```bash
 node tests/unit-encoding.mjs          # 명령어 인코딩/디코딩 202건
+node tests/decode-cache.mjs           # 25단계: 디코드 캐시 투명성(캐시 on/off 동일) · 자기 수정 코드 무효화
+node tests/engine-worker.mjs          # 25단계: Worker 메시지 프로토콜 · 메인 스레드 미러 · 브라우저 안전성
+node tests/worker-thread.mjs          # 25단계: 진짜 워커 스레드에서 soc-worker.js 구동(부팅 중 입력 응답)
 node tests/unit-cpu-extras.mjs        # 6단계 회귀: SSL/SSR+SLL/SRL · SEXT · RUR/WUR · SPI_MEM W0(0x58)
 node tests/boot-test.mjs              # 내장 샘플 부팅 (이미지→UART→LCD→SI4732)
 node tests/lcd-i80-test.mjs           # LCD_CAM + GDMA 8비트 병렬 LCD (샘플 스트립)
@@ -1494,6 +1573,9 @@ node tools/frame-dump.mjs frame.ppm   # PPM(320x170) → PNG 변환은 아무 �
 ```
 index.html, styles.css       기기 프레임 + 패널 UI
 src/main.js                  UI ↔ 에뮬레이터 연결, 부팅/렌더 루프
+src/engine/soc-engine.js     SoC를 메시지로 몰아가는 코어(프레임·상태·로드 보고)
+src/engine/soc-worker.js     Web Worker 진입점(슬라이스 실행 + 입력 처리)
+src/engine/engine-client.js  페이지 쪽 손잡이: Worker 또는 같은 스레드 + 상태 미러
 src/cpu/xtensa.js            Xtensa LX7 인터프리터 (디코더 + 실행기 + 역어셈블)
 src/soc/esp32s3.js           SoC 본체: 플래시/MMU, MMIO, UART/GPIO/SPI/I2C, 듀얼 코어, ROM HLE
 src/chips/esp32s3/profile.js 칩 프로필(메모리 맵·주변장치 베이스·코어 수·capability)

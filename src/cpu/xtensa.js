@@ -84,6 +84,58 @@ const s12 = (v) => (v << 20) >> 20;
 const s18 = (v) => (v << 14) >> 14;
 const s16 = (v) => (v << 16) >> 16;
 
+// Decoded operations the cache can dispatch directly (0 = "no fast form, run
+// exec16/exec24").  Everything here is a straight copy of the corresponding
+// arm of the interpreter, which stays the reference implementation (and the
+// fallback for floating point, the atomics, L32E/S32E, the MMU/TLB group and
+// the other rare corners).
+const OP_L32I_N = 1;   // a[t] = mem32[a[s]+off]
+const OP_S32I_N = 2;
+const OP_ADD_N = 3;
+const OP_ADDI_N = 4;
+const OP_MOVI_N = 5;
+const OP_MOV_N = 6;
+const OP_RET_N = 7;
+const OP_RETW_N = 8;
+const OP_NOP_N = 9;
+const OP_BEQZ_N = 10;
+const OP_BNEZ_N = 11;
+const OP_L32R = 12;
+const OP_LOAD = 13;    // d: 0 l8ui, 1 l16ui, 2 l32i, 3 l16si, 4 l32ai
+const OP_STORE = 14;   // d: 0 s8i, 1 s16i, 2 s32i, 3 s32ri
+const OP_ADDI = 15;
+const OP_ADDMI = 16;
+const OP_MOVI = 17;
+const OP_CALL = 18;
+const OP_J = 19;
+const OP_BRI12 = 20;   // d: 0 beqz, 1 bnez, 2 bltz, 3 bgez
+const OP_ENTRY = 21;
+const OP_LOOP = 22;    // d: 8 loop, 9 loopnez, 10 loopgtz
+const OP_BRI8 = 23;    // d: the r field (beq/blt/bbci/...)
+const OP_RRR = 24;     // d: op2 of the plain ALU group
+const OP_SAR = 25;     // d: r of the SSL/SSR/SSAI/ROTW/NSA group
+const OP_SHIFT = 26;   // d: op2 of the op1=1 shift/mul16 group
+const OP_MUL = 27;     // d: op2 of the op1=2 multiply/divide group
+const OP_SEL = 28;     // d: op2 of the op1=3 sext/min/max/mov group
+const OP_EXTUI = 29;
+const OP_RSR = 30;
+const OP_WSR = 31;
+const OP_XSR = 32;
+const OP_MISC0 = 33;   // d: sub-op of the op1=0, op2=0 group
+const OP_SYNC = 34;    // isync/rsync/esync/dsync/memw/extw/nop
+const OP_NEGABS = 35;
+const OP_RET = 36;
+const OP_RETW = 37;
+const OP_JX = 38;
+const OP_CALLX = 39;   // d: window increment
+const OP_MOVSP = 40;
+const OP_WAITI = 41;
+const OP_RSIL = 42;
+const OP_BRI4 = 43;    // d: t (beqi/bnei/blti/bgei/bltui/bgeui)
+
+// Sub-ops inside OP_MISC0 (kept small so the dispatch switch stays a table).
+const M0_RET = 1, M0_RETW = 2, M0_JX = 3, M0_CALLX = 4, M0_MOVSP = 5, M0_WAITI = 6, M0_RSIL = 7;
+
 export class XtensaCPU {
   /**
    * @param {object} bus read8/read16/read32/write8/write16/write32
@@ -129,6 +181,73 @@ export class XtensaCPU {
     this.wbStack = []; // call increments of the live windowed frames
     this.spillStack = []; // windows saved when the 16-entry file wraps
     this.maxTrace = opts.maxTrace || 4096;
+
+    // ---- instruction decode cache -------------------------------------
+    // A firmware re-executes the same few thousand instructions forever, yet
+    // the interpreter used to re-read the three code bytes and re-split every
+    // field on every pass.  The cache keeps, per instruction address, the raw
+    // word, its length, a small number identifying the operation and the
+    // operands it was split into (the "decode result" this emulator would
+    // otherwise rebuild each time), plus the disassembly text for the panel.
+    //
+    // It is direct mapped: slot = (pc >> 1) & mask, tagged with the address
+    // (and a generation, so invalidation is one integer add).  A write that
+    // can change code bytes -- IRAM/DRAM, a writable PSRAM page, flash
+    // programming, an MMU remap -- bumps the generation through the bus hook
+    // (`flushDecode`), so a patched instruction is never executed from a stale
+    // decode.  opts.decodeCache === false turns the whole thing off.
+    this.cEnabled = opts.decodeCache !== false;
+    const bits = opts.cacheBits || 14; // 16K instructions in flight
+    this.cSize = 1 << bits;
+    this.cMask = this.cSize - 1;
+    this.cTag = new Int32Array(this.cSize).fill(-1);
+    this.cGen = new Int32Array(this.cSize);
+    this.cGen0 = 0;
+    this.cLen = new Uint8Array(this.cSize);
+    this.cW = new Int32Array(this.cSize);
+    this.cOp = new Uint8Array(this.cSize);
+    this.cA = new Int32Array(this.cSize);
+    this.cB = new Int32Array(this.cSize);
+    this.cC = new Int32Array(this.cSize);
+    this.cD = new Int32Array(this.cSize);
+    this.cText = new Array(this.cSize).fill('');
+    this.cHits = 0;
+    this.cMisses = 0;
+    // Range of decoded addresses, so a store can tell in two comparisons that
+    // it is nowhere near code and skip the eviction scan entirely.
+    this.cPcMin = 0xffffffff;
+    this.cPcMax = 0;
+  }
+
+  /** Drop every cached decode (code bytes changed under us). */
+  flushDecode() {
+    if (!this.cEnabled) return;
+    this.cGen0 = (this.cGen0 + 1) & 0x7fffffff;
+    if (this.cGen0 === 0) { this.cGen.fill(0); this.cGen0 = 1; }
+    this.cPcMin = 0xffffffff;
+    this.cPcMax = 0;
+  }
+
+  /**
+   * Drop the decode of any instruction a store of `len` bytes at `addr` could
+   * overwrite.  Instructions are 2-byte aligned and at most 3 bytes long, so
+   * only the entries starting in [addr-2, addr+len-1] can be affected; a
+   * direct-mapped cache makes that a handful of array reads.
+   *
+   * This is what makes self-modifying code (a patched table entry, a JIT, the
+   * Xtensa window vectors writing an instruction) execute as written, on any
+   * bus.  Writes that do not come from the core -- loaders, DMA, flash
+   * programming, an MMU remap -- are the bus's to report; the SoC does that by
+   * calling flushDecode on both cores (see ESP32S3.codeTouched).
+   */
+  _evictCode(addr, len) {
+    const from = addr - 2;
+    const to = addr + len - 1;
+    for (let p = from; p <= to; p++) {
+      if (p < 0) continue;
+      const slot = (p >>> 1) & this.cMask;
+      if (this.cTag[slot] === p) this.cTag[slot] = -1;
+    }
   }
 
   /** AR registers are a 64-entry ring; a growing array is not equivalent. */
@@ -153,6 +272,7 @@ export class XtensaCPU {
     this.haltReason = '';
     this.lastInsn = '';
     this.extraSregs.clear();
+    this.flushDecode();
   }
 
   /**
@@ -290,9 +410,21 @@ export class XtensaCPU {
   read8(a) { return this.bus.read8(a >>> 0); }
   read16(a) { return this.bus.read16(a >>> 0); }
   read32(a) { return this.bus.read32(a >>> 0); }
-  write8(a, v) { this.bus.write8(a >>> 0, v & 0xff); }
-  write16(a, v) { this.bus.write16(a >>> 0, v & 0xffff); }
-  write32(a, v) { this.bus.write32(a >>> 0, v >>> 0); }
+  write8(a, v) {
+    a >>>= 0;
+    if (a >= this.cPcMin && a <= this.cPcMax) this._evictCode(a, 1);
+    this.bus.write8(a, v & 0xff);
+  }
+  write16(a, v) {
+    a >>>= 0;
+    if (a + 1 >= this.cPcMin && a <= this.cPcMax) this._evictCode(a, 2);
+    this.bus.write16(a, v & 0xffff);
+  }
+  write32(a, v) {
+    a >>>= 0;
+    if (a + 3 >= this.cPcMin && a <= this.cPcMax) this._evictCode(a, 4);
+    this.bus.write32(a, v >>> 0);
+  }
 
   // ---- run loop --------------------------------------------------------
   run(maxInsns = 1e6) {
@@ -322,30 +454,48 @@ export class XtensaCPU {
     const pc = this.pc;
     this.lastPc = pc;
     this.branchTaken = false;
-    let b0;
-    try {
-      b0 = this.bus.read8(pc);
-    } catch (e) {
-      this.halted = true;
-      this.haltReason = `fetch fault @0x${pc.toString(16)}`;
-      throw new CpuTrap('memory', this.haltReason, { pc });
-    }
-    const nib0 = b0 & 0xf;
-    const is16 = nib0 >= 8 && nib0 <= 0xd;
-    let len = 3;
-    let W = 0;
-    if (is16) {
-      len = 2;
-      W = b0 | (this.bus.read8(pc + 1) << 8);
+
+    // Decode-cache lookup.  A hit supplies the word, its length and the
+    // operation the bytes were split into; a miss reads the bytes once and
+    // records everything for the next pass over this address.
+    const slot = (pc >>> 1) & this.cMask;
+    let len, W, op = 0;
+    if (this.cEnabled && this.cTag[slot] === pc && this.cGen[slot] === this.cGen0) {
+      len = this.cLen[slot];
+      W = this.cW[slot];
+      op = this.cOp[slot];
+      this.cHits++;
     } else {
-      W = b0 | (this.bus.read8(pc + 1) << 8) | (this.bus.read8(pc + 2) << 16);
+      let b0;
+      try {
+        b0 = this.bus.read8(pc);
+      } catch (e) {
+        this.halted = true;
+        this.haltReason = `fetch fault @0x${pc.toString(16)}`;
+        throw new CpuTrap('memory', this.haltReason, { pc });
+      }
+      const nib0 = b0 & 0xf;
+      const is16 = nib0 >= 8 && nib0 <= 0xd;
+      len = is16 ? 2 : 3;
+      W = b0 | (this.bus.read8(pc + 1) << 8);
+      if (!is16) W |= (this.bus.read8(pc + 2) << 16);
+      op = 0;
+      if (this.cEnabled) {
+        op = this._cacheFill(pc, slot, W, len);
+        this.cMisses++;
+      }
     }
 
     this.pc = (pc + len) >>> 0;
     this.insns++;
     let cycles = 1;
     try {
-      cycles = is16 ? this.exec16(W, pc) : this.exec24(W, pc);
+      if (op !== 0) {
+        this.lastInsn = this.cText[slot];
+        cycles = this.execFast(op, pc, slot);
+      } else {
+        cycles = len === 2 ? this.exec16(W, pc) : this.exec24(W, pc);
+      }
     } catch (e) {
       if (e && e.windowBlock !== undefined) {
         // A register access reached a block owned by a live window: spill it
@@ -385,6 +535,639 @@ export class XtensaCPU {
       if (this.trace.length > this.maxTrace) this.trace.shift();
     }
     return { pc, text: this.lastInsn, len };
+  }
+
+  // ---- instruction decode cache ---------------------------------------
+  /**
+   * Record the decode of the instruction at `pc` in cache `slot`, and tell the
+   * bus which 64 KiB region holds code so a later write there can drop the
+   * entry (see flushDecode).  Returns the fast-path operation, 0 when the
+   * interpreter has to run it.
+   */
+  _cacheFill(pc, slot, W, len) {
+    const op = this.decode(W, len, pc, slot);
+    this.cTag[slot] = pc;
+    this.cGen[slot] = this.cGen0;
+    this.cLen[slot] = len;
+    this.cW[slot] = W;
+    this.cOp[slot] = op;
+    this.cText[slot] = this._textFor(W, len, pc);
+    if (pc < this.cPcMin) this.cPcMin = pc;
+    if (pc > this.cPcMax) this.cPcMax = pc;
+    if (this.bus.markCode) this.bus.markCode(pc);
+    return op;
+  }
+
+  /**
+   * Split one instruction word into the operands the fast executor needs.
+   * Every arm mirrors its counterpart in exec16/exec24 exactly -- same field
+   * extraction, same immediates, same branch target arithmetic -- so a form
+   * only gets a fast path where the copy can be checked against the original
+   * (the encoding corpus and the firmware boot tests do that on every run).
+   * 0 means "no fast form": floating point, the atomics, L32E/S32E, the
+   * TLB/paging group, RER/WER and everything the interpreter reports as
+   * illegal.
+   */
+  decode(W, len, pc, slot) {
+    const A = this.cA, B = this.cB, C = this.cC, D = this.cD;
+    const t = (W >> 4) & 0xf;
+    const s = (W >> 8) & 0xf;
+    const r = (W >> 12) & 0xf;
+    const op0 = W & 0xf;
+
+    if (len === 2) {
+      switch (op0) {
+        case 0x8: A[slot] = t; B[slot] = s; C[slot] = r << 2; return OP_L32I_N; // l32i.n
+        case 0x9: A[slot] = t; B[slot] = s; C[slot] = r << 2; return OP_S32I_N; // s32i.n
+        case 0xa: A[slot] = r; B[slot] = s; C[slot] = t; return OP_ADD_N;
+        case 0xb: A[slot] = r; B[slot] = s; C[slot] = t === 0 ? -1 : t; return OP_ADDI_N;
+        case 0xc: {
+          if ((W >> 7) & 1) { // RI6: beqz.n / bnez.n
+            const imm6 = (((W >> 4) & 3) << 4) | ((W >> 12) & 0xf);
+            B[slot] = s;
+            C[slot] = (pc + 4 + imm6) >>> 0;
+            return (W >> 6) & 1 ? OP_BNEZ_N : OP_BEQZ_N;
+          }
+          // RI7: movi.n -- the 7-bit field covers -32..95 (0x60..0x7f are negative)
+          const imm7 = (((W >> 4) & 7) << 4) | ((W >> 12) & 0xf);
+          A[slot] = s;
+          C[slot] = imm7 >= 0x60 ? imm7 - 0x80 : imm7;
+          return OP_MOVI_N;
+        }
+        case 0xd: {
+          if (r === 0) { A[slot] = t; B[slot] = s; return OP_MOV_N; }
+          if (r !== 0xf) return 0;
+          if (t === 0) return OP_RET_N;
+          if (t === 1) return OP_RETW_N;
+          if (t === 3) return OP_NOP_N;
+          return 0; // break.n / ill.n: the interpreter reports the trap
+        }
+        default: return 0;
+      }
+    }
+
+    const op1 = (W >> 16) & 0xf;
+    const op2 = (W >> 20) & 0xf;
+    const imm8 = (W >>> 16) & 0xff;
+
+    switch (op0) {
+      case 0x0: {
+        if (op1 === 0xa || op1 === 0xb) return 0; // floating point
+        if (op1 === 0 && op2 === 0) {
+          const m = (W >> 6) & 3;
+          const n = (W >> 4) & 3;
+          // sync / memory-order / nop: r=2, s=0, the operation in t.  None of
+          // them touch state.
+          if (r === 2 && s === 0) {
+            return (t === 0 || t === 1 || t === 2 || t === 3 || t === 12 || t === 13 || t === 15)
+              ? OP_SYNC : 0;
+          }
+          if (r === 0) {
+            if (m === 2 && n === 0) return OP_RET;
+            if (m === 2 && n === 1) return OP_RETW;
+            if (m === 2 && n === 2) { B[slot] = s; return OP_JX; }
+            if (m === 3) { B[slot] = s; D[slot] = n; return OP_CALLX; }
+            return 0;
+          }
+          if (r === 3 || r === 4 || r === 5) return 0; // rfe/rfi/rfwo/rfwu, break, simcall
+          if (r === 1) { A[slot] = t; B[slot] = s; return OP_MOVSP; }
+          if (r === 7) { A[slot] = s; return OP_WAITI; }
+          if (r === 6) { A[slot] = t; B[slot] = s; return OP_RSIL; }
+          return 0;
+        }
+        if (op1 === 3 && (op2 === 0 || op2 === 1)) { // RSR / WSR
+          A[slot] = t; C[slot] = (W >> 8) & 0xff;
+          return op2 === 0 ? OP_RSR : OP_WSR;
+        }
+        if (op1 === 1 && op2 === 6) { A[slot] = t; C[slot] = (W >> 8) & 0xff; return OP_XSR; }
+        if (op1 === 0 && op2 === 5) return 0; // TLB / protection group
+        if (op1 === 0) {
+          switch (op2) {
+            case 1: case 2: case 3: case 8: case 9: case 0xa: case 0xb:
+            case 0xc: case 0xd: case 0xe: case 0xf:
+              A[slot] = r; B[slot] = s; C[slot] = t; D[slot] = op2; return OP_RRR;
+            case 4: {
+              const ok = r === 0 || r === 1 || r === 2 || r === 3 || r === 4 || r === 8 || r === 0xe || r === 0xf;
+              if (!ok) return 0;
+              A[slot] = r; B[slot] = s; C[slot] = t; D[slot] = r;
+              if (r === 4) C[slot] = ((s & 0xf) | ((t & 0xf) << 4)) & 0xff; // ssai imm8
+              return OP_SAR;
+            }
+            case 6:
+              if (s !== 0 && s !== 1) return 0; // neg / abs only
+              A[slot] = r; B[slot] = s; C[slot] = t; return OP_NEGABS;
+            default: return 0;
+          }
+        }
+        if (op1 === 1) {
+          switch (op2) {
+            case 0x0: case 0x1: case 0x2: case 0x3: case 0x4: case 0x5:
+            case 0x8: case 0x9: case 0xa: case 0xb: case 0xc: case 0xd:
+              A[slot] = r; B[slot] = s; C[slot] = t; D[slot] = op2; return OP_SHIFT;
+            default: return 0;
+          }
+        }
+        if (op1 === 2) {
+          switch (op2) {
+            case 6: case 7: case 8: case 0xa: case 0xb: case 0xc: case 0xd: case 0xe: case 0xf:
+              A[slot] = r; B[slot] = s; C[slot] = t; D[slot] = op2; return OP_MUL;
+            default: return 0;
+          }
+        }
+        if (op1 === 3) { // sext / min / max / conditional moves / user registers
+          if (op2 < 2 || op2 === 3 || op2 === 0xc || op2 === 0xd) return 0; // illegal in exec24
+          A[slot] = r; B[slot] = s; C[slot] = t; D[slot] = op2; return OP_SEL;
+        }
+        if ((op1 & 0xe) === 4) { // EXTUI: the width is op2+1, pre-masked here
+          const imm1 = s | ((op1 & 1) << 4);
+          const width = op2 + 1;
+          A[slot] = r; B[slot] = t; C[slot] = imm1;
+          D[slot] = width >= 32 ? -1 : (1 << width) - 1;
+          return OP_EXTUI;
+        }
+        return 0;
+      }
+      case 0x1: { // L32R: the literal pool address is fixed per instruction
+        const imm16 = (W >>> 8) & 0xffff;
+        const base = ((pc + 3) & ~3) >>> 0;
+        let addr = (base + (((imm16 << 2) & 0x3fffc) - 0x40000)) >>> 0;
+        if (this.bus.isBacked && !this.bus.isBacked(addr)) {
+          const plain = (base + (s16(imm16) << 2)) >>> 0;
+          if (plain !== addr && this.bus.isBacked(plain)) addr = plain;
+        }
+        A[slot] = t; C[slot] = addr;
+        return OP_L32R;
+      }
+      case 0x2: { // RRI8: loads, stores and the immediate ALU forms
+        const off = imm8;
+        const soff = s8(imm8);
+        switch (r) {
+          case 0x0: A[slot] = t; B[slot] = s; C[slot] = off; D[slot] = 0; return OP_LOAD; // l8ui
+          case 0x1: A[slot] = t; B[slot] = s; C[slot] = off << 1; D[slot] = 1; return OP_LOAD; // l16ui
+          case 0x2: A[slot] = t; B[slot] = s; C[slot] = off << 2; D[slot] = 2; return OP_LOAD; // l32i
+          case 0x9: A[slot] = t; B[slot] = s; C[slot] = off << 1; D[slot] = 3; return OP_LOAD; // l16si
+          case 0x3: A[slot] = t; B[slot] = s; C[slot] = off << 2; D[slot] = 4; return OP_LOAD; // l32ai
+          case 0x4: A[slot] = t; B[slot] = s; C[slot] = off; D[slot] = 0; return OP_STORE; // s8i
+          case 0x5: A[slot] = t; B[slot] = s; C[slot] = off << 1; D[slot] = 1; return OP_STORE; // s16i
+          case 0x6: A[slot] = t; B[slot] = s; C[slot] = off << 2; D[slot] = 2; return OP_STORE; // s32i
+          case 0x7: A[slot] = t; B[slot] = s; C[slot] = off << 2; D[slot] = 3; return OP_STORE; // s32ri
+          case 0xc: A[slot] = t; B[slot] = s; C[slot] = soff; return OP_ADDI;
+          case 0xd: A[slot] = t; B[slot] = s; C[slot] = soff << 8; return OP_ADDMI;
+          case 0xa: A[slot] = t; C[slot] = s12((s << 8) | imm8); return OP_MOVI;
+          default: return 0; // 0xe: s32c1i stays with the interpreter
+        }
+      }
+      case 0x5: { // CALLn
+        const inc = (W >> 4) & 3;
+        const off = s18(W >> 6) << 2;
+        C[slot] = (((pc & ~3) + 4 + off) >>> 0);
+        D[slot] = inc;
+        return OP_CALL;
+      }
+      case 0x6: {
+        const m = (W >> 6) & 3;
+        const n = (W >> 4) & 3;
+        if (n === 0) { // J
+          C[slot] = ((pc + 4 + s18(W >> 6)) >>> 0);
+          return OP_J;
+        }
+        const imm12 = s12(W >> 12);
+        if (n === 1) { // BRI12
+          B[slot] = s; C[slot] = this.branchTarget(pc, imm12); D[slot] = m;
+          return OP_BRI12;
+        }
+        if (n === 3 && m === 0) { // ENTRY
+          A[slot] = s; C[slot] = imm12 << 3;
+          return OP_ENTRY;
+        }
+        if (t === 7) { // LOOP family
+          if (r !== 8 && r !== 9 && r !== 0xa) return 0;
+          B[slot] = s; C[slot] = this.branchTarget(pc, s8(imm8)); D[slot] = r;
+          return OP_LOOP;
+        }
+        if (t === 2 || t === 6 || t === 0xa || t === 0xe || t === 0xb || t === 0xf) {
+          B[slot] = s; C[slot] = this.branchTarget(pc, s8(imm8)); D[slot] = t;
+          return OP_BRI4;
+        }
+        return 0;
+      }
+      case 0x7: { // BRI8: register and bit-test branches
+        A[slot] = t; B[slot] = s;
+        C[slot] = this.branchTarget(pc, s8(imm8));
+        D[slot] = r;
+        return OP_BRI8;
+      }
+      default: return 0;
+    }
+  }
+
+  /**
+   * Disassembly text for one instruction, without executing it on the live
+   * core.  The line is a pure function of the word and the address it sits at
+   * (register numbers, immediates, branch targets), so a private scratch core
+   * with an empty register file prints exactly what the interpreter would have
+   * written -- once per cached instruction, not once per execution.
+   */
+  _textFor(W, len, pc) {
+    let c = this._textCpu;
+    if (!c) {
+      const bus = this.bus;
+      // The replay must have NO side effects, not even reads: a load of an MMIO
+      // register can pop a FIFO (the I2C data register does), which is why the
+      // quiet bus answers every read with 0 and only `isBacked` -- a pure
+      // address question -- goes through to the real bus, so an L32R prints the
+      // literal address it will really use.
+      const quiet = {
+        read8: () => 0,
+        read16: () => 0,
+        read32: () => 0,
+        write8: () => {}, write16: () => {}, write32: () => {},
+      };
+      if (bus.isBacked) quiet.isBacked = (a) => bus.isBacked(a);
+      if (bus.markCode) quiet.markCode = () => {};
+      c = new XtensaCPU(quiet, { decodeCache: false });
+      c.freeWindows = 3; // formatting must never raise a window fault
+      // RETW reads its window increment out of a0[31:30] and raises ILLEGAL on
+      // a zero increment -- after it has already written "retw" as the text.
+      // A well-formed return address keeps the formatting replay on the normal
+      // path; if the running image really does have a bad a0, the live retw()
+      // overwrites the text with the same ILLEGAL line anyway.
+      c.regs[0] = ((2 << 30) | 0x200) >>> 0;
+      this._textCpu = c;
+    }
+    try {
+      if (len === 2) c.exec16(W, pc); else c.exec24(W, pc);
+    } catch (e) { /* illegal/break set the text before they throw */ }
+    return c.lastInsn;
+  }
+
+  /**
+   * Fast executor for a cached instruction.  Each arm is the matching arm of
+   * exec16/exec24 with the fields already split by decode(), including the
+   * order in which the registers are read (a window overflow has to be raised
+   * on the same access the interpreter would have raised it on).
+   */
+  execFast(op, pc, slot) {
+    const A = this.cA, B = this.cB, C = this.cC, D = this.cD;
+    switch (op) {
+      case OP_L32I_N: {
+        const addr = (this.ar(B[slot]) + C[slot]) >>> 0;
+        this.setAr(A[slot], this.read32(addr));
+        return 1;
+      }
+      case OP_S32I_N: {
+        const addr = (this.ar(B[slot]) + C[slot]) >>> 0;
+        this.write32(addr, this.ar(A[slot]));
+        return 1;
+      }
+      case OP_ADD_N:
+        this.setAr(A[slot], (this.ar(B[slot]) + this.ar(C[slot])) >>> 0);
+        return 1;
+      case OP_ADDI_N:
+        this.setAr(A[slot], (this.ar(B[slot]) + C[slot]) >>> 0);
+        return 1;
+      case OP_MOVI_N:
+      case OP_MOVI:
+        this.setAr(A[slot], C[slot] >>> 0);
+        return 1;
+      case OP_MOV_N:
+        this.setAr(A[slot], this.ar(B[slot]));
+        return 1;
+      case OP_RET_N:
+        this.pc = this.ar(0);
+        this.branchTaken = true;
+        return 1;
+      case OP_RETW_N:
+        this.retw(pc);
+        return 1;
+      case OP_NOP_N:
+      case OP_SYNC:
+        return 1;
+      case OP_BEQZ_N: {
+        if (this.ar(B[slot]) === 0) { this.pc = C[slot]; this.branchTaken = true; }
+        return 1;
+      }
+      case OP_BNEZ_N: {
+        if (this.ar(B[slot]) !== 0) { this.pc = C[slot]; this.branchTaken = true; }
+        return 1;
+      }
+      case OP_L32R:
+        this.setAr(A[slot], this.read32(C[slot]));
+        return 1;
+      case OP_LOAD: {
+        const addr = (this.ar(B[slot]) + C[slot]) >>> 0;
+        const k = D[slot];
+        let v;
+        if (k === 0) v = this.read8(addr);
+        else if (k === 1) v = this.read16(addr);
+        else if (k === 2 || k === 4) v = this.read32(addr);
+        else v = (this.read16(addr) << 16) >> 16;
+        this.setAr(A[slot], v);
+        return 1;
+      }
+      case OP_STORE: {
+        const addr = (this.ar(B[slot]) + C[slot]) >>> 0;
+        const v = this.ar(A[slot]);
+        const k = D[slot];
+        if (k === 0) this.write8(addr, v);
+        else if (k === 1) this.write16(addr, v);
+        else this.write32(addr, v);
+        return 1;
+      }
+      case OP_ADDI:
+      case OP_ADDMI:
+        this.setAr(A[slot], (this.ar(B[slot]) + C[slot]) >>> 0);
+        return 1;
+      case OP_CALL:
+        this.call(D[slot], C[slot], (pc + 3) >>> 0);
+        return 3;
+      case OP_J:
+        this.pc = C[slot];
+        this.branchTaken = true;
+        return 2;
+      case OP_BRI12: {
+        const sv = this.ar(B[slot]);
+        const m = D[slot];
+        const take = m === 0 ? sv === 0 : m === 1 ? sv !== 0 : m === 2 ? (sv | 0) < 0 : (sv | 0) >= 0;
+        if (take) { this.pc = C[slot]; this.branchTaken = true; }
+        return 2;
+      }
+      case OP_BRI4: {
+        const sv = this.ar(B[slot]);
+        const t = D[slot];
+        const r = (this.cW[slot] >> 12) & 0xf; // b4const index
+        let take;
+        if (t === 2) take = sv === (B4CONST[r] >>> 0);
+        else if (t === 6) take = sv !== (B4CONST[r] >>> 0);
+        else if (t === 0xa) take = (sv | 0) < (B4CONST[r] | 0);
+        else if (t === 0xe) take = (sv | 0) >= (B4CONST[r] | 0);
+        else if (t === 0xb) take = sv < (B4CONSTU[r] >>> 0);
+        else take = sv >= (B4CONSTU[r] >>> 0);
+        if (take) { this.pc = C[slot]; this.branchTaken = true; }
+        return 2;
+      }
+      case OP_ENTRY:
+        this.entry(A[slot], C[slot], pc);
+        return 2;
+      case OP_LOOP: {
+        const count = this.ar(B[slot]) | 0;
+        const kind = D[slot];
+        const enter = kind === 8 ? true : kind === 9 ? count !== 0 : count > 0;
+        this.sregs[SREG.LCOUNT] = (count - 1) >>> 0;
+        this.sregs[SREG.LBEG] = (pc + 3) >>> 0;
+        this.sregs[SREG.LEND] = C[slot];
+        if (!enter) { this.sregs[SREG.LCOUNT] = 0; this.pc = C[slot]; this.branchTaken = true; }
+        return 2;
+      }
+      case OP_BRI8: {
+        const sv = this.ar(B[slot]);
+        const tv = this.ar(A[slot]);
+        const r = D[slot];
+        const target = C[slot];
+        if ((r & 0xe) === 0x6 || (r & 0xe) === 0xe) {
+          const bit = ((r & 1) << 4) | A[slot];
+          const one = (sv >>> bit) & 1;
+          const take = (r & 0xe) === 0x6 ? one === 0 : one === 1;
+          if (take) { this.pc = target; this.branchTaken = true; }
+          return 2;
+        }
+        let take = false;
+        switch (r) {
+          case 0x0: take = (sv & tv) === 0; break;
+          case 0x1: take = sv === tv; break;
+          case 0x2: take = (sv | 0) < (tv | 0); break;
+          case 0x3: take = sv < tv; break;
+          case 0x4: take = (sv & tv) === tv; break;
+          case 0x5: take = ((sv >>> (tv & 31)) & 1) === 0; break;
+          case 0x8: take = (sv & tv) !== 0; break;
+          case 0x9: take = sv !== tv; break;
+          case 0xa: take = (sv | 0) >= (tv | 0); break;
+          case 0xb: take = sv >= tv; break;
+          case 0xc: take = (sv & tv) !== tv; break;
+          case 0xd: take = ((sv >>> (tv & 31)) & 1) === 1; break;
+          default: break;
+        }
+        if (take) { this.pc = target; this.branchTaken = true; }
+        return 2;
+      }
+      case OP_RRR: {
+        const sv = this.ar(B[slot]);
+        const tv = this.ar(C[slot]);
+        const r = A[slot];
+        switch (D[slot]) {
+          case 1: this.setAr(r, sv & tv); return 1;
+          case 2: this.setAr(r, sv | tv); return 1;
+          case 3: this.setAr(r, sv ^ tv); return 1;
+          case 8: this.setAr(r, (sv + tv) >>> 0); return 1;
+          case 9: this.setAr(r, ((sv << 1) + tv) >>> 0); return 1;
+          case 0xa: this.setAr(r, ((sv << 2) + tv) >>> 0); return 1;
+          case 0xb: this.setAr(r, ((sv << 3) + tv) >>> 0); return 1;
+          case 0xc: this.setAr(r, (sv - tv) >>> 0); return 1;
+          case 0xd: this.setAr(r, ((sv << 1) - tv) >>> 0); return 1;
+          case 0xe: this.setAr(r, ((sv << 2) - tv) >>> 0); return 1;
+          default: this.setAr(r, ((sv << 3) - tv) >>> 0); return 1;
+        }
+      }
+      case OP_SAR: {
+        const sub = D[slot];
+        if (sub === 4) { // SSAI imm8: the amount is in the instruction
+          this.sregs[SREG.SAR] = C[slot] & 31;
+          return 1;
+        }
+        if (sub === 8) { // ROTW
+          this.wb = (this.wb + ((C[slot] << 28) >> 28)) & 15;
+          this._updateBlkMask();
+          return 1;
+        }
+        const sv = this.ar(B[slot]);
+        if (sub === 1) { this.sregs[SREG.SAR] = (32 - (sv & 31)) & 63; return 1; } // SSL
+        if (sub === 0) { this.sregs[SREG.SAR] = sv & 63; return 1; } // SSR
+        if (sub === 2) { this.sregs[SREG.SAR] = (sv & 3) << 3; return 1; } // SSA8L
+        if (sub === 3) { this.sregs[SREG.SAR] = (32 - ((sv & 3) << 3)) & 63; return 1; } // SSA8B
+        if (sub === 0xf) { // NSAU
+          this.setAr(C[slot], (sv === 0 ? 32 : Math.clz32(sv)));
+          return 1;
+        }
+        // NSA
+        const v = sv >>> 0;
+        let n;
+        if (v === 0 || v === 0xffffffff) n = 31;
+        else {
+          const sign = v >>> 31;
+          n = 0;
+          for (let b = 30; b >= 0; b--) {
+            if (((v >>> b) & 1) === sign) n++; else break;
+          }
+        }
+        this.setAr(C[slot], n & 31);
+        return 1;
+      }
+      case OP_NEGABS: {
+        const tv = this.ar(C[slot]);
+        const r = A[slot];
+        if (B[slot] === 0) { this.setAr(r, (-tv) >>> 0); return 1; }
+        const v = tv | 0;
+        this.setAr(r, (v < 0 ? -v : v) >>> 0);
+        return 1;
+      }
+      case OP_SHIFT: {
+        const sv = this.ar(B[slot]);
+        const tv = this.ar(C[slot]);
+        const r = A[slot];
+        const op2 = D[slot];
+        const sar = this.sregs[SREG.SAR] & 63;
+        switch (op2) {
+          case 0x0:
+          case 0x1: {
+            const sa = (32 - (((op2 & 1) << 4) | C[slot])) & 31;
+            this.setAr(r, (sv << sa) >>> 0);
+            return 1;
+          }
+          case 0x2:
+          case 0x3: {
+            const sa = ((op2 & 1) << 4) | B[slot];
+            this.setAr(r, (tv | 0) >> Math.min(sa, 31));
+            return 1;
+          }
+          case 0x4:
+          case 0x5: {
+            const sa = B[slot] | ((op2 & 1) << 4);
+            this.setAr(r, sa >= 32 ? 0 : tv >>> sa);
+            return 1;
+          }
+          case 0x8: {
+            if (sar === 0) { this.setAr(r, tv); return 1; }
+            this.setAr(r, ((tv >>> sar) | (sv << (32 - sar))) >>> 0);
+            return 1;
+          }
+          case 0x9: this.setAr(r, sar >= 32 ? 0 : tv >>> sar); return 1;
+          case 0xa: this.setAr(r, sar >= 32 ? sv : (sv << (32 - sar)) >>> 0); return 1;
+          case 0xb: this.setAr(r, sar >= 32 ? (tv | 0) >> 31 : (tv | 0) >> sar); return 1;
+          case 0xc: this.setAr(r, Math.imul(sv & 0xffff, tv & 0xffff) >>> 0); return 2;
+          default: this.setAr(r, Math.imul((sv << 16) >> 16, (tv << 16) >> 16) >>> 0); return 2;
+        }
+      }
+      case OP_MUL: {
+        const sv = this.ar(B[slot]);
+        const tv = this.ar(C[slot]);
+        const r = A[slot];
+        const op2 = D[slot];
+        if (op2 === 6 || op2 === 7) {
+          const lt = op2 === 6 ? (sv < tv) : ((sv | 0) < (tv | 0));
+          this.setAr(r, lt ? 1 : 0);
+          return 1;
+        }
+        if (op2 === 8) { this.setAr(r, Math.imul(sv | 0, tv | 0) >>> 0); return 2; }
+        if (op2 === 0xa) { this.setAr(r, mulUH(sv, tv)); return 2; }
+        if (op2 === 0xb) { this.setAr(r, mulSH(sv, tv)); return 2; }
+        const a = sv | 0, b = tv | 0;
+        if (op2 === 0xc) { this.setAr(r, tv === 0 ? 0xffffffff : Math.floor(sv / tv) >>> 0); return 10; }
+        if (op2 === 0xd) {
+          if (b === 0) this.setAr(r, 0xffffffff);
+          else if (a === -0x80000000 && b === -1) this.setAr(r, 0x7fffffff);
+          else this.setAr(r, ((a / b) | 0) >>> 0);
+          return 10;
+        }
+        if (op2 === 0xe) { this.setAr(r, tv === 0 ? sv : (sv % tv)); return 10; }
+        this.setAr(r, (b === 0 ? a : (a % b)) >>> 0);
+        return 10;
+      }
+      case OP_SEL: {
+        const sv = this.ar(B[slot]);
+        const tv = this.ar(C[slot]);
+        const r = A[slot];
+        switch (D[slot]) {
+          case 2: {
+            const width = C[slot] === 8 ? 16 : 8;
+            this.setAr(r, (((sv << (32 - width)) >> (32 - width))) >>> 0);
+            return 1;
+          }
+          case 4: this.setAr(r, ((sv | 0) < (tv | 0) ? sv : tv) >>> 0); return 1;
+          case 5: this.setAr(r, ((sv | 0) > (tv | 0) ? sv : tv) >>> 0); return 1;
+          case 6: this.setAr(r, sv < tv ? sv : tv); return 1;
+          case 7: this.setAr(r, sv > tv ? sv : tv); return 1;
+          case 8: if (tv === 0) this.setAr(r, sv); return 1;
+          case 9: if (tv !== 0) this.setAr(r, sv); return 1;
+          case 0xa: if ((tv | 0) < 0) this.setAr(r, sv); return 1;
+          case 0xb: if ((tv | 0) >= 0) this.setAr(r, sv); return 1;
+          case 0xe: {
+            const ur = ((B[slot] << 4) | C[slot]) & 0xff;
+            this.setAr(r, this.userRegs[ur] >>> 0);
+            return 1;
+          }
+          default: {
+            const ur = ((A[slot] << 4) | B[slot]) & 0xff;
+            this.userRegs[ur] = tv >>> 0;
+            return 1;
+          }
+        }
+      }
+      case OP_EXTUI:
+        this.setAr(A[slot], (this.ar(B[slot]) >>> C[slot]) & D[slot]);
+        return 1;
+      case OP_RSR:
+        this.setAr(A[slot], this.getSreg(C[slot]));
+        return 1;
+      case OP_WSR: {
+        const v = this.ar(A[slot]);
+        if (C[slot] === SREG.PS) this.writePs(v);
+        else this.setSreg(C[slot], v);
+        return 1;
+      }
+      case OP_XSR: {
+        const old = this.getSreg(C[slot]);
+        this.setSreg(C[slot], this.ar(A[slot]));
+        this.setAr(A[slot], old);
+        return 1;
+      }
+      case OP_RET: {
+        this.ar(B[slot]);
+        this.pc = this.ar(0);
+        this.branchTaken = true;
+        return 2;
+      }
+      case OP_RETW: {
+        this.ar(B[slot]);
+        this.retw(pc);
+        return 2;
+      }
+      case OP_JX:
+        this.pc = this.ar(B[slot]);
+        this.branchTaken = true;
+        return 2;
+      case OP_CALLX: {
+        const sv = this.ar(B[slot]);
+        this.call(D[slot], sv, (pc + 3) >>> 0);
+        return 3;
+      }
+      case OP_MOVSP: {
+        this.ar(B[slot]);
+        const oldSp = this.ar(A[slot]) >>> 0;
+        const newSp = this.ar(B[slot]) >>> 0;
+        if (newSp < oldSp) {
+          const spill = [0, 1, 2, 3].map((i) => this.read32((oldSp - 16 + i * 4) >>> 0));
+          for (let i = 0; i < 4; i++) this.write32((newSp - 16 + i * 4) >>> 0, spill[i]);
+        }
+        this.setAr(A[slot], newSp);
+        return 1;
+      }
+      case OP_WAITI: {
+        this.ar(A[slot]);
+        const level = A[slot] & 0xf;
+        this.sregs[SREG.PS] = ((this.sregs[SREG.PS] & ~PS_INTLEVEL) | level) >>> 0;
+        if (this.bus.waitForInterrupt) this.bus.waitForInterrupt(this, level);
+        return 1;
+      }
+      case OP_RSIL: {
+        this.ar(B[slot]);
+        const old = this.sregs[SREG.PS] >>> 0;
+        this.setAr(A[slot], old);
+        this.sregs[SREG.PS] = (old & ~PS_INTLEVEL) | (B[slot] & PS_INTLEVEL);
+        return 1;
+      }
+      default:
+        return 1;
+    }
   }
 
   // ---- helpers ---------------------------------------------------------

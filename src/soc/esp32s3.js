@@ -158,6 +158,9 @@ export class ESP32S3 {
       armed: [false, false, false],
       conf: [0, 0, 0], confReg: 0, intEna: 0, intRaw: 0,
       load: [0n, 0n], baseCycles: [0, 0], unitOp: [0, 0],
+      // Earliest cycle at which each comparator can reach its target (see
+      // _recomputeSystimerDeadlines); recomputed whenever a register changes.
+      nextCycle: [Infinity, Infinity, Infinity],
       value: [0n, 0n], valueValid: [false, false], line: [false, false, false],
     };
     this.rtcRegs = new Uint32Array(0x1000 / 4);
@@ -196,6 +199,40 @@ export class ESP32S3 {
     this.bootMode = 'idle';
     this.entry = 0;
     this.loadReport = null;
+
+    // ---- which 64 KiB regions hold code that has been decoded -----------
+    // A write to a region holding code has to drop the CPUs' decode caches:
+    // IRAM is ordinary RAM, a PSRAM page can be written through the d-buss
+    // window, and a flash page program (or an MMU remap) changes what an IROM
+    // address reads.  Every other store -- stack, heap, peripherals -- falls
+    // through on one array lookup, which is what keeps this cheap enough to sit
+    // in the write path.
+    this.codePageGen = new Int32Array(1 << 16);
+    this.codeGen = 1;
+  }
+
+  /** Note that `addr` holds decoded code (called by the CPU decode cache). */
+  markCode(addr) {
+    this.codePageGen[(addr >>> 16) & 0xffff] = this.codeGen;
+  }
+
+  /** A store touches `addr`; drop the decode caches if it can change code. */
+  codeTouched(addr, len = 1) {
+    const g = this.codeGen;
+    const p = (addr >>> 16) & 0xffff;
+    if (this.codePageGen[p] === g) this.flushCode();
+    else if (len > 1) {
+      const q = ((addr + len - 1) >>> 16) & 0xffff;
+      if (q !== p && this.codePageGen[q] === g) this.flushCode();
+    }
+  }
+
+  /** Invalidate every cached decode on both cores (one integer, plus the map). */
+  flushCode() {
+    this.codeGen = (this.codeGen + 1) & 0x7fffffff;
+    if (this.codeGen === 0) { this.codePageGen.fill(0); this.codeGen = 1; }
+    if (this.cpu) this.cpu.flushDecode();
+    if (this.cpu1) this.cpu1.flushDecode();
   }
 
   // =====================  application loading  ========================
@@ -715,6 +752,8 @@ export class ESP32S3 {
     this.gpioMatrixInv.fill(0);
     this.bootMode = 'idle';
     this.image = null;
+    this._irqNext = -Infinity; // look at the peripherals once after a reset
+    this.flushCode(); // a reboot may bring different code to the same addresses
   }
 
   // =====================  memory bus  =================================
@@ -769,6 +808,9 @@ export class ESP32S3 {
   write8(addr, v) {
     const M = ESP32S3_MAP;
     v &= 0xff;
+    // A store into a 64 KiB region that holds decoded code invalidates the
+    // decode caches; any other store costs one array lookup.
+    if (this.codePageGen[(addr >>> 16) & 0xffff] === this.codeGen) this.flushCode();
     const sr = this.sramOffset(addr);
     if (sr >= 0) { this.dram[sr] = v; return; }
     if (addr >= M.DBUS_BASE && addr < M.DBUS_BASE + M.DBUS_SIZE) { this._extWrite(addr, 0, v); return; }
@@ -803,6 +845,7 @@ export class ESP32S3 {
   write32(addr, v) {
     const M = ESP32S3_MAP;
     v >>>= 0;
+    if (this.codePageGen[(addr >>> 16) & 0xffff] === this.codeGen) this.flushCode();
     if ((addr & 3) === 0) {
       const sr = this.sramOffset(addr);
       if (sr >= 0 && sr + 4 <= this.dram.length) { writeU32(this.dram, sr, v); return; }
@@ -882,6 +925,7 @@ export class ESP32S3 {
   /** Store through an external window; only PSRAM-backed pages are writable. */
   _extWrite(addr, bus, v) {
     const M = ESP32S3_MAP;
+    if (this.codePageGen[(addr >>> 16) & 0xffff] === this.codeGen) this.flushCode();
     const base = bus ? M.IBUS_BASE : M.DBUS_BASE;
     const idx = ((addr - base) >> 16) & (M.MMU_ENTRY_NUM - 1);
     const entry = this.mmuTable[idx] >>> 0;
@@ -1001,7 +1045,12 @@ export class ESP32S3 {
       // them is a reserved register, not an entry of a second bank.
       read: (o) => ((o >>> 2) < this.mmuTable.length ? this.mmuTable[o >>> 2] >>> 0 : 0),
       write: (o, v) => {
-        if ((o >>> 2) < this.mmuTable.length) this.mmuTable[o >>> 2] = v >>> 0;
+        if ((o >>> 2) < this.mmuTable.length) {
+          // Remapping an entry changes what a 64 KiB window address reads, so a
+          // cached decode of the old page must not survive it.
+          this.mmuTable[o >>> 2] = v >>> 0;
+          this.flushCode();
+        }
       },
     });
     // Tag tables (ITAG/DTAG) - the cache reads them from hardware; treat as RAM.
@@ -1414,6 +1463,7 @@ export class ESP32S3 {
     const flash = this.flash;
     const from = (addr >>> 0) & ~(size - 1);
     if (from < flash.length) flash.fill(0xff, from, Math.min(from + size, flash.length));
+    this.flushCode(); // the IROM window may show these bytes
     this.flashWel = 0; // the chip clears WEL when the erase completes
     this.flashOps = (this.flashOps || 0) + 1;
     this.lastFlashErase = { addr: from, size };
@@ -1436,6 +1486,7 @@ export class ESP32S3 {
       const p = (addr + i) & (this.flash.length - 1);
       this.flash[p] = this.flash[p] & (buf[i] ?? 0xff);
     }
+    this.flushCode();
     this.flashWel = 0;
     this.flashOps = (this.flashOps || 0) + 1;
     this.lastFlashProgram = { addr, bytes };
@@ -1518,6 +1569,7 @@ export class ESP32S3 {
         const p = (addr + i) & (this.flash.length - 1);
         this.flash[p] = this.flash[p] & buf[i];
       }
+      this.flushCode();
       this.flashWel = 0;
       this.flashOps = (this.flashOps || 0) + 1;
       this.lastFlashProgram = { addr, bytes: mosiBytes };
@@ -1993,6 +2045,11 @@ export class ESP32S3 {
   _systimerWrite(o, v) {
     const st = this.systimer;
     v >>>= 0;
+    // Any write can move a comparator's target, the counter's origin or its
+    // load value, so the fast deadline table is rebuilt before it is trusted
+    // again.  Writes are rare; the refresh path runs per instruction.
+    this._sysNextDirty = true;
+    this._irqNext = -Infinity;
     if (!st.misc) st.misc = new Uint32Array(0x1000 / 4);
     switch (o) {
       case 0x04: case 0x08: { // UNITn_OP: bit30 UPDATE = snapshot, bit29 W1C VALUE_VALID
@@ -2075,12 +2132,15 @@ export class ESP32S3 {
   }
 
   _refreshInterrupts() {
+    // One direct read of the clock: the `clockCycles` getter adds both cores'
+    // counters and is called several times per instruction from here.
+    const cyc = this.cpu.cycles + (this.cpu1 ? this.cpu1.cycles : 0);
     // USB frames: the Serial/JTAG controller sees one SOF per 1 ms frame while
     // a host is attached, which is what `HWCDC::isPlugged()` reads.  Drive it
     // off the CPU clock so the cadence does not depend on how often the
     // interrupt model is refreshed.
     if (this.usbjtag) {
-      const frame = Math.floor(this.clockCycles / 80000); // 1 ms at the board's 80 MHz CPU clock
+      const frame = Math.floor(cyc / 80000); // 1 ms at the board's 80 MHz CPU clock
       if (frame !== this._usbFrame) {
         const n = Math.min(8, frame - (this._usbFrame || 0));
         this._usbFrame = frame;
@@ -2101,21 +2161,38 @@ export class ESP32S3 {
     // exactly what port_systick.c expects (it computes the tick count from the
     // counter, not from the target).
     const st = this.systimer;
+    // `nextCycle[i]` is the first CPU cycle at which comparator i's counter can
+    // reach REAL_TARGET.  Checking one number against the clock replaces three
+    // 64-bit counter conversions per instruction; the exact comparison still
+    // runs, with the same BigInt arithmetic as before, only when that cycle has
+    // come.  Anything that reprograms the timer marks the table dirty, and a
+    // threshold that turns out to be early just means the old comparison runs
+    // -- it can never make the alarm fire later than the silicon would.
+    //
+    // The divider follows the CPU clock (80 MHz boot -> 240 MHz app), so a
+    // change of frequency invalidates the whole table exactly like a register
+    // write does.
+    const div = this.systimerDiv();
+    if (this._sysNextDirty || div !== this._sysNextDiv) this._recomputeSystimerDeadlines(div);
     for (let i = 0; i < 3; i++) {
       if (((st.confReg >>> (24 - i)) & 1) !== 0 && st.armed[i]) {
-        const conf = st.conf[i] >>> 0;
-        const c = this.systimerCount((conf & 0x80000000) ? 1 : 0);
-        if (c >= st.realTarget[i]) {
-          st.intRaw |= (1 << i);
-          const period = BigInt(conf & 0x03ffffff);
-          if (period > 0n && (conf & 0x40000000) !== 0) {
-            st.realTarget[i] = (st.realTarget[i] + period) & 0xffffffffffffn;
-          } else if (period > 0n) {
-            // Armed one-shot with a period: the hardware still moves the target
-            // on by one period; it stays armed and fires once per period.
-            st.realTarget[i] = (st.realTarget[i] + period) & 0xffffffffffffn;
-          } else {
-            st.armed[i] = false; // absolute one-shot: fires once until re-armed
+        if (cyc >= st.nextCycle[i]) {
+          const conf = st.conf[i] >>> 0;
+          const c = this.systimerCount((conf & 0x80000000) ? 1 : 0);
+          if (c >= st.realTarget[i]) {
+            st.intRaw |= (1 << i);
+            const period = BigInt(conf & 0x03ffffff);
+            if (period > 0n) {
+              // Both modes move the target on by one period (the hardware does
+              // not skip ahead, and an "absolute one-shot" with a period still
+              // fires once per period); only a zero-period absolute one-shot
+              // disarms.
+              st.realTarget[i] = (st.realTarget[i] + period) & 0xffffffffffffn;
+              st.nextCycle[i] += div * Number(period);
+            } else {
+              st.armed[i] = false; // absolute one-shot: fires once until re-armed
+              st.nextCycle[i] = Infinity;
+            }
           }
         }
       }
@@ -2131,8 +2208,53 @@ export class ESP32S3 {
     // the block's INT_ENA bit are both set, deassert when the ISR clears it.
     const raw = this._timgRaw();
     const en = this.timg.intEna >>> 0;
-    this._setLevelSource(49, (raw & 1) !== 0 && (en & 1) !== 0); // TG0_T0
-    this._setLevelSource(50, (raw & 2) !== 0 && (en & 2) !== 0); // TG0_T1
+    const l49 = (raw & 1) !== 0 && (en & 1) !== 0; // TG0_T0
+    const l50 = (raw & 2) !== 0 && (en & 2) !== 0; // TG0_T1
+    if (l49 !== this._lvl49 || l50 !== this._lvl50) {
+      this._lvl49 = l49;
+      this._lvl50 = l50;
+      this._setLevelSource(49, l49);
+      this._setLevelSource(50, l50);
+    }
+
+    // Nothing this refresh polls can change before `next`, so the whole sweep
+    // can be skipped until then (checkInterrupts still tests the pending mask
+    // every instruction, so an already-asserted interrupt is never delayed).
+    // TIMG alarms are compared in 32-bit timer ticks that wrap, so their
+    // deadline is not tracked in CPU cycles: while one is armed the sweep runs
+    // every instruction, exactly as before.
+    let next = Infinity;
+    if (this.usbjtag) next = (this._usbFrame + 1) * 80000;
+    for (let i = 0; i < 3; i++) {
+      if (((st.confReg >>> (24 - i)) & 1) !== 0 && st.armed[i] && st.nextCycle[i] < next) {
+        next = st.nextCycle[i];
+      }
+    }
+    const tg = this.timg;
+    if ((tg.t0config & 0x100) !== 0 || (tg.t1config & 0x100) !== 0) next = cyc;
+    this._irqNext = next;
+  }
+
+  /**
+   * Earliest cycle at which each SYSTIMER comparator can reach REAL_TARGET.
+   * The counter is `load + floor((cycles - baseCycles) / divider)`, so the
+   * comparator can fire once `cycles >= baseCycles + divider * (target - load)`;
+   * a target already at or below the load value is true on the very next check
+   * (-Infinity), and a difference too large for a double falls back to the
+   * exact comparison every step (0), never to "never".
+   */
+  _recomputeSystimerDeadlines(div) {
+    const st = this.systimer;
+    for (let i = 0; i < 3; i++) {
+      const conf = st.conf[i] >>> 0;
+      const u = (conf & 0x80000000) ? 1 : 0;
+      const delta = st.realTarget[i] - st.load[u];
+      if (delta <= 0n) { st.nextCycle[i] = -Infinity; continue; }
+      const d = Number(delta);
+      st.nextCycle[i] = d > 4.5e15 ? -Infinity : st.baseCycles[u] + d * div;
+    }
+    this._sysNextDirty = false;
+    this._sysNextDiv = div;
   }
 
   /**
@@ -2212,7 +2334,12 @@ export class ESP32S3 {
   checkInterrupts(cpu) {
     if (this.opts.noIrq) return null;
     if (cpu === this.cpu1 && (this.cpu1.halted || !this.cpu1Started)) return null;
-    this._refreshInterrupts();
+    // Peripheral state that this model polls (the USB frame counter and the
+    // SYSTIMER comparators) only changes on a cycle the refresh already
+    // computed, so until then it is skipped and only the pending mask is
+    // tested.
+    const cyc = this.cpu.cycles + (this.cpu1 ? this.cpu1.cycles : 0);
+    if (cyc >= this._irqNext) this._refreshInterrupts();
     this._refreshCoreTimer(cpu);
     const mask = (this.pending[this.coreOf(cpu)] & (cpu.sregs[SREG.INTENABLE] >>> 0)) >>> 0;
     if (!mask) return null;
@@ -2231,6 +2358,13 @@ export class ESP32S3 {
    */
   _refreshCoreTimer(cpu) {
     const core = this.coreOf(cpu);
+    // One OR of the three compare registers answers "is any timer armed?"
+    // (bit 30 is the interrupt enable), which is the usual answer in firmware
+    // that takes its tick from SYSTIMER instead.
+    if ((((cpu.sregs[SREG.CCOMPARE0] | cpu.sregs[SREG.CCOMPARE0 + 1] | cpu.sregs[SREG.CCOMPARE0 + 2]) >>> 0)
+      & 0x40000000) === 0) {
+      return;
+    }
     const ccount = cpu.getSreg(SREG.CCOUNT) >>> 0;
     let armed = false;
     let assert = false;
@@ -2358,6 +2492,10 @@ export class ESP32S3 {
       case 0x80: t.cali2 = v & ~1; break;
       default: t.misc[o >>> 2] = v;
     }
+    // A timer register write reprograms an alarm, a counter origin or the
+    // interrupt enable: the next check has to look at the hardware again
+    // instead of trusting the deadline it computed before.
+    this._irqNext = -Infinity;
   }
 
   /** crystal frequency in Hz, from the bootloader's RTC_XTAL_FREQ_REG copy */
@@ -2371,17 +2509,28 @@ export class ESP32S3 {
   /** TIMG interrupt raw bits: T0 bit0, T1 bit1 (alarm reached). */
   _timgRaw() {
     const t = this.timg;
-    let raw = t.intClr ? 0 : 0;
-    const t0 = this._timgCounter(0), t1 = this._timgCounter(1);
-    const alarm0 = (t.t0alarmHi * 0x100000000) + (t.t0alarmLo >>> 0);
-    const alarm1 = (t.t1alarmHi * 0x100000000) + (t.t1alarmLo >>> 0);
-    if ((t.t0config & 0x100) && alarm0 && t0 >= alarm0) raw |= 1;
-    if ((t.t1config & 0x100) && alarm1 && t1 >= alarm1) raw |= 2;
+    const cfg0 = t.t0config >>> 0, cfg1 = t.t1config >>> 0;
+    // Nothing can assert a raw bit while neither alarm is enabled.
+    if ((cfg0 & 0x100) === 0 && (cfg1 & 0x100) === 0) return 0;
+    const cyc = this.cpu.cycles + (this.cpu1 ? this.cpu1.cycles : 0);
+    let raw = 0;
+    if (cfg0 & 0x100) {
+      const alarm0 = (t.t0alarmHi * 0x100000000) + (t.t0alarmLo >>> 0);
+      if (alarm0 && this._timgCounterAt(0, cyc) >= alarm0) raw |= 1;
+    }
+    if (cfg1 & 0x100) {
+      const alarm1 = (t.t1alarmHi * 0x100000000) + (t.t1alarmLo >>> 0);
+      if (alarm1 && this._timgCounterAt(1, cyc) >= alarm1) raw |= 2;
+    }
     return raw;
   }
 
   /** Free-running counter of TIMG0 timer 0/1, in timer ticks (APB-scaled). */
   _timgCounter(ch) {
+    return this._timgCounterAt(ch, this.cpu.cycles + (this.cpu1 ? this.cpu1.cycles : 0));
+  }
+
+  _timgCounterAt(ch, cyc) {
     const t = this.timg;
     const cfg = (ch === 0 ? t.t0config : t.t1config) >>> 0;
     const base = ch === 0 ? t.t0counter : t.t1counter;
@@ -2389,7 +2538,7 @@ export class ESP32S3 {
     // APB clock (80 MHz) divided by DIVIDER (bits 28:13).
     const div = ((cfg >>> 13) & 0xffff) || 1;
     const startCycles = (ch === 0 ? (t.t0baseCycles ?? 0) : (t.t1baseCycles ?? 0));
-    const ticks = Math.floor((this.clockCycles - startCycles) * 80 / div); // 80 MHz APB
+    const ticks = Math.floor((cyc - startCycles) * 80 / div); // 80 MHz APB
     return (base + ticks) >>> 0;
   }
 

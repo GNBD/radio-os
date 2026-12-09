@@ -4,6 +4,25 @@
 // distinguishes commands from data.  Only the command subset a typical
 // ESP32-S3 LCD driver uses is needed (init, window, RAMWR); unknown commands
 // are accepted and ignored so a firmware's init sequence never wedges.
+// Convert an RGB565 framebuffer to the RGBA bytes a canvas wants.
+//
+// The UI needs the same conversion whether the panel lives on this thread or in
+// the Worker, so both call this one function; `y0..y1` limits the work to the
+// rows that actually changed.
+export function rgb565ToRGBA(fb, width, out, y0 = 0, y1 = (fb.length / width) - 1) {
+  const buf = out || new Uint8ClampedArray(fb.length * 4);
+  const from = Math.max(0, y0 * width);
+  const to = Math.min(fb.length, (y1 + 1) * width);
+  for (let i = from; i < to; i++) {
+    const p = fb[i];
+    buf[i * 4] = ((p >> 11) & 0x1f) * 255 / 31;
+    buf[i * 4 + 1] = ((p >> 5) & 0x3f) * 255 / 63;
+    buf[i * 4 + 2] = (p & 0x1f) * 255 / 31;
+    buf[i * 4 + 3] = 255;
+  }
+  return buf;
+}
+
 export class ST7789 {
   constructor(opts = {}) {
     this.width = opts.width || 320;
@@ -214,15 +233,7 @@ export class ST7789 {
    * command the firmware sent, but it does not change the pixel values.
    */
   toRGBA() {
-    const out = new Uint8ClampedArray(this.width * this.height * 4);
-    for (let i = 0; i < this.fb.length; i++) {
-      const p = this.fb[i];
-      const r = ((p >> 11) & 0x1f) * 255 / 31;
-      const g = ((p >> 5) & 0x3f) * 255 / 63;
-      const b = (p & 0x1f) * 255 / 31;
-      out[i * 4] = r; out[i * 4 + 1] = g; out[i * 4 + 2] = b; out[i * 4 + 3] = 255;
-    }
-    return out;
+    return rgb565ToRGBA(this.fb, this.width);
   }
 
   pixel(x, y) {
@@ -245,8 +256,7 @@ export class ST7789 {
   }
 }
 
-const ARGS = {
-  0x01: 0, 0x10: 0, 0x11: 0, 0x13: 0, 0x20: 0, 0x21: 0, 0x22: 0, 0x26: 1, 0x28: 0, 0x29: 0,
+const ARGS = { 0x01: 0, 0x10: 0, 0x11: 0, 0x13: 0, 0x20: 0, 0x21: 0, 0x22: 0, 0x26: 1, 0x28: 0, 0x29: 0,
   0x2a: 4, 0x2b: 4, 0x2c: 0, 0x33: 6, 0x34: 0, 0x35: 1, 0x36: 1, 0x37: 2, 0x38: 0, 0x39: 0,
   0x3a: 1, 0x3c: 1, 0x3d: 1, 0x3e: 1, 0x44: 2, 0x45: 2, 0x51: 1, 0x52: 1, 0x53: 1, 0xb0: 2,
   0xb1: 4, 0xb2: 4, 0xb3: 4, 0xb4: 1, 0xb5: 4, 0xb6: 2, 0xb7: 1, 0xb8: 4, 0xb9: 2, 0xba: 1,
