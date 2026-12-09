@@ -1431,7 +1431,8 @@ SYSTIMER 카운터는 `load + floor((cycles - baseCycles) / divider)`이므로 �
 
 검증: `tests/decode-cache.mjs` (9검사), `tests/engine-worker.mjs` (36검사 — 엔진 프로토콜 + 메인 스레드의 미러 경로),
 `tests/worker-thread.mjs` (11검사 — 진짜 워커 스레드에서 `src/engine/soc-worker.js`를 돌려 부팅 중에도 메시지가
-149 ms 안에 응답하는지).
+149 ms 안에 응답하는지), `tests/ui-worker-smoke.mjs` (9검사 — Worker가 있는 페이지에서 `src/main.js`가
+프레임·상태·로드 콜백으로 동작하는지).
 
 ### 2차 부트로더부터 부팅 (실기 부트로더 실행)
 
@@ -1534,6 +1535,7 @@ node tests/unit-encoding.mjs          # 명령어 인코딩/디코딩 202건
 node tests/decode-cache.mjs           # 25단계: 디코드 캐시 투명성(캐시 on/off 동일) · 자기 수정 코드 무효화
 node tests/engine-worker.mjs          # 25단계: Worker 메시지 프로토콜 · 메인 스레드 미러 · 브라우저 안전성
 node tests/worker-thread.mjs          # 25단계: 진짜 워커 스레드에서 soc-worker.js 구동(부팅 중 입력 응답)
+node tests/ui-worker-smoke.mjs        # 25단계: Worker 모드로 index.html UI 배선 검사(프레임·패널·부팅 2)
 node tests/unit-cpu-extras.mjs        # 6단계 회귀: SSL/SSR+SLL/SRL · SEXT · RUR/WUR · SPI_MEM W0(0x58)
 node tests/boot-test.mjs              # 내장 샘플 부팅 (이미지→UART→LCD→SI4732)
 node tests/lcd-i80-test.mjs           # LCD_CAM + GDMA 8비트 병렬 LCD (샘플 스트립)

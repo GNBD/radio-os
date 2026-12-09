@@ -5,7 +5,7 @@
   "type": "module",
   "description": "ATS-Mini (ESP32-S3 + SI4732) web emulator - real firmware interpreter (Xtensa LX7, dual core, PSRAM, ST7789, virtual SI4732)",
   "scripts": {
-    "test": "node tests/unit-encoding.mjs && node tests/decode-cache.mjs && node tests/unit-cpu-extras.mjs && node tests/profiles.mjs && node tests/boot-test.mjs && node tests/lcd-i80-test.mjs && node tests/multi-slot.mjs && node tests/stage7.mjs && node tests/stage8.mjs && node tests/stage9.mjs && node tests/stage10.mjs && node tests/stage11.mjs && node tests/stage12.mjs && node tests/stage13.mjs && node tests/stage14.mjs && node tests/stage15.mjs && node tests/stage16.mjs && node tests/stage17.mjs && node tests/stage18.mjs && node tests/stage19.mjs && node tests/stage20.mjs && node tests/stage21.mjs && node tests/stage22.mjs && node tests/stage23.mjs && node tests/ui-smoke.mjs && node tests/stage24.mjs && node tests/engine-worker.mjs && node tests/worker-thread.mjs",
+    "test": "node tests/unit-encoding.mjs && node tests/decode-cache.mjs && node tests/unit-cpu-extras.mjs && node tests/profiles.mjs && node tests/boot-test.mjs && node tests/lcd-i80-test.mjs && node tests/multi-slot.mjs && node tests/stage7.mjs && node tests/stage8.mjs && node tests/stage9.mjs && node tests/stage10.mjs && node tests/stage11.mjs && node tests/stage12.mjs && node tests/stage13.mjs && node tests/stage14.mjs && node tests/stage15.mjs && node tests/stage16.mjs && node tests/stage17.mjs && node tests/stage18.mjs && node tests/stage19.mjs && node tests/stage20.mjs && node tests/stage21.mjs && node tests/stage22.mjs && node tests/stage23.mjs && node tests/ui-smoke.mjs && node tests/stage24.mjs && node tests/engine-worker.mjs && node tests/ui-worker-smoke.mjs && node tests/worker-thread.mjs",
     "test:encoding": "node tests/unit-encoding.mjs",
     "test:boot": "node tests/boot-test.mjs",
     "test:i80": "node tests/lcd-i80-test.mjs",
@@ -24,6 +24,7 @@
     "test:stage24": "node tests/stage24.mjs",
     "test:cache": "node tests/decode-cache.mjs",
     "test:worker": "node tests/engine-worker.mjs",
-    "test:worker-thread": "node tests/worker-thread.mjs"
+    "test:worker-thread": "node tests/worker-thread.mjs",
+    "test:ui-worker": "node tests/ui-worker-smoke.mjs"
   }
 }
